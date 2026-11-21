@@ -672,7 +672,7 @@ impl TpSchedulerBackend {
         max_prefill_tokens: usize,
         enable_cuda_graph: bool,
         prefix_snapshot_bytes: usize,
-        host_slot_count: usize,
+        host_snapshot_bytes: usize,
     ) -> Result<Self> {
         let executor = Qwen35TpExecutor::from_runtime_with_limits_and_prefix(
             model_path,
@@ -681,7 +681,7 @@ impl TpSchedulerBackend {
             max_batch,
             max_prefill_tokens,
             prefix_snapshot_bytes,
-            host_slot_count,
+            host_snapshot_bytes,
         )?;
         Ok(Self {
             executor,
