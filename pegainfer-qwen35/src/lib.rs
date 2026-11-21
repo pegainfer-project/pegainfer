@@ -330,6 +330,7 @@ fn start_engine_with_backend(
             enable_cuda_graph,
             prefix_snapshot_bytes,
             step_policy,
+            0,
         );
     }
 
@@ -368,6 +369,7 @@ fn start_engine_with_backend(
         max_prefill_tokens,
         decode_overlap,
         step_policy,
+        0,
     )
 }
 
