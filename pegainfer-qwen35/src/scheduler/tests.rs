@@ -831,7 +831,7 @@ fn tp2_host_snapshot_spill_and_hit() {
         64 << 20,
         StepPolicy::Fixed,
         None,
-        1,
+        64 << 20,
     )
     .expect("start TP2 host-snapshot scheduler");
     let LiveScheduler {
