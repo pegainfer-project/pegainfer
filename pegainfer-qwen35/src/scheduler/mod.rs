@@ -295,7 +295,7 @@ pub(crate) fn start_tp_with_capacity(
     enable_cuda_graph: bool,
     prefix_snapshot_bytes: usize,
     step_policy: StepPolicy,
-    host_slot_count: usize,
+    host_snapshot_bytes: usize,
 ) -> Result<Engine> {
     assert!(
         max_prefill_tokens > 0,
@@ -308,7 +308,7 @@ pub(crate) fn start_tp_with_capacity(
         max_prefill_tokens,
         enable_cuda_graph,
         prefix_snapshot_bytes,
-        host_slot_count,
+        host_snapshot_bytes,
     )?;
     let servable = servable_len(
         backend.max_position_embeddings(),
