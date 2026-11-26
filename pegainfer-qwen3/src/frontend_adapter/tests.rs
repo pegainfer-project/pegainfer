@@ -37,7 +37,7 @@ fn launch(
     lora_control: bool,
 ) -> (LiveScheduler, Option<LoraClient>, StepCollector) {
     let mut engine: Engine =
-        start_with_executor(executor, 42, DEFAULT_MAX_PREFILL_TOKENS, lora_control);
+        start_with_executor(executor, 42, DEFAULT_MAX_PREFILL_TOKENS, lora_control, None);
     let mut scheduler = engine.schedulers.remove(0);
     let steps = scheduler
         .handle
@@ -331,7 +331,8 @@ fn same_step_finishes_all_reach_their_terminals() {
 fn finish_rides_the_committed_step_batch() {
     let dropped = Arc::new(Mutex::new(Vec::new()));
     let executor = FakeExecutor::new(8, Arc::clone(&dropped));
-    let mut engine: Engine = start_with_executor(executor, 42, DEFAULT_MAX_PREFILL_TOKENS, false);
+    let mut engine: Engine =
+        start_with_executor(executor, 42, DEFAULT_MAX_PREFILL_TOKENS, false, None);
     let mut scheduler = engine.schedulers.remove(0);
     let mut steps = scheduler
         .handle
@@ -545,7 +546,7 @@ fn assert_arrivals_during_inflight_prefill_finish(
     gate.hold_prefill.store(true, Ordering::SeqCst);
     let executor = executor.with_async_prefill(Arc::clone(&gate));
     // A 16-token step budget keeps `launched` out of `first`'s prefill step.
-    let mut engine = start_with_executor(executor, 42, 16, false);
+    let mut engine = start_with_executor(executor, 42, 16, false, None);
     let mut scheduler = engine.schedulers.remove(0);
     let mut steps = StepCollector::new(
         scheduler

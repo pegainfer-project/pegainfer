@@ -29,6 +29,7 @@ use pegainfer_frontend::engine::UnloadLoraAdapterRequest;
 use pegainfer_frontend::engine::panic_message;
 use pegainfer_frontend::sampler::SamplingParams;
 use pegainfer_kernels::ops::NumericPolicy;
+use pegainfer_kernels::tensor::StreamOverrideGuard;
 use pegainfer_kv_offload::LoadHandle;
 use pegainfer_kv_offload::OffloadConfig;
 use pegainfer_kv_offload::OffloadEngine;
@@ -135,6 +136,7 @@ pub struct PrefillStepItem {
     /// content-tagged. Empty means no drafter restore (plain decode); the
     /// target KV hit itself is unaffected.
     pub(crate) capture_prefix_pages: Vec<i32>,
+    pub(crate) grammar: Option<pegainfer_sample::grammar::GrammarState>,
 }
 
 impl PrefillStepItem {
@@ -148,6 +150,7 @@ impl PrefillStepItem {
     ) -> Self {
         let chunk_tokens = prompt_tokens.len();
         Self {
+            grammar: None,
             request_id,
             prompt_tokens,
             max_output_tokens,
@@ -200,6 +203,7 @@ pub struct DecodeStepItem {
     /// Request-local step a seeded row samples at: the number of tokens the
     /// request has already generated.
     pub(crate) sample_step: u64,
+    pub(crate) grammar: Option<pegainfer_sample::grammar::GrammarState>,
 }
 
 impl DecodeStepItem {
@@ -211,6 +215,7 @@ impl DecodeStepItem {
         logprobs: Option<usize>,
     ) -> Self {
         Self {
+            grammar: None,
             request_id,
             token_id,
             params,
@@ -263,12 +268,15 @@ fn build_batch_decode_request_results(
     lane.steps_buf.clear();
     lane.steps_buf
         .extend(requests.iter().map(|req| req.sample_step));
-    let tokens = pegainfer_sample::select_batch(
+    let grammars: Vec<_> = requests.iter().map(|r| r.grammar.clone()).collect();
+    let tokens = pegainfer_sample::select_batch_request_grammar(
         lane.model.device_ctx(),
-        &lane.bufs.logits,
+        &mut lane.bufs.logits,
         &params,
         &lane.steps_buf,
         sample_seed,
+        &grammars,
+        &mut lane.guided_scratch,
         &mut lane.sample_scratch,
     )?;
 
@@ -321,7 +329,7 @@ fn execute_step_on_lane(
             } else {
                 None
             };
-            let (logits, all_position_logits, captured_hidden) = lane.execute_prefill(
+            let (mut logits, all_position_logits, captured_hidden) = lane.execute_prefill(
                 &prompts,
                 kv_views,
                 &lora_adapters,
@@ -345,7 +353,23 @@ fn execute_step_on_lane(
             if collect_result {
                 let params: Vec<&SamplingParams> = requests.iter().map(|r| &r.params).collect();
                 let steps = std::iter::repeat_n(0, params.len());
-                let tokens = lane.select_step_tokens(&logits, &params, steps, *sample_seed)?;
+                let grammars: Vec<_> = requests
+                    .iter()
+                    .map(|r| {
+                        if r.is_final_chunk() {
+                            r.grammar.clone()
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let tokens = lane.select_step_tokens_with_grammar(
+                    &mut logits,
+                    &params,
+                    steps,
+                    *sample_seed,
+                    &grammars,
+                )?;
                 if log::log_enabled!(target: COMMIT_TRACE_TARGET, log::Level::Trace) {
                     let rows: Vec<_> = requests
                         .iter()
@@ -426,7 +450,7 @@ fn execute_step_on_lane(
                 .iter()
                 .map(|req| req.lora_adapter.as_deref())
                 .collect();
-            let logits = lane.execute_unified(
+            let mut logits = lane.execute_unified(
                 &prefill_prompts,
                 prefill_kv_views,
                 &prefill_lora_adapters,
@@ -443,7 +467,24 @@ fn execute_step_on_lane(
                     .collect();
                 let steps = std::iter::repeat_n(0, prefill_requests.len())
                     .chain(decode_requests.iter().map(|r| r.sample_step));
-                let tokens = lane.select_step_tokens(&logits, &params, steps, *sample_seed)?;
+                let grammars: Vec<_> = prefill_requests
+                    .iter()
+                    .map(|r| {
+                        if r.is_final_chunk() {
+                            r.grammar.clone()
+                        } else {
+                            None
+                        }
+                    })
+                    .chain(decode_requests.iter().map(|r| r.grammar.clone()))
+                    .collect();
+                let tokens = lane.select_step_tokens_with_grammar(
+                    &mut logits,
+                    &params,
+                    steps,
+                    *sample_seed,
+                    &grammars,
+                )?;
                 if log::log_enabled!(target: COMMIT_TRACE_TARGET, log::Level::Trace) {
                     let prefill = prefill_requests
                         .iter()
@@ -489,7 +530,11 @@ fn execute_step_on_lane(
             decode_stream,
             sample_seed,
         } => {
-            use pegainfer_kernels::tensor::StreamOverrideGuard;
+            anyhow::ensure!(
+                prefill_requests.iter().all(|r| r.grammar.is_none())
+                    && decode_requests.iter().all(|r| r.grammar.is_none()),
+                "grammar requests do not support decode overlap"
+            );
 
             anyhow::ensure!(
                 lane.inflight_prefill.is_none(),
@@ -820,6 +865,13 @@ pub struct UnifiedResult {
 }
 
 pub(crate) trait ModelExecutor: Send {
+    fn grammar_tokenizer_info(&self) -> Option<(usize, u32)> {
+        None
+    }
+
+    fn supports_grammar(&self) -> bool {
+        false
+    }
     fn block_size(&self) -> usize;
     fn max_request_blocks(&self) -> usize;
     fn max_context_tokens(&self) -> usize;
@@ -2512,6 +2564,17 @@ fn ensure_lora_capacity(
 }
 
 impl ModelExecutor for Qwen3Executor {
+    fn grammar_tokenizer_info(&self) -> Option<(usize, u32)> {
+        Some((
+            self.metadata.config.decodable_vocab,
+            *self.metadata.stop_token_ids.first()?,
+        ))
+    }
+
+    fn supports_grammar(&self) -> bool {
+        self.workers.is_empty() && self.overlap.is_none()
+    }
+
     fn block_size(&self) -> usize {
         self.metadata.block_size
     }
@@ -2840,6 +2903,10 @@ impl ModelExecutor for Qwen3Executor {
     }
 
     fn execute_prefill(&mut self, plan: PrefillPlan<'_>) -> Result<PrefillResult> {
+        anyhow::ensure!(
+            self.supports_grammar() || (plan.requests.iter().all(|r| r.grammar.is_none())),
+            "grammar requests require single-GPU Qwen3 without decode overlap"
+        );
         // 1. Take up RequestKvs (first chunk only), clamp chunk budgets,
         // schedule KV for this step's tokens
         let mut requests = plan.requests.to_vec();
@@ -2916,6 +2983,10 @@ impl ModelExecutor for Qwen3Executor {
     }
 
     fn execute_decode(&mut self, plan: DecodePlan<'_>) -> Result<DecodeResult> {
+        anyhow::ensure!(
+            self.supports_grammar() || (plan.requests.iter().all(|r| r.grammar.is_none())),
+            "grammar requests require single-GPU Qwen3 without decode overlap"
+        );
         if !self.metadata.config.decode_group_is_compiled() {
             let unified = self.execute_unified(UnifiedPlan {
                 prefill_requests: &[],
@@ -3012,6 +3083,12 @@ impl ModelExecutor for Qwen3Executor {
     }
 
     fn execute_unified(&mut self, plan: UnifiedPlan<'_>) -> Result<UnifiedResult> {
+        anyhow::ensure!(
+            self.supports_grammar()
+                || (plan.prefill_requests.iter().all(|r| r.grammar.is_none())
+                    && plan.decode_requests.iter().all(|r| r.grammar.is_none())),
+            "grammar requests require single-GPU Qwen3 without decode overlap"
+        );
         // The scheduler resolves any prior async prefill before this step; a
         // pending one here is a broken contract. Checked before any KV commit.
         anyhow::ensure!(
@@ -3560,6 +3637,7 @@ struct LocalQwen3Lane {
     padding_block_id: i32,
     /// Set by the sweep's `Finalize`; arms the TP replay fail-loud in serving.
     precapture_complete: bool,
+    guided_scratch: Option<pegainfer_sample::GuidedSampleScratch>,
 }
 
 /// Stored state for an async prefill that was launched but not yet synced.
@@ -3634,6 +3712,7 @@ impl LocalQwen3Lane {
             layout,
             bufs,
             sample_scratch,
+            guided_scratch: None,
             unified_plan,
             steps_buf: Vec::new(),
             max_prefill_tokens,
@@ -3835,6 +3914,29 @@ impl LocalQwen3Lane {
         )
     }
 
+    fn select_step_tokens_with_grammar(
+        &mut self,
+        logits: &mut HiddenStates,
+        params: &[&SamplingParams],
+        steps: impl Iterator<Item = u64>,
+        sample_seed: u64,
+        grammars: &[Option<pegainfer_sample::grammar::GrammarState>],
+    ) -> Result<Vec<u32>> {
+        self.ensure_sample_scratch_rows(params.len())?;
+        self.steps_buf.clear();
+        self.steps_buf.extend(steps);
+        pegainfer_sample::select_batch_request_grammar(
+            self.model.device_ctx(),
+            logits,
+            params,
+            &self.steps_buf,
+            sample_seed,
+            grammars,
+            &mut self.guided_scratch,
+            &mut self.sample_scratch,
+        )
+    }
+
     /// Trace committed rows under [`COMMIT_TRACE_TARGET`]. Each entry is
     /// `(request, logits row, sequence position the row commits)`; the row
     /// logs its top two decodable tokens and their logits, the lower id first
@@ -3920,6 +4022,12 @@ impl LocalQwen3Lane {
         let max_batch = *BATCH_BUCKETS.last().unwrap();
         let cap = self.dflash.as_ref().map_or(0, DFlashLaneState::hedge_cap);
         if cap == 0 || scratch_end == self.total_blocks {
+            return Ok(None);
+        }
+        // A hedged round verifies several chains per request, but a grammar
+        // mask is defined per chain position; constrained rounds take the
+        // plain pass instead.
+        if requests.iter().any(|req| req.grammar.is_some()) {
             return Ok(None);
         }
 
@@ -4250,6 +4358,8 @@ impl LocalQwen3Lane {
         // and context record (`&mut self.dflash` / `&mut self.eagle3`) don't
         // alias a `self` borrow.
         let mut bufs = self.verify_bufs.take().expect("verify buffers just set");
+        let grammar_states: Vec<Option<&pegainfer_sample::grammar::GrammarState>> =
+            requests.iter().map(|req| req.grammar.as_ref()).collect();
         let result = (|| -> Result<VerifyResult> {
             if self.dflash.as_ref().is_some_and(|d| d.hedge_cap() > 0) {
                 if let Some(result) = self.try_execute_hedged_verify(
@@ -4283,6 +4393,25 @@ impl LocalQwen3Lane {
             if gated && let Some(dflash) = self.dflash.as_mut() {
                 dflash.proposal_rows.clear();
             }
+            // Structured outputs: constrain every row by the grammar state at
+            // its position in the draft chain, in place, before any selection
+            // (greedy argmax, per-row sampling and DFlash2 probability-ratio
+            // acceptance all read these logits). Constrained sessions stay in
+            // an open speculation until settled below.
+            let grammar_spans: Vec<pegainfer_sample::grammar::VerifySpan<'_>> = requests
+                .iter()
+                .map(|req| pegainfer_sample::grammar::VerifySpan {
+                    state: req.grammar.as_ref(),
+                    tokens: req.as_slice(),
+                })
+                .collect();
+            pegainfer_sample::grammar::mask_verify_request_grammar(
+                self.model.device_ctx(),
+                bufs.all_logits_mut(),
+                &grammar_spans,
+                &mut self.guided_scratch,
+                &self.sample_scratch,
+            )?;
             let mut request_results =
                 if let Some(results) = self.sample_selector_verify(requests, bufs.all_logits())? {
                     results
@@ -4306,6 +4435,13 @@ impl LocalQwen3Lane {
                     &self.model.config().stop_token_ids,
                 );
             }
+            // Advance each grammar by exactly the tokens this verify emitted
+            // (after terminal truncation), never by rejected drafts.
+            let emitted: Vec<&[u32]> = request_results
+                .iter()
+                .map(|result| result.accepted_tokens.as_slice())
+                .collect();
+            pegainfer_sample::grammar::settle_verify_request_grammar(&grammar_states, &emitted)?;
             if log::log_enabled!(target: COMMIT_TRACE_TARGET, log::Level::Trace) {
                 let mut first_row = 0;
                 let mut rows = Vec::new();
@@ -4340,6 +4476,11 @@ impl LocalQwen3Lane {
                 requests: request_results,
             })
         })();
+        if result.is_err() {
+            // A failed verify emitted nothing: close any speculation the mask
+            // pass left open so the sessions stay at their committed state.
+            let _ = pegainfer_sample::grammar::abort_verify_request_grammar(&grammar_states);
+        }
         self.verify_bufs = Some(bufs);
         result
     }

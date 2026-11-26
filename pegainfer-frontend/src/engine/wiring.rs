@@ -94,6 +94,7 @@ pub struct SchedulerHandle {
     /// What [`Self::submit`] lets through. [`Engine::new`] sets the engine's
     /// declaration; a bare [`scheduler_pair`] refuses nothing.
     features: RequestFeatures,
+    pub(crate) grammar_supported: bool,
 }
 
 impl SchedulerHandle {
@@ -150,6 +151,10 @@ impl SchedulerHandle {
         control
     }
 
+    pub fn supports_grammar(&self) -> bool {
+        self.grammar_supported
+    }
+
     /// The step stream, handed out once (there is one stream and one
     /// consumer — the protocol stack's translation loop).
     pub fn take_steps(&mut self) -> Option<StepReceiver> {
@@ -190,6 +195,7 @@ pub fn scheduler_pair() -> (SchedulerHandle, SchedulerBackend) {
             step_tx: step_tx.clone(),
             exited: exited.clone(),
             features: RequestFeatures::ALL,
+            grammar_supported: false,
         },
         SchedulerBackend {
             submissions: submit_rx,

@@ -27,6 +27,7 @@ fn test_request(label: &str, prompt_tokens: Vec<u32>, max_tokens: usize) -> Requ
         prompt_logprobs: None,
         trace_parent: None,
         client_label: Some(Arc::from(label)),
+        grammar: None,
     }
 }
 
@@ -87,6 +88,7 @@ fn active_request(
     ActiveRequest35 {
         id: req.id,
         client_label: req.request.client_label,
+        grammar: None,
         backend_state: ActiveBackendState::Tp {
             request_id: RequestId::new(worker_id),
             slot_idx: 0,

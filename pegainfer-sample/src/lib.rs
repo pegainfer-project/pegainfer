@@ -743,3 +743,12 @@ mod tests {
         assert!(token_logprob_from_row(&row, 9, 1).is_none());
     }
 }
+
+#[cfg(feature = "grammar")]
+pub mod grammar;
+#[cfg(feature = "grammar")]
+pub use grammar::GuidedSampleScratch;
+#[cfg(feature = "grammar")]
+pub use grammar::select_batch_guided;
+#[cfg(feature = "grammar")]
+pub use grammar::select_batch_request_grammar;

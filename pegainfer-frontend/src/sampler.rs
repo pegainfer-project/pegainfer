@@ -95,3 +95,16 @@ mod tests {
         assert_eq!(top_k_one.validate(), Err("top_p must be in (0, 1]"));
     }
 }
+
+/// Exactly one constraint per request. `Lark` uses llguidance's Lark syntax.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GrammarConstraint {
+    JsonSchema(serde_json::Value),
+    JsonObject,
+    Regex(String),
+    Choice(Vec<String>),
+    Lark(String),
+    /// Raw structural format descriptor; lowered by the sampler.
+    StructuralTag(String),
+}

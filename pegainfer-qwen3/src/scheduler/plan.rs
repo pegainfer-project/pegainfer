@@ -267,13 +267,16 @@ fn build_speculative_verify_items(
         debug_assert!(remaining > 0, "active request must have output budget");
         let mut token_ids = draft.token_ids.clone();
         token_ids.truncate(remaining);
-        requests.push(VerifyStepItem::new(
-            draft.request_id,
-            token_ids,
-            active.params,
-            active.stop_policy.clone(),
-            active.generated_count as u64,
-        ));
+        requests.push(
+            VerifyStepItem::new(
+                draft.request_id,
+                token_ids,
+                active.params,
+                active.stop_policy.clone(),
+                active.generated_count as u64,
+            )
+            .with_grammar(active.grammar.clone()),
+        );
     }
     requests
 }
@@ -291,6 +294,7 @@ fn build_gated_verify_items(active: &[ActiveRequestState]) -> Vec<VerifyStepItem
                 req.stop_policy.clone(),
                 req.generated_count as u64,
             )
+            .with_grammar(req.grammar.clone())
         })
         .collect()
 }
@@ -301,6 +305,7 @@ fn build_prefill_items(pending: &[PendingRequest], indices: &[usize]) -> Vec<Pre
         .map(|&index| {
             let r = &pending[index];
             PrefillStepItem {
+                grammar: r.grammar.clone(),
                 request_id: r.request_id,
                 prompt_tokens: r.prompt_tokens.clone(),
                 max_output_tokens: r.max_tokens,
@@ -327,6 +332,7 @@ fn build_decode_items(active: &[ActiveRequestState], indices: &[usize]) -> Vec<D
         .map(|&index| {
             let r = &active[index];
             DecodeStepItem {
+                grammar: r.grammar.clone(),
                 request_id: r.request_id,
                 token_id: r.last_token,
                 params: r.params,
@@ -362,6 +368,8 @@ mod tests {
 
     fn pending() -> PendingRequest {
         PendingRequest {
+            grammar_constraint: None,
+            grammar: None,
             request_id: RequestId::new(0),
             lora_adapter: None,
             prompt_tokens: vec![1, 2, 3],
@@ -378,6 +386,7 @@ mod tests {
 
     fn active(generated_count: usize, max_tokens: usize) -> ActiveRequestState {
         ActiveRequestState {
+            grammar: None,
             request_id: RequestId::new(7),
             lora_adapter: None,
             last_token: 42,
@@ -404,6 +413,7 @@ mod tests {
     fn speculative_batch(count: usize) -> Vec<ActiveRequestState> {
         (0..count)
             .map(|i| ActiveRequestState {
+                grammar: None,
                 request_id: RequestId::new(i as u64 + 1),
                 lora_adapter: None,
                 last_token: 42,

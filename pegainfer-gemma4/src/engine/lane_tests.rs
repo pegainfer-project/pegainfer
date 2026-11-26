@@ -97,6 +97,7 @@ impl Harness {
                 prompt_logprobs,
                 trace_parent: None,
                 client_label: None,
+                grammar: None,
             })
     }
 

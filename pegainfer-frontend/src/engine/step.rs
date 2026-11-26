@@ -82,6 +82,8 @@ pub struct Request {
     /// External request name for scheduler-side logs only; never used for
     /// routing (that is [`RequestId`]).
     pub client_label: Option<std::sync::Arc<str>>,
+    /// Completion constraint description; compiled by the sampler before admission.
+    pub grammar: Option<crate::sampler::GrammarConstraint>,
 }
 
 /// One submitted request as the scheduler receives it: the id of its open
@@ -205,6 +207,9 @@ pub enum RejectReason {
     UnknownLoraAdapter { name: String },
     /// The request asks for a feature this engine does not implement.
     Unsupported { feature: String },
+    /// The structured-output constraint is malformed (bad regex, schema or
+    /// grammar syntax). A property of the request value, not of the engine.
+    InvalidGrammar { message: String },
 }
 
 impl fmt::Display for RejectReason {
@@ -249,6 +254,7 @@ impl fmt::Display for RejectReason {
             Self::Unsupported { feature } => {
                 write!(f, "this engine does not support {feature}")
             }
+            Self::InvalidGrammar { message } => f.write_str(message),
         }
     }
 }
@@ -278,4 +284,27 @@ pub enum Terminal {
         prompt_tokens: usize,
         completion_tokens: usize,
     },
+}
+
+#[cfg(test)]
+mod reject_reason_tests {
+    use super::RejectReason;
+
+    #[test]
+    fn invalid_grammar_is_reported_verbatim_not_as_a_missing_feature() {
+        let invalid = RejectReason::InvalidGrammar {
+            message: "grammar compilation failed: invalid regex".into(),
+        };
+        assert_eq!(
+            invalid.to_string(),
+            "grammar compilation failed: invalid regex"
+        );
+        let unsupported = RejectReason::Unsupported {
+            feature: "kv_transfer".into(),
+        };
+        assert_eq!(
+            unsupported.to_string(),
+            "this engine does not support kv_transfer"
+        );
+    }
 }

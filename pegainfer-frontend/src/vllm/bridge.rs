@@ -262,7 +262,14 @@ impl LocalEngineBridge {
             return send_refusal(self.engine_index, output_tx, request_id, None);
         };
 
-        if let Some(unsupported) = crate::vllm::wire::unsupported_request_params(&sampling_params) {
+        if let Some(unsupported) = crate::vllm::wire::unsupported_request_params(&sampling_params)
+            .or_else(|| {
+                sampling_params
+                    .structured_outputs
+                    .as_ref()
+                    .map(|_| "structured outputs are unsupported by this legacy engine".to_string())
+            })
+        {
             warn!("request {request_id} rejected: {unsupported}");
             return send_refusal(
                 self.engine_index,

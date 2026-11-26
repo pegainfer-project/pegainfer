@@ -138,6 +138,7 @@ pub(crate) fn start_qwen3(
         seed,
         max_prefill_tokens,
         false,
+        Some(Path::new(model_path).join("tokenizer.json")),
     ))
 }
 
@@ -168,6 +169,7 @@ pub(crate) fn start_qwen3_with_lora_control(
         seed,
         max_prefill_tokens,
         true,
+        Some(Path::new(model_path).join("tokenizer.json")),
     ))
 }
 
@@ -178,6 +180,7 @@ pub(crate) fn start_with_executor<E>(
     seed: u64,
     max_prefill_tokens: usize,
     lora_control: bool,
+    grammar_tokenizer: Option<std::path::PathBuf>,
 ) -> Engine
 where
     E: ModelExecutor + 'static,
@@ -207,7 +210,13 @@ where
     } else {
         (None, None)
     };
-    let scheduler = Qwen3Scheduler::new(executor, seed, max_prefill_tokens, kv_total, lora_rx);
+    let grammar_compiler = grammar_tokenizer.and_then(|path| {
+        executor
+            .grammar_tokenizer_info()
+            .map(|(vocab, eos)| pegainfer_sample::grammar::GrammarCompiler::new(path, vocab, eos))
+    });
+    let mut scheduler = Qwen3Scheduler::new(executor, seed, max_prefill_tokens, kv_total, lora_rx);
+    scheduler.grammar_compiler = grammar_compiler;
     Engine::new(
         vec![spawn_scheduler("qwen3-scheduler", scheduler)],
         EngineInfo {
@@ -227,6 +236,7 @@ where
 
 pub(crate) struct Qwen3Scheduler<E: ModelExecutor> {
     executor: E,
+    grammar_compiler: Option<pegainfer_sample::grammar::GrammarCompiler>,
     rng: StdRng,
     max_prefill_tokens: usize,
     kv_total: u64,
@@ -276,6 +286,7 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
     ) -> Self {
         Self {
             executor,
+            grammar_compiler: None,
             rng: StdRng::seed_from_u64(seed),
             max_prefill_tokens,
             kv_total,
@@ -290,6 +301,48 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
             post_control_deferred: Vec::new(),
             prefix_cache_queries: 0,
             prefix_cache_hits: 0,
+        }
+    }
+
+    /// Compile once before KV admission; malformed constraints reject only
+    /// their request and cannot poison the running engine.
+    fn compile_pending_grammars(&mut self, ledger: &mut RequestLedger) {
+        if !self
+            .deferred
+            .iter()
+            .any(|req| req.grammar_constraint.is_some())
+        {
+            return;
+        }
+        let pending = std::mem::take(&mut self.deferred);
+        for mut req in pending {
+            if let Some(constraint) = req.grammar_constraint.take() {
+                let Some(compiler) = self.grammar_compiler.as_mut() else {
+                    self.reject_pending(
+                        &req,
+                        RejectReason::Unsupported {
+                            feature: "structured outputs (grammar compiler unavailable)".into(),
+                        },
+                        ledger,
+                    );
+                    continue;
+                };
+                let result = compiler.compile(&constraint);
+                match result {
+                    Ok(session) => req.grammar = Some(session),
+                    Err(error) => {
+                        self.reject_pending(
+                            &req,
+                            RejectReason::InvalidGrammar {
+                                message: format!("{error:#}"),
+                            },
+                            ledger,
+                        );
+                        continue;
+                    }
+                }
+            }
+            self.deferred.push(req);
         }
     }
 
@@ -624,6 +677,28 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
 }
 
 impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
+    fn supports_grammar(&self) -> bool {
+        self.executor.supports_grammar() && self.grammar_compiler.is_some()
+    }
+
+    fn validate_grammar(&self, request: &pegainfer_frontend::engine::Request) -> Result<()> {
+        if request.grammar.is_some() {
+            anyhow::ensure!(
+                self.supports_grammar(),
+                "structured outputs require single-GPU Qwen3 without decode overlap"
+            );
+            let eos = self
+                .grammar_compiler
+                .as_ref()
+                .expect("checked grammar support")
+                .eos_token();
+            request
+                .stop_policy
+                .validate_grammar_eos(eos, |id| self.executor.is_stop_token(id))?;
+        }
+        Ok(())
+    }
+
     fn submit(&mut self, request: QueuedRequest) {
         // Already-aborted requests ride the normal path: admission re-checks
         // the abort flag and retires them (`admit_or_retire`).
@@ -666,6 +741,7 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
             self.apply_effects(effects, ledger);
         }
         self.retire_aborted_waiting(ledger);
+        self.compile_pending_grammars(ledger);
 
         // 2. Reclaim settled prefetches, then offer fresh requests to
         // prefetch. Control commands gate generation, so only offer once no
@@ -682,6 +758,7 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
             self.drain_idle_control();
             if self.pending_control.is_empty() && !self.post_control_deferred.is_empty() {
                 self.deferred.append(&mut self.post_control_deferred);
+                self.compile_pending_grammars(ledger);
             }
         }
 

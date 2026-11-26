@@ -25,6 +25,20 @@ const IDLE_PARK_TIMEOUT: Duration = Duration::from_millis(50);
 /// One scheduler's runtime behavior. Runs on a dedicated OS thread spawned
 /// by [`spawn_scheduler`]; `Send` suffices.
 pub trait Scheduler: Send {
+    /// Whether the currently configured execution path enforces grammars.
+    fn supports_grammar(&self) -> bool {
+        false
+    }
+
+    /// Direct engine callers receive the same validation as protocol callers.
+    fn validate_grammar(&self, request: &super::Request) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            request.grammar.is_none() || self.supports_grammar(),
+            "structured outputs in this execution configuration"
+        );
+        Ok(())
+    }
+
     /// Take ownership of one submitted request. Ownership transfer only —
     /// every verdict (admit/reject/retire) is written to the ledger from
     /// [`Self::step`], the single emission site. Nothing is lost by
@@ -64,9 +78,10 @@ pub trait Scheduler: Send {
 /// Spawn one scheduler: mint the wiring, start the driver thread, return the
 /// frontend end. `name` names the OS thread (shows in `top`/gdb).
 pub fn spawn_scheduler<S: Scheduler + 'static>(name: &str, scheduler: S) -> LiveScheduler {
-    let (handle, backend) = scheduler_pair();
+    let (mut handle, backend) = scheduler_pair();
     let health = super::health::EngineHealth::new();
     let drive_health = health.clone();
+    handle.grammar_supported = scheduler.supports_grammar();
     let join = std::thread::Builder::new()
         .name(name.to_string())
         .spawn(move || drive_with_health(scheduler, backend, &drive_health))
@@ -110,7 +125,16 @@ pub fn drive_with_health<S: Scheduler>(
             match submissions.try_recv() {
                 Ok(envelope) => {
                     let queued = ledger.register(envelope);
-                    scheduler.submit(queued);
+                    if let Err(error) = scheduler.validate_grammar(&queued.request) {
+                        ledger.reject(
+                            queued.id,
+                            super::RejectReason::Unsupported {
+                                feature: error.to_string(),
+                            },
+                        );
+                    } else {
+                        scheduler.submit(queued);
+                    }
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
@@ -238,6 +262,7 @@ mod tests {
             prompt_logprobs: None,
             trace_parent: None,
             client_label: None,
+            grammar: None,
         }
     }
 

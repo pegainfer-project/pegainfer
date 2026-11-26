@@ -86,6 +86,101 @@ async fn validate_prefill_only_inner(
         .context("vLLM router failed to handle prefill-only request")
 }
 
+/// Reject early-stop combinations before vLLM's text-level renderer can
+/// truncate a grammar-valid prefix and call it a completed structured output.
+pub(crate) fn structured_output_routes(
+    router: Router,
+    supported: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> Router {
+    Router::new()
+        .route("/v1/completions", post(validate_structured_output))
+        .route("/v1/chat/completions", post(validate_structured_output))
+        .with_state((router.clone(), supported))
+        .fallback_service(router)
+}
+
+async fn validate_structured_output(
+    axum::extract::State((router, supported)): axum::extract::State<(
+        Router,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>,
+    request: Request,
+) -> Response {
+    match validate_structured_output_inner(router, supported, request).await {
+        Ok(response) => response,
+        Err(error) => (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":format!("{error:#}"),"type":"invalid_request_error","code":"invalid_request_error"}}))).into_response(),
+    }
+}
+
+async fn validate_structured_output_inner(
+    router: Router,
+    supported: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    request: Request,
+) -> anyhow::Result<Response> {
+    let (mut parts, body) = request.into_parts();
+    let body = to_bytes(body, REQUEST_BODY_LIMIT)
+        .await
+        .context("failed to read OpenAI request body")?;
+    let value: serde_json::Value =
+        serde_json::from_slice(&body).context("failed to parse OpenAI request JSON")?;
+    let constrained = value
+        .get("structured_outputs")
+        .is_some_and(|v| !v.is_null())
+        || value
+            .get("response_format")
+            .and_then(|v| v.get("type"))
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|t| t != "text");
+    if constrained {
+        if let Some(options) = value.get("structured_outputs") {
+            anyhow::ensure!(
+                options
+                    .get("disable_any_whitespace")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true)
+                    && options
+                        .get("disable_additional_properties")
+                        .and_then(serde_json::Value::as_bool)
+                        != Some(true)
+                    && options
+                        .get("whitespace_pattern")
+                        .is_none_or(serde_json::Value::is_null),
+                "structured output option overrides are not supported; express restrictions in the JSON schema or grammar"
+            );
+        }
+        anyhow::ensure!(
+            supported.load(std::sync::atomic::Ordering::Acquire),
+            "structured outputs require single-GPU Qwen3 without decode overlap"
+        );
+        let stop_requested = value
+            .get("stop")
+            .is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));
+        anyhow::ensure!(
+            !stop_requested,
+            "stop strings with structured outputs are not supported"
+        );
+        anyhow::ensure!(
+            value.get("ignore_eos").and_then(serde_json::Value::as_bool) != Some(true),
+            "ignore_eos with structured outputs is not supported"
+        );
+        anyhow::ensure!(
+            value
+                .get("stop_token_ids")
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(Vec::is_empty),
+            "custom stop token IDs with structured outputs are not supported"
+        );
+    }
+    parts.headers.insert(
+        axum::http::header::CONTENT_LENGTH,
+        axum::http::HeaderValue::from_str(&body.len().to_string())?,
+    );
+    router
+        .oneshot(Request::from_parts(parts, Body::from(body)))
+        .await
+        .context("vLLM router failed to handle structured-output request")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

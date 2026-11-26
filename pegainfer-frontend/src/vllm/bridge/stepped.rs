@@ -281,7 +281,7 @@ impl SteppedEngineBridge {
     }
 
     fn handle_message(
-        &self,
+        &mut self,
         message: ZmqMessage,
         streams: &mut HashMap<RequestId, SteppedStream>,
         names: &mut HashMap<String, RequestId>,
@@ -327,7 +327,7 @@ impl SteppedEngineBridge {
     }
 
     fn start_request(
-        &self,
+        &mut self,
         request: EngineCoreRequest,
         streams: &mut HashMap<RequestId, SteppedStream>,
         names: &mut HashMap<String, RequestId>,
@@ -391,6 +391,22 @@ impl SteppedEngineBridge {
             );
         }
 
+        let grammar = match crate::vllm::structured::constraint(
+            &sampling_params,
+            self.scheduler.supports_grammar(),
+        ) {
+            Ok(grammar) => grammar,
+            Err(error) => {
+                let message = format!("{error:#}");
+                warn!("request {request_id} rejected: {message}");
+                return send_refusal(
+                    self.engine_index,
+                    output_tx,
+                    request_id,
+                    Some(rejection(message)),
+                );
+            }
+        };
         let lora_adapter = match lora_adapter_from_sampling_params(&sampling_params) {
             Ok(adapter) => adapter,
             Err(error) => {
@@ -487,6 +503,7 @@ impl SteppedEngineBridge {
                 prompt_logprobs: requested_prompt_logprobs(&sampling_params),
                 trace_parent,
                 client_label: Some(Arc::from(request_id.as_str())),
+                grammar,
             },
             Some(RetireGuard::new(permit)),
         );
@@ -748,6 +765,7 @@ mod tests {
             prompt_logprobs: None,
             trace_parent: None,
             client_label: None,
+            grammar: None,
         }
     }
 
@@ -857,7 +875,7 @@ mod tests {
     fn negative_engine_core_logprob_counts_are_rejected_before_submission() {
         for (completion, prompt) in [(Some(-2), None), (None, Some(-2))] {
             let (handle, backend) = scheduler_pair();
-            let bridge = bridge(handle);
+            let mut bridge = bridge(handle);
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let mut streams = HashMap::new();
             bridge
@@ -894,7 +912,7 @@ mod tests {
     #[test]
     fn prompt_only_flushes_and_malformed_prompt_aborts_its_request() {
         let (handle, mut backend) = scheduler_pair();
-        let bridge = bridge(handle);
+        let mut bridge = bridge(handle);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut streams = HashMap::new();
         bridge

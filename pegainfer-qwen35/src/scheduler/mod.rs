@@ -122,6 +122,7 @@ const QWEN35_FEATURES: RequestFeatures = RequestFeatures {
 struct ActiveRequest35 {
     id: FrontendRequestId,
     client_label: Option<Arc<str>>,
+    grammar: None,
     backend_state: ActiveBackendState,
     last_token: u32,
     max_tokens: usize,

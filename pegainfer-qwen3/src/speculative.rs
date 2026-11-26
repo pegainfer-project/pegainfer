@@ -51,6 +51,11 @@ pub(crate) struct VerifyStepItem {
     /// Request-local decode step of the span's first row: the number of tokens
     /// the request has already generated.
     pub(crate) first_step: u64,
+    /// The request's structured-output grammar. Every verify row is masked by
+    /// the grammar state at that row's position in the draft chain (see
+    /// [`pegainfer_sample::grammar::mask_verify_request_grammar`]); the
+    /// session is only advanced by the tokens the verify actually emits.
+    pub(crate) grammar: Option<pegainfer_sample::grammar::GrammarState>,
 }
 
 impl VerifyStepItem {
@@ -67,6 +72,7 @@ impl VerifyStepItem {
             params,
             stop_policy,
             first_step,
+            grammar: None,
         }
     }
 
@@ -74,6 +80,14 @@ impl VerifyStepItem {
     /// commit the same token at, so a seeded request draws the same stream.
     pub(crate) fn sample_steps(&self) -> std::ops::Range<u64> {
         self.first_step..self.first_step + self.token_ids.len() as u64
+    }
+
+    pub(crate) fn with_grammar(
+        mut self,
+        grammar: Option<pegainfer_sample::grammar::GrammarState>,
+    ) -> Self {
+        self.grammar = grammar;
+        self
     }
 
     pub(crate) fn as_slice(&self) -> &[u32] {

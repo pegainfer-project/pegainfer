@@ -1,6 +1,6 @@
 # pegainfer-sample — the shared sampling layer
 
-**TL;DR:** `pegainfer-sample` is the crate qwen3, qwen35 and Gemma 4 route through to turn a logits arena into next-token ids (`select_batch`) and into logprobs (`token_logprob_from_row`, or the batched `token_logprobs_batch`). It replaces `pegainfer-core::ops::select_batch_tokens_into` (deleted) and the three copies of `compute_logprobs_from_cpu`/`host_token_logprob`. Kimi keeps its sharded-vocab greedy argmax (a DP concern the crate can't express) but routes non-greedy sampling and logprobs through here. GLM5.2 keeps its own greedy path too, takes only the re-exported `gpu_sample_batch_into` for non-greedy rows, and refuses logprob requests. DeepSeek-V2-Lite does **not** route through: it is greedy-only and picks with a bare GPU argmax via `core::ops::argmax`, so it needs no batched sampling policy.
+**TL;DR:** `pegainfer-sample` is the crate qwen3, qwen35 and Gemma 4 route through to turn a logits arena into next-token ids (`select_batch`) and into logprobs (`token_logprob_from_row`, or the batched `token_logprobs_batch`). Its optional `grammar` module also owns llguidance compilation, cached templates, request sessions and batched grammar masking. It replaces `pegainfer-core::ops::select_batch_tokens_into` (deleted) and the three copies of `compute_logprobs_from_cpu`/`host_token_logprob`. Kimi keeps its sharded-vocab greedy argmax (a DP concern the crate can't express) but routes non-greedy sampling and logprobs through here. GLM5.2 keeps its own greedy path too, takes only the re-exported `gpu_sample_batch_into` for non-greedy rows, and refuses logprob requests. DeepSeek-V2-Lite does **not** route through: it is greedy-only and picks with a bare GPU argmax via `core::ops::argmax`, so it needs no batched sampling policy.
 
 Last touched: 2026-11
 
@@ -21,6 +21,14 @@ It deliberately does **not** depend on `pegainfer-core` (which would be a cycle 
 - **`SampleScratch`** — the allocate-once device buffers for `select_batch`, sized `max_rows × vocab`. Consolidates the six loose scratch buffers callers used to thread by hand (row indices, argmax partials ×2, top-1 values, argmax out, the FlashInfer sampling scratch) into one struct. Decode needs pointer-stable buffers, so it is reused across steps, never reallocated per step. `max_rows()` lets a caller grow it when a batch exceeds the bucket it was sized for. The vocab width is baked into every buffer, so `select_batch` rejects a logits arena of a different width — a mismatch would otherwise be a silent kernel OOB rather than a clean error.
 - **`token_logprob_from_row<T: Copy + Into<f32>>(row, picked, top_k) -> Option<TokenLogprob>`** — host log-softmax of the picked token plus the top-k. Generic over the row element so qwen feeds `f32` (already host-side) and Kimi feeds `bf16` straight from the device arena, with **no widening copy**. The crate also re-exports `gpu_sample_batch_into` / `BatchSamplingRow` / `BatchSamplingScratch` for the one caller (Kimi) that drives its own greedy pass.
 
+## Guided decoding ownership
+
+With the optional `grammar` feature, `pegainfer-sample::grammar` owns `GrammarEngine`, the lazy model-tokenizer `GrammarCompiler`, request-local `GrammarSession`/`GrammarState`, `BatchMasker`, `GuidedSampleScratch`, and the guided sampler entry points. Pinned llguidance 1.9.1, Rayon and serde_json are optional direct dependencies. The frontend owns only the pure `GrammarConstraint` request contract; the sampler re-exports it as `Grammar`. This keeps compilation and token-selection policy together without introducing a frontend → sampler dependency cycle. The former standalone grammar crate has been removed.
+
+Qwen3 compiles descriptions once before KV admission. Invalid grammars reject their request, while ordinary serving never imports the tokenizer trie. Each request gets an independent parser cloned from the bounded template cache. The scheduler retains sessions across pending/prefill/decode transitions and drops them at cancellation or retirement. Ordered CPU masks are uploaded to the kernel-owned reusable buffers and applied before greedy selection or sampling filters; the selected committed token advances its parser exactly once. All-unconstrained batches take the existing sampler path. CUDA kernel/FFI/buffer ownership stays in `pegainfer-kernels`.
+
+See [grammar masking](../scheduler/grammar-masking.md) for lifecycle invariants, verified commands and real-model evidence. Current serving support is single-GPU Qwen3 without decode overlap, including speculative (DFlash/EAGLE-3) verify. Other model adapters are follow-up work.
+
 ## Two decisions worth keeping
 
 **The effectively-greedy predicate.** A row takes the deterministic argmax path when it is explicitly greedy **or** when `top_p <= 1/vocab`. The softmax maximum is always `>= 1/vocab`, so that bound makes the nucleus exactly one token — the argmax. Routing it to argmax keeps an effectively-greedy request reproducible: the rejection sampler would otherwise pick an arbitrary member of a bf16-tied top, and (since the seed is per-step, not per-request) that would surface as nondeterminism. The `top_p > 0.0 && top_p.is_finite()` guards matter — a degenerate `top_p = 0` must fall through to the sampler, not argmax.
@@ -39,6 +47,7 @@ One engine seed at startup (`StdRng::seed_from_u64`), advanced to a fresh `u64` 
 
 - `pegainfer-sample` lib tests (CPU, no GPU): `token_logprob_from_row` over bf16 + f32 inputs, exact log-softmax, tie order, k>vocab, empty/out-of-range guards.
 - `pegainfer-sample/tests/select_batch.rs` (GPU, model-free): greedy/sampling/mixed routing, per-row placement, scratch reuse, the tiny-top_p-under-bf16-ties regression, and the capacity-rejection invariant.
+- Grammar component tests: five CPU parser/cache/batch tests, the structural descriptor/lowering unit test, and three GPU mask/sampler tests. Qwen3’s real `guided_decoding` gate submits pure descriptors and covers malformed compilation recovery.
 - Model gates downstream: qwen3 `sampling_behavior` + `hf_golden_gate`, qwen35 `sampling_behavior` + `e2e_scheduler`.
 
 ## Next step

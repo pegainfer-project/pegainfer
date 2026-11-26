@@ -45,6 +45,24 @@ impl StopPolicy {
         }
     }
 
+    /// A constrained request must terminate with grammar EOS, never an early
+    /// non-model stop token. Output-length limits still report Length.
+    pub fn validate_grammar_eos(
+        &self,
+        eos: u32,
+        is_model_eos: impl Fn(u32) -> bool,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.classify(eos, &is_model_eos).is_some(),
+            "grammar EOS is disabled by the request stop policy"
+        );
+        anyhow::ensure!(
+            self.token_ids.iter().all(|&id| is_model_eos(id)),
+            "custom stop token IDs with structured outputs"
+        );
+        Ok(())
+    }
+
     /// Classify a token using vLLM's priority: EOS first, then the request's
     /// explicit stop-token set.
     #[must_use]
