@@ -183,6 +183,25 @@ impl Config35 {
     }
 }
 
+/// Checkpoint context ceiling, resolved with the precedence the config file
+/// states it: `text_config.max_position_embeddings` first, then the root field.
+///
+/// The loader and the CLI probe both resolve through here, so an explicit
+/// `--max-model-len` is validated against the same number the loaded config
+/// reports.
+pub(crate) fn resolve_max_position_embeddings(
+    text: Option<usize>,
+    root: Option<usize>,
+) -> std::result::Result<usize, ConfigError> {
+    let resolved = text
+        .or(root)
+        .ok_or(ConfigError::MissingMaxPositionEmbeddings)?;
+    if resolved == 0 {
+        return Err(ConfigError::NonPositiveMaxPositionEmbeddings);
+    }
+    Ok(resolved)
+}
+
 /// Validate a raw Qwen3.5 config into a [`Config35`].
 ///
 /// Every check here is a static, load-time invariant: an invalid model file is
@@ -224,13 +243,10 @@ impl TryFrom<RawConfig> for Config35 {
             return Err(ConfigError::ZeroRotaryDim);
         }
 
-        let max_position_embeddings = t
-            .max_position_embeddings
-            .or(root_max_position_embeddings)
-            .ok_or(ConfigError::MissingMaxPositionEmbeddings)?;
-        if max_position_embeddings == 0 {
-            return Err(ConfigError::NonPositiveMaxPositionEmbeddings);
-        }
+        let max_position_embeddings = resolve_max_position_embeddings(
+            t.max_position_embeddings,
+            root_max_position_embeddings,
+        )?;
 
         if t.linear_key_head_dim != GDN_AOT_KEY_HEAD_DIM
             || t.linear_value_head_dim != GDN_AOT_VALUE_HEAD_DIM

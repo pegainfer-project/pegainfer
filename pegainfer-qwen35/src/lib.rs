@@ -8,6 +8,7 @@
 
 mod batch_decode;
 pub(crate) mod batch_decode_graph;
+pub mod capacity;
 pub(crate) mod config;
 mod decode_buffers;
 mod executor;
@@ -35,6 +36,7 @@ use std::path::Path;
 
 use anyhow::Result;
 use anyhow::anyhow;
+pub use capacity::ServingCapacity;
 pub(crate) use config::probe_config_json;
 use pegainfer_frontend::engine::Engine;
 use pegainfer_frontend::engine::EngineLoadOptions;
@@ -43,8 +45,11 @@ pub use scheduler::DEFAULT_MAX_PREFILL_TOKENS;
 pub use scheduler::plan::StepCostModel;
 pub use scheduler::plan::StepPolicy;
 
-/// Maximum supported Qwen3.5 decode scheduler slots.
-const MAX_DECODE_BATCH: usize = batch_decode_graph::MAX_BATCH;
+/// Default per-step decode width limit (64).
+pub const DEFAULT_DECODE_WIDTH: usize = capacity::DEFAULT_DECODE_WIDTH;
+
+/// Default single-GPU max resident requests (2 x 64 = 128).
+pub const DEFAULT_SINGLE_GPU_MAX_RESIDENT: usize = capacity::DEFAULT_SINGLE_GPU_MAX_RESIDENT;
 
 /// Current safe Qwen3.5 Shared-SM overlap admission cap.
 ///
@@ -119,13 +124,15 @@ impl std::fmt::Display for Qwen35GdnBackend {
 pub fn start_engine(
     model_path: &Path,
     options: EngineLoadOptions,
-    max_batch: usize,
+    decode_width: usize,
+    max_resident: usize,
     max_prefill_tokens: usize,
 ) -> Result<Engine> {
     start_engine_with_capacity_and_overlap(
         model_path,
         options,
-        max_batch,
+        decode_width,
+        max_resident,
         max_prefill_tokens,
         Qwen35DecodeOverlap::Off,
         0,
@@ -141,7 +148,14 @@ pub struct Qwen35LaunchOptions {
     /// TP decode captures CUDA Graphs when the rank-local decode GQA group has
     /// a compiled kernel; uncompiled groups stay on the eager path.
     cuda_graph: bool,
-    max_batch: usize,
+    /// Per-step decode width (1..=64, default 64).
+    decode_width: usize,
+    /// Max resident requests per instance (single-GPU default 128, TP default 64).
+    max_resident: usize,
+    /// Serving context ceiling in tokens; `None` keeps the checkpoint's
+    /// `max_position_embeddings`. The ceiling sizes the minimum KV reservation,
+    /// the executable context limit, and the advertised `max_model_len`.
+    max_model_len: Option<usize>,
     max_prefill_tokens: usize,
     gdn_backend: Qwen35GdnBackend,
     prefix_cache_mib: usize,
@@ -154,7 +168,8 @@ impl Qwen35LaunchOptions {
         device_ordinal: usize,
         tp_size: usize,
         cuda_graph: bool,
-        max_batch: usize,
+        decode_width: usize,
+        max_resident: usize,
         max_prefill_tokens: usize,
         prefix_cache_mib: usize,
     ) -> Self {
@@ -162,12 +177,23 @@ impl Qwen35LaunchOptions {
             device_ordinal,
             tp_size,
             cuda_graph,
-            max_batch,
+            decode_width,
+            max_resident,
+            max_model_len: None,
             max_prefill_tokens,
             prefix_cache_mib,
             gdn_backend: Qwen35GdnBackend::Triton,
             step_policy: StepPolicy::Fixed,
         }
+    }
+
+    /// Cap the served context below the checkpoint's `max_position_embeddings`
+    /// so a short-context deployment keeps its KV reservation small. The value
+    /// must be positive and no larger than the checkpoint ceiling.
+    #[must_use]
+    pub fn with_max_model_len(mut self, max_model_len: usize) -> Self {
+        self.max_model_len = Some(max_model_len);
+        self
     }
 
     #[must_use]
@@ -202,7 +228,9 @@ pub fn launch_with_options(
             ep_backend: EpBackend::Nccl,
             seed: 42,
         },
-        options.max_batch,
+        options.decode_width,
+        options.max_resident,
+        options.max_model_len,
         options.max_prefill_tokens,
         decode_overlap,
         options.gdn_backend,
@@ -214,16 +242,21 @@ pub fn launch_with_options(
 /// Launch rules every caller meets. The CLI checks them before anything loads,
 /// and the launch checks them again for callers that skip the CLI.
 pub(crate) fn check_launch(
-    max_batch: usize,
+    decode_width: usize,
+    max_resident: usize,
+    max_model_len: Option<usize>,
     max_prefill_tokens: usize,
-    tensor_parallel: bool,
+    tp_world_size: usize,
     decode_overlap: Qwen35DecodeOverlap,
     step_policy: StepPolicy,
 ) -> Result<()> {
-    anyhow::ensure!(
-        (1..=MAX_DECODE_BATCH).contains(&max_batch),
-        "Qwen3.5 --max-batch must be in 1..={MAX_DECODE_BATCH}, got {max_batch}"
-    );
+    ServingCapacity::validate_request(decode_width, max_resident, tp_world_size)?;
+    if let Some(max_model_len) = max_model_len {
+        anyhow::ensure!(
+            max_model_len > 0,
+            "Qwen3.5 --max-model-len must be at least 1, got {max_model_len}"
+        );
+    }
     anyhow::ensure!(
         max_prefill_tokens > 0,
         "Qwen3.5 --max-prefill-tokens must be at least 1, got {max_prefill_tokens}"
@@ -254,11 +287,11 @@ pub(crate) fn check_launch(
     }
     if decode_overlap == Qwen35DecodeOverlap::SharedSm {
         anyhow::ensure!(
-            max_batch <= MAX_SHARED_SM_DECODE_BATCH,
-            "Qwen3.5 --decode-overlap=stream requires --max-batch <= {MAX_SHARED_SM_DECODE_BATCH}, got {max_batch}; larger decode buckets still fall back to the prefill GEMM handle"
+            decode_width <= MAX_SHARED_SM_DECODE_BATCH,
+            "Qwen3.5 --decode-overlap=stream requires --decode-width <= {MAX_SHARED_SM_DECODE_BATCH}, got {decode_width}; larger decode buckets still fall back to the prefill GEMM handle"
         );
     }
-    if tensor_parallel {
+    if tp_world_size > 1 {
         anyhow::ensure!(
             decode_overlap == Qwen35DecodeOverlap::Off,
             "Qwen3.5 --decode-overlap is single-GPU only; tensor parallelism has no prefill/decode overlap"
@@ -270,7 +303,8 @@ pub(crate) fn check_launch(
 pub fn start_engine_with_capacity_and_overlap(
     model_path: &Path,
     options: EngineLoadOptions,
-    max_batch: usize,
+    decode_width: usize,
+    max_resident: usize,
     max_prefill_tokens: usize,
     decode_overlap: Qwen35DecodeOverlap,
     prefix_cache_mib: usize,
@@ -278,7 +312,9 @@ pub fn start_engine_with_capacity_and_overlap(
     start_engine_with_backend(
         model_path,
         options,
-        max_batch,
+        decode_width,
+        max_resident,
+        None,
         max_prefill_tokens,
         decode_overlap,
         Qwen35GdnBackend::Triton,
@@ -287,10 +323,13 @@ pub fn start_engine_with_capacity_and_overlap(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_engine_with_backend(
     model_path: &Path,
     options: EngineLoadOptions,
-    max_batch: usize,
+    decode_width: usize,
+    max_resident: usize,
+    max_model_len: Option<usize>,
     max_prefill_tokens: usize,
     decode_overlap: Qwen35DecodeOverlap,
     gdn_backend: Qwen35GdnBackend,
@@ -303,10 +342,13 @@ fn start_engine_with_backend(
         seed,
         ..
     } = options;
+    let tp_world_size = device_ordinals.len().max(1);
     check_launch(
-        max_batch,
+        decode_width,
+        max_resident,
+        max_model_len,
         max_prefill_tokens,
-        device_ordinals.len() > 1,
+        tp_world_size,
         decode_overlap,
         step_policy,
     )?;
@@ -325,7 +367,9 @@ fn start_engine_with_backend(
             model_path,
             seed,
             &device_ordinals,
-            max_batch,
+            decode_width,
+            max_resident,
+            max_model_len,
             max_prefill_tokens,
             enable_cuda_graph,
             prefix_snapshot_bytes,
@@ -359,12 +403,13 @@ fn start_engine_with_backend(
             tensor_parallel: None,
             prefix_snapshot_bytes,
         },
-        max_batch,
+        decode_width,
+        max_resident,
+        max_model_len,
     )?;
     scheduler::start_with_capacity_and_overlap(
         model,
         seed,
-        max_batch,
         max_prefill_tokens,
         decode_overlap,
         step_policy,
@@ -402,6 +447,8 @@ mod tests {
                 seed: 42,
             },
             max_batch,
+            max_batch,
+            None,
             1_024,
             decode_overlap,
             Qwen35GdnBackend::Triton,
@@ -416,7 +463,9 @@ mod tests {
             device_ordinal: 3,
             tp_size: 0,
             cuda_graph: false,
-            max_batch: 1,
+            decode_width: 1,
+            max_resident: 1,
+            max_model_len: None,
             max_prefill_tokens: 1,
             gdn_backend: Qwen35GdnBackend::Triton,
             prefix_cache_mib: 0,
@@ -429,10 +478,10 @@ mod tests {
 
     #[test]
     fn launch_options_default_step_policy_is_fixed() {
-        let options = Qwen35LaunchOptions::new(0, 1, true, 4, 1_024, 0);
+        let options = Qwen35LaunchOptions::new(0, 1, true, 4, 4, 1_024, 0);
         assert_eq!(options.step_policy, StepPolicy::Fixed);
 
-        let tp_options = Qwen35LaunchOptions::new(0, 2, false, 4, 1_024, 0);
+        let tp_options = Qwen35LaunchOptions::new(0, 2, false, 4, 4, 1_024, 0);
         assert_eq!(tp_options.step_policy, StepPolicy::Fixed);
 
         let options = options.with_step_policy(StepPolicy::stall_bounded_ms(60));
@@ -450,6 +499,7 @@ mod tests {
                 ep_backend: EpBackend::Nccl,
                 seed: 42,
             },
+            1,
             1,
             1,
             Qwen35DecodeOverlap::SharedSm,
@@ -473,6 +523,7 @@ mod tests {
                 ep_backend: EpBackend::Nccl,
                 seed: 42,
             },
+            1,
             1,
             0,
             Qwen35DecodeOverlap::Off,
@@ -526,8 +577,10 @@ mod tests {
         for stall_ms in [12, 60] {
             check_launch(
                 1,
+                1,
+                None,
                 1_024,
-                false,
+                1,
                 Qwen35DecodeOverlap::Off,
                 StepPolicy::stall_bounded_ms(stall_ms),
             )
