@@ -19,8 +19,8 @@
 //! Two entry points, mirroring the call paths in [`super::worker`]:
 //! - [`forward_moe_layer_decode_normed_into`] — CUDA-graph-safe batch decode,
 //!   router overlapped on the aux stream, combine via `reduce_scatter`.
-//! - [`forward_moe_layer_batch_into`] — single-prompt prefill, fresh
-//!   allocations, combine via bulk `all_reduce`.
+//! - [`forward_moe_layer_batch_into`] — single-prompt prefill, one buffer set
+//!   reused across all 60 MoE layers, combine via bulk `all_reduce`.
 
 use anyhow::Context;
 use anyhow::Result;
@@ -28,8 +28,6 @@ use cudarc::nccl::ReduceOp;
 use cudarc::nccl::safe::Comm;
 use pegainfer_kernels::ops::KIMI_K2_EP_WORLD;
 use pegainfer_kernels::ops::KIMI_K2_ROUTED_SCALING_FACTOR;
-use pegainfer_kernels::ops::KimiMarlinRouteWorkspace;
-use pegainfer_kernels::ops::KimiMarlinWna16Workspace;
 use pegainfer_kernels::ops::KimiRouterBatch;
 use pegainfer_kernels::ops::KimiRouterConfig;
 use pegainfer_kernels::ops::KimiRouterOutput;
@@ -45,22 +43,17 @@ use pegainfer_kernels::ops::repeat_f32_for_reduce_scatter_into;
 use pegainfer_kernels::ops::scale_f32_in_place;
 use pegainfer_kernels::tensor::DeviceContext;
 use pegainfer_kernels::tensor::GpuTensor;
-use pegainfer_kernels::tensor::HiddenStates;
 use pegainfer_kernels::tensor::NormWeight;
 use pegainfer_kernels::typed_ops;
 
 use super::worker::KimiMoeForwardCache;
+use super::worker::KimiPrefillNcclMoeBuffers;
 use super::worker::KimiWorkerDecodeScratch;
-use super::worker::MARLIN_W13_OUT_DIM;
 use super::worker::all_reduce_f32_in_place;
-use super::worker::kimi_marlin_block_size;
 use super::worker::maybe_all_reduce_hidden_via_f32_in_place;
 use super::worker::reduce_scatter_f32_hidden_into;
-use crate::config::KIMI_K2_EXPERT_INTERMEDIATE;
 use crate::config::KIMI_K2_HIDDEN;
 use crate::config::KIMI_K2_RMS_NORM_EPS;
-use crate::config::KIMI_K2_ROUTED_EXPERTS;
-use crate::config::KIMI_K2_TOPK;
 use crate::weights::KimiRankExpertMarlinWeights;
 
 /// CUDA-graph-safe batch decode MoE. The post-attention norm has already been
@@ -241,8 +234,10 @@ fn forward_moe_layer_decode_normed_after_event_into(
     Ok(())
 }
 
-/// Single-prompt prefill MoE: fresh per-call allocations, combine via a single
-/// bulk `all_reduce` over the `seq_len * hidden` F32 routed buffer.
+/// Single-prompt prefill MoE: the whole stack reuses one buffer set
+/// ([`KimiPrefillNcclMoeBuffers`]) instead of allocating per layer, and the
+/// combine is a single bulk `all_reduce` over the `seq_len * hidden` F32
+/// routed buffer.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn forward_moe_layer_batch_into(
     ctx: &DeviceContext,
@@ -254,6 +249,8 @@ pub(super) fn forward_moe_layer_batch_into(
     hidden: &mut GpuTensor<KIMI_K2_HIDDEN>,
     normed: &mut GpuTensor<KIMI_K2_HIDDEN>,
     next_hidden: &mut GpuTensor<KIMI_K2_HIDDEN>,
+    shared_out: &mut GpuTensor<KIMI_K2_HIDDEN>,
+    moe_bufs: &mut KimiPrefillNcclMoeBuffers,
 ) -> Result<()> {
     let seq_len = hidden.seq_len;
     typed_ops::rms_norm_into(
@@ -263,16 +260,30 @@ pub(super) fn forward_moe_layer_batch_into(
         KIMI_K2_RMS_NORM_EPS,
         normed,
     )?;
-    let mut shared_gate_up = HiddenStates::zeros(ctx, moe.shared_gate_up_proj.rows, seq_len)?;
-    typed_ops::gemm_dm_typed_to_hs(ctx, &moe.shared_gate_up_proj, normed, &mut shared_gate_up)?;
-    let mut shared_activated = HiddenStates::zeros(ctx, moe.shared_down_proj.cols, seq_len)?;
-    typed_ops::silu_mul_hs_fused_into(ctx, &shared_gate_up, &mut shared_activated)?;
-    let mut shared_out = GpuTensor::<KIMI_K2_HIDDEN>::zeros(ctx, seq_len)?;
+    debug_assert_eq!(
+        moe_bufs.shared_gate_up.hidden_dim, moe.shared_gate_up_proj.rows,
+        "Kimi prefill shared gate/up buffer width must match this rank's shared expert"
+    );
+    debug_assert_eq!(
+        moe_bufs.shared_activated.hidden_dim, moe.shared_down_proj.cols,
+        "Kimi prefill shared down buffer width must match this rank's shared expert"
+    );
+    typed_ops::gemm_dm_typed_to_hs(
+        ctx,
+        &moe.shared_gate_up_proj,
+        normed,
+        &mut moe_bufs.shared_gate_up,
+    )?;
+    typed_ops::silu_mul_hs_fused_into(
+        ctx,
+        &moe_bufs.shared_gate_up,
+        &mut moe_bufs.shared_activated,
+    )?;
     typed_ops::gemm_dm_hs_to_typed(
         ctx,
         &moe.shared_down_proj,
-        &shared_activated,
-        &mut shared_out,
+        &moe_bufs.shared_activated,
+        shared_out,
     )?;
     if let Some(comm) = comm {
         comm.all_reduce_in_place(&mut shared_out.data, &ReduceOp::Sum)
@@ -281,13 +292,10 @@ pub(super) fn forward_moe_layer_batch_into(
             })?;
     }
 
-    let mut router_logits = ctx.stream.alloc_zeros(seq_len * KIMI_K2_ROUTED_EXPERTS)?;
-    let mut router_topk_weight = ctx.stream.alloc_zeros(seq_len * KIMI_K2_TOPK)?;
-    let mut router_topk_idx = ctx.stream.alloc_zeros(seq_len * KIMI_K2_TOPK)?;
     {
         let mut output = KimiRouterOutput {
-            topk_weight: &mut router_topk_weight,
-            topk_idx: &mut router_topk_idx,
+            topk_weight: &mut moe_bufs.router_topk_weight,
+            topk_idx: &mut moe_bufs.router_topk_idx,
         };
         kimi_router_noaux_tc_launch(
             ctx,
@@ -300,17 +308,15 @@ pub(super) fn forward_moe_layer_batch_into(
             normed,
             &moe.router.gate_weight,
             &moe.router.e_score_correction_bias,
-            &mut router_logits,
+            &mut moe_bufs.router_logits,
             &mut output,
         )?;
     }
 
-    let marlin_block_size = kimi_marlin_block_size(seq_len);
-    let mut route_workspace = KimiMarlinRouteWorkspace::new(ctx, seq_len, marlin_block_size)?;
     let routing = kimi_moe_marlin_align_block_size(
         ctx,
-        &mut route_workspace,
-        &router_topk_idx,
+        &mut moe_bufs.route_workspace,
+        &moe_bufs.router_topk_idx,
         seq_len,
         seq_len,
         expert_kernels.local_expert_range.start,
@@ -324,51 +330,48 @@ pub(super) fn forward_moe_layer_batch_into(
         })?
         .as_marlin_weights();
 
-    let mut marlin_workspace = KimiMarlinWna16Workspace::new(
-        ctx,
-        routing.max_m_blocks,
-        KIMI_K2_HIDDEN,
-        marlin_block_size,
-    )?;
-    let mut w13_out = GpuTensor::<MARLIN_W13_OUT_DIM>::zeros(ctx, routing.route_elems)?;
+    // Slots the router did not assign to this rank are not written by Marlin
+    // but ARE summed by `kimi_marlin_sum_topk_rows_f32`; clearing the reused
+    // buffers keeps them numerically identical to fresh allocations, matching
+    // the decode path.
+    ctx.stream.memset_zeros(&mut moe_bufs.w13_out.data)?;
     kimi_marlin_wna16_w13_gemm(
         ctx,
-        &mut marlin_workspace,
+        &mut moe_bufs.marlin_workspace,
         &routing,
         normed,
         &layer_weights.w13,
-        &router_topk_weight,
-        &mut w13_out,
+        &moe_bufs.router_topk_weight,
+        &mut moe_bufs.w13_out,
     )?;
-    let mut activated = GpuTensor::<KIMI_K2_EXPERT_INTERMEDIATE>::zeros(ctx, routing.route_elems)?;
-    kimi_marlin_w13_swiglu(ctx, &w13_out, &mut activated)?;
-    let mut expert_output = GpuTensor::<KIMI_K2_HIDDEN>::zeros(ctx, routing.route_elems)?;
+    kimi_marlin_w13_swiglu(ctx, &moe_bufs.w13_out, &mut moe_bufs.activated)?;
+    ctx.stream.memset_zeros(&mut moe_bufs.expert_output.data)?;
     kimi_marlin_wna16_w2_gemm(
         ctx,
-        &mut marlin_workspace,
+        &mut moe_bufs.marlin_workspace,
         &routing,
-        &activated,
+        &moe_bufs.activated,
         &layer_weights.w2_down,
-        &router_topk_weight,
-        &mut expert_output,
+        &moe_bufs.router_topk_weight,
+        &mut moe_bufs.expert_output,
     )?;
-
-    let mut routed_out_f32 = ctx.stream.alloc_zeros(seq_len * KIMI_K2_HIDDEN)?;
-    kimi_marlin_sum_topk_rows_f32(ctx, &expert_output, seq_len, &mut routed_out_f32)?;
+    kimi_marlin_sum_topk_rows_f32(
+        ctx,
+        &moe_bufs.expert_output,
+        seq_len,
+        &mut moe_bufs.routed_out_f32,
+    )?;
     let nccl_comm = comm.ok_or_else(|| {
         anyhow::anyhow!("NCCL MoE batch routed path requires TP comm (use DeepEP for TP1)")
     })?;
-    all_reduce_f32_in_place(&mut routed_out_f32, nccl_comm)?;
+    all_reduce_f32_in_place(&mut moe_bufs.routed_out_f32, nccl_comm)?;
     scale_f32_in_place(
         ctx,
-        &mut routed_out_f32,
+        &mut moe_bufs.routed_out_f32,
         seq_len * KIMI_K2_HIDDEN,
         KIMI_K2_ROUTED_SCALING_FACTOR,
     )?;
-    pegainfer_kernels::typed_pipeline! {
-        ctx = ctx, eps = KIMI_K2_RMS_NORM_EPS;
-        add(hidden, &shared_out => next_hidden);
-    }
-    kimi_add_f32_bf16_to_bf16(ctx, &routed_out_f32, next_hidden, hidden)?;
+    typed_ops::add_into(ctx, hidden, shared_out, next_hidden)?;
+    kimi_add_f32_bf16_to_bf16(ctx, &moe_bufs.routed_out_f32, next_hidden, hidden)?;
     Ok(())
 }

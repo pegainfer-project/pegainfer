@@ -1,6 +1,7 @@
 use super::load::*;
 use super::runtime::*;
 use super::*;
+use crate::weights::KimiRankGpuWeights;
 
 impl KimiOneTokenForwardCache {
     pub(super) fn from_gpu_weights(
@@ -137,7 +138,6 @@ impl KimiWorkerDecodeArena {
         let kv_tile_indices = vec![0i32; batch_size];
         let kv_chunk_size = vec![1i32; batch_size];
         let token_ids = vec![0u32; batch_size];
-        let (cos_host, sin_host) = build_yarn_rope_cache(KIMI_MAX_REQUEST_TOKENS);
 
         Ok(Self {
             batch_size,
@@ -155,8 +155,6 @@ impl KimiWorkerDecodeArena {
             kv_tile_indices_d: ctx.stream.clone_htod(&kv_tile_indices)?,
             kv_chunk_size_d: ctx.stream.clone_htod(&kv_chunk_size)?,
             token_ids_d: ctx.stream.clone_htod(&token_ids)?,
-            cos_d: ctx.stream.clone_htod(&cos_host)?,
-            sin_d: ctx.stream.clone_htod(&sin_host)?,
             scratch: KimiWorkerDecodeScratch::new(ctx, batch_size, dims)?,
             logits: HiddenStates::zeros(ctx, vocab_rows, batch_size)?,
             graph: CudaGraphState::new(),
