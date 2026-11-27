@@ -50,11 +50,11 @@ use pegainfer_kernels::ops::kimi_shared_gate_up_cublaslt_into;
 use pegainfer_kernels::ops::kimi_shared_gate_up_cublaslt_supports_batch_size;
 use pegainfer_kernels::tensor::DeviceContext;
 use pegainfer_kernels::tensor::GpuTensor;
-use pegainfer_kernels::tensor::HiddenStates;
 use pegainfer_kernels::tensor::NormWeight;
 use pegainfer_kernels::typed_ops;
 
 use super::worker::KimiMoeForwardCache;
+use super::worker::KimiPrefillDeepEpMoeBuffers;
 use super::worker::KimiWorkerDecodeScratch;
 use super::worker::MARLIN_W13_OUT_DIM;
 use crate::config::KIMI_K2_EXPERT_INTERMEDIATE;
@@ -164,7 +164,7 @@ impl KimiMoeDeepEpState {
 /// owning rank dispatches real tokens, the other DP ranks send one dummy
 /// token each, so this rank can receive at most
 /// `ep_max_seq_len + (KIMI_K2_EP_WORLD - 1)` tokens per layer.
-pub(super) struct KimiMoeDeepEpPrefill {
+pub(crate) struct KimiMoeDeepEpPrefill {
     scratch: DeepEpDispatchScratch,
     recv_capacity: usize,
     expanded_capacity: usize,
@@ -180,7 +180,7 @@ pub(super) struct KimiMoeDeepEpPrefill {
 }
 
 impl KimiMoeDeepEpPrefill {
-    pub(super) fn new(ctx: &DeviceContext, ep_max_seq_len: usize) -> Result<Self> {
+    pub(crate) fn new(ctx: &DeviceContext, ep_max_seq_len: usize) -> Result<Self> {
         ensure!(
             ep_max_seq_len > 0 && ep_max_seq_len <= DEEPEP_MAX_DISPATCH_TOKENS,
             "Kimi DeepEP prefill seq_len {ep_max_seq_len} out of 1..={DEEPEP_MAX_DISPATCH_TOKENS}"
@@ -401,7 +401,8 @@ pub(super) fn forward_moe_layer_prefill_deepep(
     hidden: &mut GpuTensor<KIMI_K2_HIDDEN>,
     normed: &mut GpuTensor<KIMI_K2_HIDDEN>,
     next_hidden: &mut GpuTensor<KIMI_K2_HIDDEN>,
-    pf: &mut KimiMoeDeepEpPrefill,
+    shared_out: &mut GpuTensor<KIMI_K2_HIDDEN>,
+    pf: &mut KimiPrefillDeepEpMoeBuffers,
 ) -> Result<()> {
     let seq_len = hidden.seq_len;
 
@@ -413,18 +414,25 @@ pub(super) fn forward_moe_layer_prefill_deepep(
         normed,
     )?;
 
-    // Shared expert on the main stream (TP1, no all-reduce).
-    let mut shared_gate_up = HiddenStates::zeros(ctx, moe.shared_gate_up_proj.rows, seq_len)?;
-    typed_ops::gemm_dm_typed_to_hs(ctx, &moe.shared_gate_up_proj, normed, &mut shared_gate_up)?;
-    let mut shared_activated = HiddenStates::zeros(ctx, moe.shared_down_proj.cols, seq_len)?;
-    typed_ops::silu_mul_hs_fused_into(ctx, &shared_gate_up, &mut shared_activated)?;
-    let mut shared_out = GpuTensor::<KIMI_K2_HIDDEN>::zeros(ctx, seq_len)?;
-    typed_ops::gemm_dm_hs_to_typed(
+    // Shared expert on the main stream (TP1, no all-reduce). The three buffers
+    // are reused across all 60 MoE layers of this pass, so they carry no
+    // contract beyond being fully overwritten by these two GEMMs.
+    debug_assert_eq!(
+        pf.shared_gate_up.hidden_dim, moe.shared_gate_up_proj.rows,
+        "Kimi prefill shared gate/up buffer width must match this rank's shared expert"
+    );
+    debug_assert_eq!(
+        pf.shared_activated.hidden_dim, moe.shared_down_proj.cols,
+        "Kimi prefill shared down buffer width must match this rank's shared expert"
+    );
+    typed_ops::gemm_dm_typed_to_hs(
         ctx,
-        &moe.shared_down_proj,
-        &shared_activated,
-        &mut shared_out,
+        &moe.shared_gate_up_proj,
+        normed,
+        &mut pf.shared_gate_up,
     )?;
+    typed_ops::silu_mul_hs_fused_into(ctx, &pf.shared_gate_up, &mut pf.shared_activated)?;
+    typed_ops::gemm_dm_hs_to_typed(ctx, &moe.shared_down_proj, &pf.shared_activated, shared_out)?;
 
     // Router on the aux stream, overlapping the shared expert.
     let norm_ready = ctx
@@ -435,16 +443,10 @@ pub(super) fn forward_moe_layer_prefill_deepep(
         format!("Kimi MoE DeepEP prefill layer {layer_idx} aux wait norm_ready")
     })?;
 
-    let mut router_logits: CudaSlice<f32> = aux_ctx
-        .stream
-        .alloc_zeros(seq_len * KIMI_K2_ROUTED_EXPERTS)?;
-    let mut router_topk_weight: CudaSlice<f32> =
-        aux_ctx.stream.alloc_zeros(seq_len * KIMI_K2_TOPK)?;
-    let mut router_topk_idx: CudaSlice<i32> = aux_ctx.stream.alloc_zeros(seq_len * KIMI_K2_TOPK)?;
     {
         let mut output = KimiRouterOutput {
-            topk_weight: &mut router_topk_weight,
-            topk_idx: &mut router_topk_idx,
+            topk_weight: &mut pf.router_topk_weight,
+            topk_idx: &mut pf.router_topk_idx,
         };
         kimi_router_noaux_tc_launch(
             aux_ctx,
@@ -457,7 +459,7 @@ pub(super) fn forward_moe_layer_prefill_deepep(
             normed,
             &moe.router.gate_weight,
             &moe.router.e_score_correction_bias,
-            &mut router_logits,
+            &mut pf.router_logits,
             &mut output,
         )?;
     }
@@ -472,10 +474,10 @@ pub(super) fn forward_moe_layer_prefill_deepep(
     ep.prefill_dispatch_send(
         ctx,
         &normed.data,
-        &router_topk_idx,
-        &router_topk_weight,
+        &pf.router_topk_idx,
+        &pf.router_topk_weight,
         seq_len,
-        &mut pf.scratch,
+        &mut pf.deepep.scratch,
     )
     .with_context(|| format!("deepep prefill dispatch_send layer {layer_idx}"))?;
 
@@ -485,75 +487,75 @@ pub(super) fn forward_moe_layer_prefill_deepep(
         .prefill_wait_counts()
         .with_context(|| format!("deepep prefill wait_counts layer {layer_idx}"))?;
     ensure!(
-        counts.num_recv_tokens <= pf.recv_capacity
-            && counts.num_expanded_tokens <= pf.expanded_capacity,
+        counts.num_recv_tokens <= pf.deepep.recv_capacity
+            && counts.num_expanded_tokens <= pf.deepep.expanded_capacity,
         "deepep prefill layer {layer_idx} counts exceed capacity: recv {}/{}, expanded {}/{}",
         counts.num_recv_tokens,
-        pf.recv_capacity,
+        pf.deepep.recv_capacity,
         counts.num_expanded_tokens,
-        pf.expanded_capacity
+        pf.deepep.expanded_capacity
     );
     ep.prefill_dispatch_recv(
         ctx,
         counts,
-        &pf.scratch,
-        &mut pf.recv_x.data,
-        &mut pf.recv_topk_weight,
-        &mut pf.recv_src_metadata,
+        &pf.deepep.scratch,
+        &mut pf.deepep.recv_x.data,
+        &mut pf.deepep.recv_topk_weight,
+        &mut pf.deepep.recv_src_metadata,
     )
     .with_context(|| format!("deepep prefill dispatch_recv layer {layer_idx}"))?;
 
     let layer_weights = layer_marlin_weights(expert_kernels, layer_idx)?;
     let routing = kimi_deepep_build_marlin_routing_on_stream(
         ctx,
-        &mut pf.route_workspace,
-        &pf.scratch.psum_expert,
+        &mut pf.deepep.route_workspace,
+        &pf.deepep.scratch.psum_expert,
         DEEPEP_MARLIN_BLOCK,
-        pf.expanded_capacity,
+        pf.deepep.expanded_capacity,
     )
     .with_context(|| format!("deepep prefill build Marlin routing layer {layer_idx}"))?;
     kimi_marlin_wna16_expanded_w13_gemm(
         ctx,
-        &mut pf.marlin_workspace,
+        &mut pf.deepep.marlin_workspace,
         &routing,
-        &pf.recv_x,
+        &pf.deepep.recv_x,
         &layer_weights.w13,
-        &pf.recv_topk_weight,
-        &mut pf.w13_out,
+        &pf.deepep.recv_topk_weight,
+        &mut pf.deepep.w13_out,
     )?;
     kimi_marlin_w13_swiglu_expanded(
         ctx,
-        &pf.w13_out,
+        &pf.deepep.w13_out,
         routing.num_tokens_post_padded,
-        &mut pf.activated,
+        &mut pf.deepep.activated,
     )?;
     kimi_marlin_wna16_expanded_w2_gemm(
         ctx,
-        &mut pf.marlin_workspace,
+        &mut pf.deepep.marlin_workspace,
         &routing,
-        &pf.activated,
+        &pf.deepep.activated,
         &layer_weights.w2_down,
-        &pf.recv_topk_weight,
-        &mut pf.expert_output,
+        &pf.deepep.recv_topk_weight,
+        &mut pf.deepep.expert_output,
     )?;
 
     ep.prefill_combine(
         ctx,
-        &pf.expert_output.data,
-        &pf.scratch,
-        &pf.recv_src_metadata,
+        &pf.deepep.expert_output.data,
+        &pf.deepep.scratch,
+        &pf.deepep.recv_src_metadata,
         counts,
-        &router_topk_idx,
+        &pf.router_topk_idx,
         seq_len,
-        &mut pf.combined.data,
+        &mut pf.deepep.combined.data,
     )
     .with_context(|| format!("deepep prefill combine layer {layer_idx}"))?;
 
     kimi_residual_add_scaled_bf16(
         ctx,
         hidden,
-        &shared_out,
-        &pf.combined,
+        shared_out,
+        &pf.deepep.combined,
         KIMI_K2_ROUTED_SCALING_FACTOR,
         next_hidden,
     )?;
