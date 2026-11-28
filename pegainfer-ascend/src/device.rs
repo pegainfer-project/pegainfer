@@ -163,9 +163,12 @@ pub(crate) fn strides(shape: &[i64]) -> Vec<i64> {
 pub(crate) struct OwnedTensor {
     tensor: *mut sys::aclTensor,
     // ACLNN references these arrays for the descriptor's lifetime; they are
-    // never read here but must outlive `tensor`.
+    // never read here but must outlive `tensor`. For ND tensors the view dims
+    // double as the storage dims; FRACTAL_NZ weights carry a separate storage
+    // shape and no strides.
     _dims: Box<[i64]>,
     _strides: Box<[i64]>,
+    _storage: Box<[i64]>,
     // A tensor that is a member of a tensor list is released by the list, so
     // only the arrays are owned here.
     destroy_tensor: bool,
@@ -221,7 +224,40 @@ impl OwnedTensor {
             tensor,
             _dims: dims,
             _strides: st,
+            _storage: Box::default(),
             destroy_tensor,
+        })
+    }
+
+    /// A FRACTAL_NZ weight descriptor: the logical view is `[k, n]` while the
+    /// backing storage holds the packed `[1, ceil(n/16), ceil(k/16)*16, 16]`
+    /// blocks, and no stride is given.
+    pub(crate) fn fractal_nz(
+        view: &[i64],
+        storage: &[i64],
+        dtype: u32,
+        ptr: *mut c_void,
+    ) -> Result<Self> {
+        let view_dims = view.to_vec().into_boxed_slice();
+        let storage_dims = storage.to_vec().into_boxed_slice();
+        let tensor = sys::aclCreateTensor(
+            view_dims.as_ptr(),
+            view.len(),
+            dtype,
+            std::ptr::null(),
+            0,
+            sys::ACL_FORMAT_FRACTAL_NZ,
+            storage_dims.as_ptr(),
+            storage.len(),
+            ptr,
+        );
+        ensure!(!tensor.is_null(), "aclCreateTensor returned null");
+        Ok(Self {
+            tensor,
+            _dims: view_dims,
+            _strides: Box::default(),
+            _storage: storage_dims,
+            destroy_tensor: true,
         })
     }
 
