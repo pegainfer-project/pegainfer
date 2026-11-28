@@ -58,17 +58,16 @@ fn key(op: &str, shapes: &[i64], ptrs: &[usize]) -> u64 {
 }
 
 /// ACLNN keeps pointers to the shape/stride arrays, so they must outlive the
-/// tensor descriptor. `Tensors` owns both for the duration of one call.
+/// tensor descriptor. `Tensors` owns both for the duration of one call, unless
+/// the descriptors are `release`d to the device's deferred list.
 struct Tensors {
-    handles: Vec<*mut sys::aclTensor>,
-    arrays: Vec<Vec<i64>>,
+    tensors: Vec<OwnedTensor>,
 }
 
 impl Tensors {
     fn new() -> Self {
         Self {
-            handles: Vec::new(),
-            arrays: Vec::new(),
+            tensors: Vec::new(),
         }
     }
     fn mk(
@@ -90,28 +89,10 @@ impl Tensors {
         ptr: *mut c_void,
         what: &str,
     ) -> Result<*mut sys::aclTensor> {
-        ensure!(shape.len() == stride.len(), "stride rank mismatch");
-        self.arrays.push(shape.to_vec());
-        self.arrays.push(stride.to_vec());
-        let n = self.arrays.len();
-        let dims = self.arrays[n - 2].as_ptr();
-        let st = self.arrays[n - 1].as_ptr();
-        let t = {
-            sys::aclCreateTensor(
-                dims,
-                shape.len(),
-                dtype,
-                st,
-                0,
-                sys::ACL_FORMAT_ND,
-                dims,
-                shape.len(),
-                ptr,
-            )
-        };
-        ensure!(!t.is_null(), "aclCreateTensor returned null for {what}");
-        self.handles.push(t);
-        Ok(t)
+        let tensor = OwnedTensor::strided(shape, stride, dtype, ptr)
+            .map_err(|_| anyhow::anyhow!("aclCreateTensor returned null for {what}"))?;
+        self.tensors.push(tensor);
+        Ok(self.tensors[self.tensors.len() - 1].as_ptr())
     }
     fn mk_at(
         &mut self,
@@ -129,13 +110,20 @@ impl Tensors {
 
 impl Drop for Tensors {
     fn drop(&mut self) {
-        for &t in &self.handles {
-            {
-                sys::aclDestroyTensor(t);
-            }
-        }
+        // Dropping each `OwnedTensor` destroys the descriptor and frees the
+        // arrays it owns.
+        self.tensors.clear();
     }
 }
+
+impl Tensors {
+    /// Move the descriptors out so they can be dropped after the stream is
+    /// synchronized, instead of destroying them immediately after enqueue.
+    fn release(mut self) -> Vec<OwnedTensor> {
+        self.tensors.drain(..).collect()
+    }
+}
+
 
 struct Scalar(*mut sys::aclScalar);
 impl Drop for Scalar {
@@ -157,13 +145,7 @@ fn run_cached(
     let (executor, ws) = d.cached_gemm(cache_key, create)?;
     let workspace = d.workspace_locked(ws)?;
     let status = launch(workspace, ws, executor as *mut sys::aclOpExecutor, stream);
-    let synced = if status == 0 {
-        sys::aclrtSynchronizeStream(stream)
-    } else {
-        0
-    };
-    crate::device::check(status)?;
-    crate::device::check(synced)
+    crate::device::check(status)
 }
 
 /// Run a one-shot ACLNN op. CANN owns the non-repeatable executor returned by
@@ -183,13 +165,7 @@ fn run_oneshot(
     crate::device::check(prepare(&mut ws, &mut executor))?;
     let workspace = d.workspace_locked(ws)?;
     let status = launch(workspace, ws, executor, stream);
-    let synced = if status == 0 {
-        sys::aclrtSynchronizeStream(stream)
-    } else {
-        0
-    };
-    crate::device::check(status)?;
-    crate::device::check(synced)
+    crate::device::check(status)
 }
 
 /// Gather rows. Every index must be below `vocab`.
@@ -225,12 +201,14 @@ pub fn embedding(
             out.as_mut_ptr().cast(),
             "embedding out",
         )?;
-        run_oneshot(
+        let result = run_oneshot(
             d,
             stream,
             |ws, ex| sys::aclnnEmbeddingGetWorkspaceSize(tw, ti, to, ws, ex),
             |p, n, ex, s| sys::aclnnEmbedding(p, n, ex, s),
-        )
+        );
+        d.defer_tensors(t.release());
+        result
     })
 }
 
@@ -292,13 +270,7 @@ pub fn gemm(
         let workspace = d.workspace_locked(ws)?;
         let ex = executor as *mut sys::aclOpExecutor;
         let status = { sys::aclnnMatmul(workspace, ws, ex, stream) };
-        let synced = if status == 0 {
-            sys::aclrtSynchronizeStream(stream)
-        } else {
-            0
-        };
-        crate::device::check(status)?;
-        crate::device::check(synced)
+        crate::device::check(status)
     })
 }
 
@@ -338,12 +310,14 @@ pub fn norm(
             "norm out",
         )?;
         let tr = t.mk(&[rows as i64, 1], sys::ACL_FLOAT, rstd, "norm rstd")?;
-        run_oneshot(
+        let result = run_oneshot(
             d,
             stream,
             |ws, ex| sys::aclnnRmsNormGetWorkspaceSize(tx, tw, f64::from(eps), ty, tr, ws, ex),
             |p, n, ex, s| sys::aclnnRmsNorm(p, n, ex, s),
-        )
+        );
+        d.defer_tensors(t.release());
+        result
     })
 }
 
@@ -431,13 +405,7 @@ fn mul_locked(
     let workspace = d.workspace_locked(ws)?;
     let ex = executor as *mut sys::aclOpExecutor;
     let status = sys::aclnnMul(workspace, ws, ex, stream);
-    let synced = if status == 0 {
-        sys::aclrtSynchronizeStream(stream)
-    } else {
-        0
-    };
-    crate::device::check(status)?;
-    crate::device::check(synced)
+    crate::device::check(status)
 }
 
 /// `out = silu(a) * b`, used for the SwiGLU MLP.
@@ -586,7 +554,7 @@ pub fn rope(
             "rope sin view",
         )?;
         let mode = c"half";
-        run_oneshot(
+        let result = run_oneshot(
             d,
             stream,
             |ws, ex| {
@@ -602,7 +570,9 @@ pub fn rope(
                 )
             },
             |p, n, ex, s| sys::aclnnApplyRotaryPosEmbV2(p, n, ex, s),
-        )
+        );
+        d.defer_tensors(t.release());
+        result
     })
 }
 
@@ -708,12 +678,14 @@ pub fn cache(
                 |ws, ex| sys::aclnnIndexCopyGetWorkspaceSize(kc, 1, index, src_k, kc_out, ws, ex),
                 |p, n, ex, s| sys::aclnnIndexCopy(p, n, ex, s),
             )?;
-            run_oneshot(
+            let result = run_oneshot(
                 d,
                 stream,
                 |ws, ex| sys::aclnnIndexCopyGetWorkspaceSize(vc, 1, index, src_v, vc_out, ws, ex),
                 |p, n, ex, s| sys::aclnnIndexCopy(p, n, ex, s),
-            )
+            );
+            d.defer_tensors(t.release());
+            result
         })?;
     }
     Ok(())
@@ -989,7 +961,7 @@ fn prefill_rows(
         let actual_q = d.int_array(rows as i64)? as *const sys::aclIntArray;
         let actual_kv = d.int_array(kv_len as i64)? as *const sys::aclIntArray;
         let layout = c"BNSD";
-        run_oneshot(
+        let result = run_oneshot(
             d,
             stream,
             |ws, ex| {
@@ -1020,7 +992,9 @@ fn prefill_rows(
                 )
             },
             |p, n, ex, st| sys::aclnnPromptFlashAttentionV3(p, n, ex, st),
-        )
+        );
+        d.defer_tensors(t.release());
+        result
     })
 }
 
@@ -1047,12 +1021,14 @@ pub fn top1(
             ids.as_mut_ptr().cast(),
             "argmax out",
         )?;
-        run_oneshot(
+        let result = run_oneshot(
             d,
             stream,
             |ws, ex| sys::aclnnArgMaxGetWorkspaceSize(tx, 1, false, to, ws, ex),
             |p, n, ex, s| sys::aclnnArgMax(p, n, ex, s),
-        )
+        );
+        d.defer_tensors(t.release());
+        result
     })
 }
 

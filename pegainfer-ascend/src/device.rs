@@ -71,6 +71,9 @@ struct Inner {
     scratch: Mutex<HashMap<usize, usize>>,
     /// Reused ACLNN workspaces, keyed by byte size. Freed in `Drop`.
     workspaces: Mutex<HashMap<usize, usize>>,
+    /// Descriptors for ops submitted asynchronously and not synchronized
+    /// yet. They stay alive until the forward boundary flushes them.
+    deferred: Mutex<Vec<OwnedTensor>>,
     /// Attention descriptors. Destroying them between IFA calls aborts on
     /// CANN 9.2.1, so they are cached and reused by address. Freed in `Drop`.
     descs: Mutex<HashMap<u64, Arc<Descs>>>,
@@ -132,6 +135,11 @@ impl Drop for Inner {
             }
             workspaces.clear();
         }
+        if let Ok(deferred) = self.deferred.get_mut() {
+            // Dropping each `OwnedTensor` destroys the descriptor and frees
+            // the shape/stride arrays it owns.
+            deferred.clear();
+        }
 
         let _ = sys::aclrtDestroyStream(self.stream);
         let _ = sys::aclrtDestroyContext(self.context);
@@ -165,7 +173,20 @@ pub(crate) struct OwnedTensor {
 
 impl OwnedTensor {
     pub(crate) fn new(shape: &[i64], dtype: u32, ptr: *mut c_void) -> Result<Self> {
-        Self::build(shape, dtype, ptr, true)
+        let stride = strides(shape);
+        Self::build(shape, &stride, dtype, ptr, true)
+    }
+
+    /// Like [`OwnedTensor::new`], but with an explicit stride (element
+    /// counts). PFA passes row-major query/output buffers as BNSD through
+    /// non-standard strides.
+    pub(crate) fn strided(
+        shape: &[i64],
+        stride: &[i64],
+        dtype: u32,
+        ptr: *mut c_void,
+    ) -> Result<Self> {
+        Self::build(shape, stride, dtype, ptr, true)
     }
 
     /// Transfer ownership of the tensor handle to the list that now contains
@@ -174,9 +195,16 @@ impl OwnedTensor {
         self.destroy_tensor = false;
     }
 
-    fn build(shape: &[i64], dtype: u32, ptr: *mut c_void, destroy_tensor: bool) -> Result<Self> {
+    fn build(
+        shape: &[i64],
+        stride: &[i64],
+        dtype: u32,
+        ptr: *mut c_void,
+        destroy_tensor: bool,
+    ) -> Result<Self> {
+        ensure!(shape.len() == stride.len(), "stride rank mismatch");
         let dims = shape.to_vec().into_boxed_slice();
-        let st = strides(shape).into_boxed_slice();
+        let st = stride.to_vec().into_boxed_slice();
         let tensor = sys::aclCreateTensor(
             dims.as_ptr(),
             shape.len(),
@@ -338,6 +366,7 @@ impl Device {
                 keepalive: Mutex::new(Vec::new()),
                 scratch: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(HashMap::new()),
+                deferred: Mutex::new(Vec::new()),
                 descs: Mutex::new(HashMap::new()),
                 int_arrays: Mutex::new(HashMap::new()),
             }),
@@ -499,6 +528,36 @@ impl Device {
         Ok(raw)
     }
 
+    /// Keep descriptors alive until the next `flush_deferred` (which first
+    /// synchronizes the stream). Used by ops that no longer synchronize after
+    /// every launch.
+    pub(crate) fn defer_tensors(&self, tensors: Vec<OwnedTensor>) {
+        if tensors.is_empty() {
+            return;
+        }
+        let mut deferred = self
+            .inner
+            .deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        deferred.extend(tensors);
+    }
+
+    /// Synchronize the stream, then release descriptors deferred since the
+    /// last call. This is the per-forward boundary.
+    pub(crate) fn flush_deferred(&self) -> Result<()> {
+        self.synchronize()?;
+        let mut deferred = self
+            .inner
+            .deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Dropping the `OwnedTensor`s destroys the descriptors only after the
+        // stream has synchronized.
+        deferred.clear();
+        Ok(())
+    }
+
     pub(crate) fn cached_descs(
         &self,
         key: u64,
@@ -592,6 +651,9 @@ impl<T: DeviceRepr> Buffer<T> {
     }
     pub fn read(&self, len: usize) -> Result<Vec<T>> {
         ensure!(len <= self.len, "host read exceeds device buffer");
+        // Reads are the sampling / test boundary: make every enqueued op
+        // visible before the D2H copy.
+        self.device.synchronize()?;
         let mut data = vec![T::default(); len];
         let raw = self.raw;
         let bytes = std::mem::size_of_val(data.as_slice());
