@@ -78,6 +78,10 @@ TTFT p50 分别是 2131/5058/3451 ms（原树）与 2112/5174/4397 ms（分片�
 - 因此本次的锚点是：① 256 token 上下文只占 1 个 tile，走的是与改动前相同的单行形状、同一个 kernel；② `plan_decode_kv_tiles` 与 `build_page_table` 的纯函数单测（分片切分、短 KV 单分片、长短混合时按行紧排、空闲行掩码与空窗口、page table 行闭包与重复行拒绝、参数校验）；③ 只改 KV 切分与行索引，其余 kernel 与缓冲区语义不变，合并走 flashinfer 自己的 `VariableLengthMergeStates`（与其余 MLA 前向共用同一份实现），只改变浮点求和顺序。
 - `logprobs` 在 TP8 路径返回 HTTP 500，无法用 logit 差做 gate。精度回归要跑同机 DP8 路径的 `vllm_golden_gate`（K2.6 权重 + 已提交 fixture）：在 96 GB 的 H20 上，原树与分片版都在装载阶段以同一个 `vstack alloc failed: CUDA_ERROR_OUT_OF_MEMORY` 失败（每 rank 权重 89.2 GiB），需要 141 GB 机型（文档记录的绿灯是 8×H200）。
 
+- **分片与不分片的注意力对比**：`pegainfer-kernels/tests/kimi_mla_split_kv_precision.rs` 把同一份 Q、同一个 KV 池和同一张 page table 分别送进不分片 launch 与分片 launch，逐元素比较合并后的行（单张 H20 实测，batch 1/2/4，KV 128~4096，含 256 边界与长短混合行）。单分片（KV ≤ 256）与 `tiles=1` 的形状逐位相同；多分片时最大偏差 2.4e-4~9.8e-4，即行峰值的 0.33~1.74 个 BF16 步，平均不到 0.3 步。同一套比较在 DP8 的 64 头几何下重跑，最大偏差 1.68 步，与 TP8 的 8 头几何同量级。门禁取 3 步与平均 0.5 步：每个分片的 partial 以 BF16 写出（至多半步），merge 的权重和为 1 不让各分片的舍入累加，合并结果再写一次 BF16；而行索引错位的代价是 O(1) 量级的偏差，两者相差三个数量级。测试里的切分计划是一份与 `plan_decode_kv_tiles` 同形的夹具（kernel crate 不能反向依赖模型 crate），生产计划的形状由 ② 的单测负责。
+
+- **CUDA graph 重放**：同一个测试把分片 launch 捕获成 graph，重放后与 eager 结果逐位相同；随后原地改写 page table 与切分计划（行数、缓冲长度都不变），再重放，结果等于新计划的 eager 结果，并且与它自己的不分片结果同量级；再换回第一份计划仍然复现第一份结果。这一步在 kernel 级别验证了「graph 捕获的是指针，计划内容可以每步换」，整模型层面的捕获仍受基础树在 warm decode admission 上的 NCCL 报错限制。
+
 ## 代价与边界
 
 - 每层多一次 merge kernel launch（单请求 3.8 µs）。256 token 上下文实测未变慢（0.45 s 对 0.46 s，16 token 输出）。
