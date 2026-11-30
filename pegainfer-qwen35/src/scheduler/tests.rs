@@ -613,10 +613,11 @@ fn take_prefill_chunks_cuts_each_request_on_its_own_prompt() {
         let queue: Vec<PrefillQueueState> = prefilling
             .iter()
             .map(|p| PrefillQueueState {
+                cursor: p.cursor,
                 remaining_tokens: p.req.request.prompt_tokens.len().saturating_sub(p.cursor),
             })
             .collect();
-        let plan = plan_step(1, 1024, &queue);
+        let plan = plan_step(1, 1024, &queue, StepPolicy::Fixed);
         take_prefill_chunks(&mut prefilling, &plan, stride)
             .iter()
             .map(|p| p.step_chunk)
@@ -705,8 +706,9 @@ fn tp2_scheduler_runs_forced_mixed_steps() {
     else {
         return;
     };
-    let mut engine = start_tp_with_capacity(&model_path, 42, &[0, 1], 2, 1, false, 0)
-        .expect("start TP2 scheduler");
+    let mut engine =
+        start_tp_with_capacity(&model_path, 42, &[0, 1], 2, 1, false, 0, StepPolicy::Fixed)
+            .expect("start TP2 scheduler");
     let LiveScheduler {
         mut handle, join, ..
     } = engine.schedulers.remove(0);
