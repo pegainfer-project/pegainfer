@@ -6,6 +6,7 @@ name = "pegainfer-sample"
 version = "0.1.0"
 
 [dependencies]
+log = { workspace = true }
 llguidance = { version = "=1.9.1", default-features = false, features = ["lark", "referencing", "ahash"], optional = true }
 rayon = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }

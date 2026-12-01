@@ -114,7 +114,7 @@ impl GrammarMaskScratch {
         ensure!(result == 0, "grammar mask CUDA launch failed: {result}");
         if let Some((start, upload, end)) = &events {
             end.record(&ctx.stream)?;
-            eprintln!(
+            log::info!(
                 "grammar_gpu rows={rows} bytes={} h2d_ms={:.6} mask_ms={:.6}",
                 masks.len() * 4,
                 start.elapsed_ms(upload)?,

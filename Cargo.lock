@@ -3969,6 +3969,7 @@ dependencies = [
  "cudarc",
  "half",
  "llguidance",
+ "log",
  "pegainfer-frontend",
  "pegainfer-kernels",
  "rayon",

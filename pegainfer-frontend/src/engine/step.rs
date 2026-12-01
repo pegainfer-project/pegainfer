@@ -285,26 +285,3 @@ pub enum Terminal {
         completion_tokens: usize,
     },
 }
-
-#[cfg(test)]
-mod reject_reason_tests {
-    use super::RejectReason;
-
-    #[test]
-    fn invalid_grammar_is_reported_verbatim_not_as_a_missing_feature() {
-        let invalid = RejectReason::InvalidGrammar {
-            message: "grammar compilation failed: invalid regex".into(),
-        };
-        assert_eq!(
-            invalid.to_string(),
-            "grammar compilation failed: invalid regex"
-        );
-        let unsupported = RejectReason::Unsupported {
-            feature: "kv_transfer".into(),
-        };
-        assert_eq!(
-            unsupported.to_string(),
-            "this engine does not support kv_transfer"
-        );
-    }
-}

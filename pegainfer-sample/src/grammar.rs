@@ -47,7 +47,7 @@ impl GuidedSampleScratch {
         let started = std::time::Instant::now();
         let masks = self.cpu.compute(sessions)?;
         if profile_enabled() {
-            eprintln!(
+            log::info!(
                 "grammar_cpu rows={} mask_ms={:.6}",
                 sessions.len(),
                 started.elapsed().as_secs_f64() * 1000.0
@@ -270,7 +270,7 @@ pub fn select_batch_guided(
     let started = std::time::Instant::now();
     let tokens = crate::select_batch(ctx, logits, params, steps, seed, sample)?;
     if profile_enabled() {
-        eprintln!(
+        log::info!(
             "grammar_sample rows={} sample_wall_ms={:.6}",
             sessions.len(),
             started.elapsed().as_secs_f64() * 1000.0
@@ -395,7 +395,7 @@ impl GrammarCompiler {
             self.engine = Some(engine);
         }
         if profile_enabled() {
-            eprintln!(
+            log::info!(
                 "grammar_compile cold={cold} tokenizer_ms={:.6}",
                 started.elapsed().as_secs_f64() * 1000.0
             );
@@ -407,7 +407,7 @@ impl GrammarCompiler {
             .expect("grammar compiler initialized")
             .session(grammar)?;
         if profile_enabled() {
-            eprintln!(
+            log::info!(
                 "grammar_compile session_ms={:.6}",
                 started.elapsed().as_secs_f64() * 1000.0
             );
