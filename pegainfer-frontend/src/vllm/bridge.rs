@@ -61,13 +61,13 @@ use crate::engine::GenerateRequest;
 use crate::engine::PrefixCacheCounters;
 use crate::engine::RequestAbortReason;
 use crate::engine::RequestTag;
+use crate::engine::RetireGuard;
 use crate::engine::SchedulerMetrics;
 use crate::engine::SpecDecodeCounters;
 use crate::engine::TokenEvent;
 use crate::engine::TokenSink;
 use crate::engine::TokenStreamReceiver;
 use crate::vllm::admission::Admission;
-use crate::vllm::admission::AdmissionPermit;
 use crate::vllm::admission::Reject;
 use crate::vllm::wire::convert_finish_reason;
 use crate::vllm::wire::convert_sampling;
@@ -320,7 +320,11 @@ impl LocalEngineBridge {
 
         let tag: RequestTag = Arc::from(request_id.as_str());
         let abort_reason = Arc::new(AtomicU8::new(RequestAbortReason::None as u8));
-        let token_tx = TokenSink::new(tag.clone(), event_tx.clone(), Arc::clone(&abort_reason));
+        // The permit rides the sink, which the scheduler holds for the
+        // request's whole life: an aborted or disconnected stream keeps
+        // occupying engine capacity until the scheduler retires it.
+        let token_tx = TokenSink::new(tag.clone(), event_tx.clone(), Arc::clone(&abort_reason))
+            .with_retire_guard(RetireGuard::new(permit));
         // Open the request's root span here, before submit, so its context can
         // travel into the scheduler as the parent of the queue/prefill/decode
         // spans. When tracing is off we must build a *noop* span rather than a
@@ -355,7 +359,7 @@ impl LocalEngineBridge {
 
         streams.insert(
             tag,
-            RequestStreamState::new(abort_reason, trace_root, stop_sentinel_id, permit),
+            RequestStreamState::new(abort_reason, trace_root, stop_sentinel_id),
         );
         Ok(())
     }
@@ -376,8 +380,6 @@ struct RequestStreamState {
     /// output. Keep an EOS or explicit stop token as that removable sentinel.
     stop_sentinel_id: Option<u32>,
     abort_reason: Arc<AtomicU8>,
-    /// Engine-side admission permit; released when the request leaves `streams`.
-    _permit: AdmissionPermit,
     has_emitted_tokens: bool,
     /// Request-lifetime root span (submit → finish). The scheduler opens
     /// queue/prefill/decode as children of this via the `SpanContext` passed in
@@ -391,19 +393,13 @@ struct RequestStreamState {
 }
 
 impl RequestStreamState {
-    fn new(
-        abort_reason: Arc<AtomicU8>,
-        trace_root: Span,
-        stop_sentinel_id: Option<u32>,
-        permit: AdmissionPermit,
-    ) -> Self {
+    fn new(abort_reason: Arc<AtomicU8>, trace_root: Span, stop_sentinel_id: Option<u32>) -> Self {
         Self {
             first_token_events: None,
             first_token_prefill_stats: None,
             kv_transfer_params: None,
             stop_sentinel_id,
             abort_reason,
-            _permit: permit,
             has_emitted_tokens: false,
             trace_root,
         }

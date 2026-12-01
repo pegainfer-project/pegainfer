@@ -187,6 +187,7 @@ async fn metrics_handler(State(state): State<HttpState>) -> Response {
         "failure": failure,
         "queue_depth": state.admission.waiting(),
         "active_requests": state.admission.active(),
+        "active_engine_requests": state.admission.engine_active(),
         "admission_rejected_full": state.admission.rejected_full(),
         "admission_rejected_engine": state.admission.rejected_engine(),
         "admission_rejected_deadline": state.admission.rejected_deadline(),

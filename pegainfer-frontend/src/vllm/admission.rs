@@ -1,6 +1,18 @@
 //! Bounded admission: caps in-flight generation requests and returns 429/503 when the queue times out.
 //!
-//! Permits stay held until the response body ends, so slow clients cannot turn the queue into unbounded memory.
+//! Two independent gates, because they bound two different things:
+//!
+//! - [`Admission::acquire`] caps *HTTP requests in flight*, and its permit
+//!   lives until the response body ends. A slow client therefore cannot turn
+//!   the queue into unbounded memory.
+//! - [`Admission::try_acquire`] caps *engine submissions in flight*, one per
+//!   request handed to a scheduler (`prompt[]`, `n`, scoring items expand one
+//!   HTTP request into several). Its permit lives until the scheduler retires
+//!   the request, so a cancelled or disconnected stream keeps its capacity
+//!   until the engine is actually done with it.
+//!
+//! One HTTP upload holds one request permit and no engine permit, so a burst
+//! of uploads cannot starve a completion submission (and vice versa).
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -30,6 +42,7 @@ use tokio::sync::Semaphore;
 use tokio::sync::TryAcquireError;
 
 const MAX_ACTIVE_REQUESTS: usize = 256;
+const MAX_ACTIVE_ENGINE_REQUESTS: usize = 256;
 const MAX_WAITING_REQUESTS: usize = 256;
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -41,7 +54,10 @@ pub(crate) enum Reject {
 }
 
 pub(crate) struct Admission {
-    slots: Arc<Semaphore>,
+    /// HTTP requests in flight, released with the response body.
+    requests: Arc<Semaphore>,
+    /// Engine submissions in flight, released when the engine retires them.
+    engine: Arc<Semaphore>,
     waiting: AtomicUsize,
     accepting: AtomicBool,
     rejected_full: AtomicU64,
@@ -52,7 +68,8 @@ pub(crate) struct Admission {
 impl Admission {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            slots: Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS)),
+            requests: Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS)),
+            engine: Arc::new(Semaphore::new(MAX_ACTIVE_ENGINE_REQUESTS)),
             waiting: AtomicUsize::new(0),
             accepting: AtomicBool::new(true),
             rejected_full: AtomicU64::new(0),
@@ -62,7 +79,12 @@ impl Admission {
     }
 
     pub(crate) fn active(&self) -> usize {
-        MAX_ACTIVE_REQUESTS.saturating_sub(self.slots.available_permits())
+        MAX_ACTIVE_REQUESTS.saturating_sub(self.requests.available_permits())
+    }
+
+    /// Engine submissions the schedulers have not retired yet.
+    pub(crate) fn engine_active(&self) -> usize {
+        MAX_ACTIVE_ENGINE_REQUESTS.saturating_sub(self.engine.available_permits())
     }
 
     pub(crate) fn waiting(&self) -> usize {
@@ -72,8 +94,11 @@ impl Admission {
     pub(crate) fn stop_accepting(&self) {
         self.accepting.store(false, Ordering::Release);
         // Wake queued waiters now instead of letting them sit until the 30s
-        // deadline; the drain must not keep clients queued behind it.
-        self.slots.close();
+        // deadline; the drain must not keep clients queued behind it. The
+        // engine gate closes too, so no new submission joins a draining
+        // scheduler; permits already held stay held until retirement.
+        self.requests.close();
+        self.engine.close();
     }
 
     pub(crate) fn is_accepting(&self) -> bool {
@@ -100,7 +125,7 @@ impl Admission {
         if !self.accepting.load(Ordering::Acquire) {
             return Err(Reject::Draining);
         }
-        match self.slots.clone().try_acquire_owned() {
+        match self.engine.clone().try_acquire_owned() {
             Ok(permit) => Ok(AdmissionPermit { _permit: permit }),
             Err(TryAcquireError::NoPermits) => {
                 self.rejected_engine.fetch_add(1, Ordering::AcqRel);
@@ -115,7 +140,7 @@ impl Admission {
             return Err(Reject::Draining);
         }
         if self.waiting.load(Ordering::Acquire) == 0 {
-            match self.slots.clone().try_acquire_owned() {
+            match self.requests.clone().try_acquire_owned() {
                 Ok(permit) => return Ok(AdmissionPermit { _permit: permit }),
                 Err(TryAcquireError::NoPermits) => {}
                 Err(TryAcquireError::Closed) => return Err(Reject::Draining),
@@ -130,7 +155,7 @@ impl Admission {
         // The client can disconnect while waiting; the guard releases the queue slot if the future is dropped.
         let waiting = WaitingGuard(&self.waiting);
         let acquired =
-            tokio::time::timeout(ADMISSION_TIMEOUT, self.slots.clone().acquire_owned()).await;
+            tokio::time::timeout(ADMISSION_TIMEOUT, self.requests.clone().acquire_owned()).await;
         drop(waiting);
         match acquired {
             Ok(Ok(permit)) => Ok(AdmissionPermit { _permit: permit }),
@@ -233,6 +258,7 @@ mod tests {
     use std::time::Duration;
 
     use super::Admission;
+    use super::MAX_ACTIVE_ENGINE_REQUESTS;
     use super::MAX_ACTIVE_REQUESTS;
     use super::Reject;
 
@@ -275,12 +301,28 @@ mod tests {
     async fn engine_gate_refuses_past_capacity() {
         let admission = Admission::new();
         let mut held = Vec::new();
-        for _ in 0..MAX_ACTIVE_REQUESTS {
+        for _ in 0..MAX_ACTIVE_ENGINE_REQUESTS {
             held.push(admission.try_acquire().expect("engine permit"));
         }
         assert!(matches!(admission.try_acquire(), Err(Reject::Full)));
-        assert_eq!(admission.active(), MAX_ACTIVE_REQUESTS);
+        assert_eq!(admission.engine_active(), MAX_ACTIVE_ENGINE_REQUESTS);
         assert_eq!(admission.rejected_engine(), 1);
+    }
+
+    /// The two gates bound different things: a queue of uploads holding every
+    /// request slot must not stop a completion from submitting engine work.
+    #[tokio::test]
+    async fn a_full_request_gate_leaves_the_engine_gate_open() {
+        let admission = Admission::new();
+        let mut uploads = Vec::new();
+        for _ in 0..MAX_ACTIVE_REQUESTS {
+            uploads.push(admission.acquire().await.expect("request permit"));
+        }
+        assert_eq!(admission.active(), MAX_ACTIVE_REQUESTS);
+        let engine = admission.try_acquire().expect("engine work still allowed");
+        assert_eq!(admission.engine_active(), 1);
+        drop(engine);
+        assert_eq!(admission.engine_active(), 0);
     }
 
     #[tokio::test]

@@ -83,11 +83,29 @@ impl SchedulerHandle {
     /// `Failed` terminal on the step stream, which the caller observes like
     /// any other terminal.
     pub fn submit(&self, request: Request) -> RequestControl {
+        self.submit_with_retire_guard(request, None)
+    }
+
+    /// Submit with a resource that must survive until the scheduler retires
+    /// the request — the frontend's engine-admission permit. The permit rides
+    /// the request's ledger account, so a client that disconnects or cancels
+    /// keeps occupying capacity until the engine actually retires the request.
+    pub fn submit_with_retire_guard(
+        &self,
+        request: Request,
+        retire: Option<super::sink::RetireGuard>,
+    ) -> RequestControl {
         let id = RequestId::new(self.next_id.fetch_add(1, Ordering::Relaxed));
         let abort = Arc::new(AtomicBool::new(false));
         let control = RequestControl::new(id, Arc::clone(&abort));
-        let envelope =
-            RequestEnvelope::new(id, abort, self.step_tx.clone(), request, Instant::now());
+        let envelope = RequestEnvelope::new(
+            id,
+            abort,
+            self.step_tx.clone(),
+            request,
+            Instant::now(),
+            retire,
+        );
         if let Err(returned) = self.submit_tx.send(envelope) {
             drop(returned.into_inner());
         }

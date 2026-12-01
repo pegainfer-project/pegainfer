@@ -57,12 +57,12 @@ use crate::engine::Request;
 use crate::engine::RequestControl;
 use crate::engine::RequestId;
 use crate::engine::RequestUpdate;
+use crate::engine::RetireGuard;
 use crate::engine::SchedulerHandle;
 use crate::engine::StepOutputs;
 use crate::engine::StopCause;
 use crate::engine::Terminal;
 use crate::vllm::admission::Admission;
-use crate::vllm::admission::AdmissionPermit;
 use crate::vllm::history::GENERATION_PROMPT_TOKENS;
 use crate::vllm::history::HISTORY_MARKS;
 use crate::vllm::wire::convert_finish_reason;
@@ -430,6 +430,8 @@ impl SteppedEngineBridge {
 
         // One HTTP completion may expand into many engine requests (`n`,
         // `prompt[]`, scoring items); cap the work the scheduler receives.
+        // The permit rides the request's ledger account, so it survives a
+        // client disconnect until the scheduler retires the request.
         let permit = match self.admission.try_acquire() {
             Ok(permit) => permit,
             Err(reject) => {
@@ -444,28 +446,31 @@ impl SteppedEngineBridge {
             }
         };
 
-        let control = self.scheduler.submit(Request {
-            prompt_tokens,
-            // Keep the legacy SamplingParams lowering unchanged for stepped
-            // producers that have not migrated to StopPolicy; the others
-            // classify stops with the independent policy below.
-            params,
-            history_tokens,
-            history_marks,
-            stop_policy: convert_stop_policy(&sampling_params),
-            max_tokens: sampling_params.max_tokens as usize,
-            lora_adapter,
-            kv_transfer_params,
-            logprobs: requested_logprobs(&sampling_params),
-            prompt_logprobs: requested_prompt_logprobs(&sampling_params),
-            trace_parent,
-            client_label: Some(Arc::from(request_id.as_str())),
-        });
+        let control = self.scheduler.submit_with_retire_guard(
+            Request {
+                prompt_tokens,
+                // Keep the legacy SamplingParams lowering unchanged for stepped
+                // producers that have not migrated to StopPolicy; the others
+                // classify stops with the independent policy below.
+                params,
+                history_tokens,
+                history_marks,
+                stop_policy: convert_stop_policy(&sampling_params),
+                max_tokens: sampling_params.max_tokens as usize,
+                lora_adapter,
+                kv_transfer_params,
+                logprobs: requested_logprobs(&sampling_params),
+                prompt_logprobs: requested_prompt_logprobs(&sampling_params),
+                trace_parent,
+                client_label: Some(Arc::from(request_id.as_str())),
+            },
+            Some(RetireGuard::new(permit)),
+        );
 
         names.insert(request_id.clone(), control.id());
         streams.insert(
             control.id(),
-            SteppedStream::new(request_id, control, trace_root, stop_sentinel_id, permit),
+            SteppedStream::new(request_id, control, trace_root, stop_sentinel_id),
         );
         Ok(())
     }
@@ -487,8 +492,6 @@ struct SteppedStream {
     /// P/D handoff metadata can arrive in an update with no token or
     /// terminal, so retain it until the next output carries it to the router.
     kv_transfer_params: Option<serde_json::Value>,
-    /// Engine-side admission permit; released when the stream is removed.
-    _permit: AdmissionPermit,
     /// Compatibility sentinel for stepped producers that predate typed
     /// [`StopCause`]. New producers must include their triggering token in the
     /// update and therefore bypass this fallback.
@@ -505,7 +508,6 @@ impl SteppedStream {
         control: RequestControl,
         trace_root: Span,
         stop_sentinel_id: Option<u32>,
-        permit: AdmissionPermit,
     ) -> Self {
         Self {
             request_id,
@@ -516,7 +518,6 @@ impl SteppedStream {
             prefill_stats_sent: false,
             kv_transfer_params: None,
             stop_sentinel_id,
-            _permit: permit,
             trace_root,
         }
     }
@@ -709,12 +710,6 @@ mod tests {
     use crate::engine::TokenLogprob;
     use crate::engine::scheduler_pair;
 
-    fn permit() -> AdmissionPermit {
-        Admission::new()
-            .try_acquire()
-            .expect("fresh admission has a permit")
-    }
-
     fn request() -> Request {
         Request {
             prompt_tokens: vec![1, 2],
@@ -736,8 +731,7 @@ mod tests {
     fn unsupported_rejection_is_rendered_for_vllm() {
         let (handle, _backend) = scheduler_pair();
         let control = handle.submit(request());
-        let mut stream =
-            SteppedStream::new("unsupported".into(), control, Span::noop(), None, permit());
+        let mut stream = SteppedStream::new("unsupported".into(), control, Span::noop(), None);
         let mut update = RequestUpdate::empty(stream.control.id());
         update.terminal = Some(Terminal::Rejected {
             reason: RejectReason::Unsupported {
@@ -790,7 +784,7 @@ mod tests {
         });
         let mut streams = HashMap::from([(
             control.id(),
-            SteppedStream::new("scheduled".into(), control, Span::noop(), None, permit()),
+            SteppedStream::new("scheduled".into(), control, Span::noop(), None),
         )]);
         let bridge = bridge(handle);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -917,13 +911,7 @@ mod tests {
     fn request_stop_maps_the_actual_token_and_preserves_its_logprob() {
         let id = RequestId::new(7);
         let control = RequestControl::new(id, Arc::new(AtomicBool::new(false)));
-        let mut state = SteppedStream::new(
-            "request-7".to_string(),
-            control,
-            Span::noop(),
-            None,
-            permit(),
-        );
+        let mut state = SteppedStream::new("request-7".to_string(), control, Span::noop(), None);
 
         let mut update = RequestUpdate::empty(id);
         update.tokens = vec![11, 43];
@@ -964,13 +952,7 @@ mod tests {
     fn model_eos_has_no_wire_stop_reason() {
         let id = RequestId::new(8);
         let control = RequestControl::new(id, Arc::new(AtomicBool::new(false)));
-        let mut state = SteppedStream::new(
-            "request-8".to_string(),
-            control,
-            Span::noop(),
-            None,
-            permit(),
-        );
+        let mut state = SteppedStream::new("request-8".to_string(), control, Span::noop(), None);
 
         let mut update = RequestUpdate::empty(id);
         update.tokens = vec![2];
@@ -995,13 +977,8 @@ mod tests {
     fn legacy_stop_without_typed_cause_keeps_the_wire_sentinel() {
         let id = RequestId::new(9);
         let control = RequestControl::new(id, Arc::new(AtomicBool::new(false)));
-        let mut state = SteppedStream::new(
-            "request-9".to_string(),
-            control,
-            Span::noop(),
-            Some(99),
-            permit(),
-        );
+        let mut state =
+            SteppedStream::new("request-9".to_string(), control, Span::noop(), Some(99));
 
         let mut update = RequestUpdate::empty(id);
         update.tokens = vec![11];

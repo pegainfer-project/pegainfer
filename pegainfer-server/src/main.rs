@@ -261,6 +261,15 @@ async fn main() -> anyhow::Result<()> {
         info!("Engine loaded: elapsed_ms={}", start.elapsed().as_millis());
         let max_model_len =
             pegainfer_frontend::vllm::load_max_model_len(&model_path).unwrap_or(4096);
+        // The LoRA lane drains and then joins the engine exactly like the
+        // default lane, so it needs the same process-level escape hatch: a
+        // wedged scheduler must not hold shutdown past the 30s budget. Arm it
+        // only now — the signal handlers take over from the default
+        // kill-on-signal behavior, which must stay in force while the
+        // uncancellable blocking load runs.
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        spawn_shutdown_deadline(shutdown.clone(), serve_done.clone());
+        pegainfer_frontend::vllm::cancel_token_on_signal(&shutdown);
         pegainfer_frontend::vllm::serve_model_with_lora_routes(
             engine,
             model_path.to_string_lossy().into_owned(),
@@ -269,7 +278,7 @@ async fn main() -> anyhow::Result<()> {
             lora_modules,
             port,
             max_model_len,
-            pegainfer_frontend::vllm::shutdown_token_from_signals(),
+            shutdown,
         )
         .await
     } else {
