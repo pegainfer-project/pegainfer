@@ -37,6 +37,27 @@ pub struct TokenSink {
     tag: RequestTag,
     tx: TokenStreamSender,
     abort_reason: Arc<AtomicU8>,
+    /// Resource that must outlive the request, shared by every clone of this
+    /// sink; dropped when the scheduler retires the last one.
+    retire: Option<Arc<RetireGuard>>,
+}
+
+/// A frontend resource whose lifetime is the request's, released when the
+/// scheduler retires the request rather than when the client stops reading.
+///
+/// Admission minted it (the engine-side capacity permit); the engine contract
+/// only needs "keep alive until retirement", so the value is type-erased and
+/// the contract carries no serving-protocol dependency. The stepped lane parks
+/// it on the request's ledger account, the legacy lane on its [`TokenSink`];
+/// both drop it exactly when the request leaves the scheduler.
+///
+/// The payload is never read: it exists so its `Drop` runs at the right moment.
+pub struct RetireGuard(#[allow(dead_code)] Box<dyn std::any::Any + Send + Sync>);
+
+impl RetireGuard {
+    pub fn new<T: Send + Sync + 'static>(value: T) -> Self {
+        Self(Box::new(value))
+    }
 }
 
 impl TokenSink {
@@ -45,7 +66,17 @@ impl TokenSink {
             tag,
             tx,
             abort_reason,
+            retire: None,
         }
+    }
+
+    /// Keep `guard` alive for as long as any clone of this sink is, so an
+    /// aborted or cancelled request holds its admission capacity until the
+    /// scheduler actually retires it.
+    #[must_use]
+    pub fn with_retire_guard(mut self, guard: RetireGuard) -> Self {
+        self.retire = Some(Arc::new(guard));
+        self
     }
 
     /// Emit one event for this request. Returns `Err` (handing the event back)

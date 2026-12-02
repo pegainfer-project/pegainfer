@@ -42,6 +42,7 @@ use zeromq::prelude::SocketRecv;
 use super::BridgeLink;
 use super::StatsTracker;
 use super::connect_link;
+use super::engine_admission_message;
 use super::engine_output;
 use super::is_add_request;
 use super::now_secs_f64;
@@ -56,10 +57,12 @@ use crate::engine::Request;
 use crate::engine::RequestControl;
 use crate::engine::RequestId;
 use crate::engine::RequestUpdate;
+use crate::engine::RetireGuard;
 use crate::engine::SchedulerHandle;
 use crate::engine::StepOutputs;
 use crate::engine::StopCause;
 use crate::engine::Terminal;
+use crate::vllm::admission::Admission;
 use crate::vllm::history::GENERATION_PROMPT_TOKENS;
 use crate::vllm::history::HISTORY_MARKS;
 use crate::vllm::wire::convert_finish_reason;
@@ -81,6 +84,7 @@ pub(crate) struct SteppedEngineBridge {
     pub(crate) max_model_len: u32,
     pub(crate) engine_index: u32,
     pub(crate) data_parallel_size: u32,
+    pub(crate) admission: Arc<Admission>,
 }
 
 impl SteppedEngineBridge {
@@ -350,6 +354,21 @@ impl SteppedEngineBridge {
             );
         }
 
+        // Reject a malformed sampler row before it reaches a batched kernel:
+        // the kernel fails the whole batch on one bad row, so the request that
+        // caused it must not enter the batch.
+        let params = convert_sampling(&sampling_params);
+        if let Err(reason) = params.validate() {
+            let message = format!("invalid sampling parameters: {reason}");
+            warn!("request {request_id} rejected: {message}");
+            return send_refusal(
+                self.engine_index,
+                output_tx,
+                request_id,
+                Some(rejection(message)),
+            );
+        }
+
         let lora_adapter = match lora_adapter_from_sampling_params(&sampling_params) {
             Ok(adapter) => adapter,
             Err(error) => {
@@ -409,23 +428,44 @@ impl SteppedEngineBridge {
         };
         let trace_parent = SpanContext::from_span(&trace_root);
 
-        let control = self.scheduler.submit(Request {
-            prompt_tokens,
-            // Keep the legacy SamplingParams lowering unchanged for stepped
-            // producers that have not migrated to StopPolicy; the others
-            // classify stops with the independent policy below.
-            params: convert_sampling(&sampling_params),
-            history_tokens,
-            history_marks,
-            stop_policy: convert_stop_policy(&sampling_params),
-            max_tokens: sampling_params.max_tokens as usize,
-            lora_adapter,
-            kv_transfer_params,
-            logprobs: requested_logprobs(&sampling_params),
-            prompt_logprobs: requested_prompt_logprobs(&sampling_params),
-            trace_parent,
-            client_label: Some(Arc::from(request_id.as_str())),
-        });
+        // One HTTP completion may expand into many engine requests (`n`,
+        // `prompt[]`, scoring items); cap the work the scheduler receives.
+        // The permit rides the request's ledger account, so it survives a
+        // client disconnect until the scheduler retires the request.
+        let permit = match self.admission.try_acquire() {
+            Ok(permit) => permit,
+            Err(reject) => {
+                let message = engine_admission_message(reject);
+                warn!("request {request_id} rejected: {message}");
+                return send_refusal(
+                    self.engine_index,
+                    output_tx,
+                    request_id,
+                    Some(rejection(message.to_string())),
+                );
+            }
+        };
+
+        let control = self.scheduler.submit_with_retire_guard(
+            Request {
+                prompt_tokens,
+                // Keep the legacy SamplingParams lowering unchanged for stepped
+                // producers that have not migrated to StopPolicy; the others
+                // classify stops with the independent policy below.
+                params,
+                history_tokens,
+                history_marks,
+                stop_policy: convert_stop_policy(&sampling_params),
+                max_tokens: sampling_params.max_tokens as usize,
+                lora_adapter,
+                kv_transfer_params,
+                logprobs: requested_logprobs(&sampling_params),
+                prompt_logprobs: requested_prompt_logprobs(&sampling_params),
+                trace_parent,
+                client_label: Some(Arc::from(request_id.as_str())),
+            },
+            Some(RetireGuard::new(permit)),
+        );
 
         names.insert(request_id.clone(), control.id());
         streams.insert(
@@ -727,6 +767,7 @@ mod tests {
             max_model_len: 128,
             engine_index: 0,
             data_parallel_size: 1,
+            admission: Admission::new(),
         }
     }
 
