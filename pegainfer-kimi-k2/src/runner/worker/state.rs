@@ -1,4 +1,6 @@
 use super::forward::*;
+use super::prefill_buffers::KimiPrefillMoeBuffers;
+use super::prefill_buffers::KimiPrefillPassBuffers;
 use super::runtime::*;
 use super::*;
 use crate::config::KIMI_K2_VOCAB;
@@ -85,20 +87,27 @@ impl KimiRankThreadState {
             "rank {rank} one-token forward cache build cost {:.2}s",
             cache_started.elapsed().as_secs_f64()
         );
+        // The typed cache holds everything decode and prefill read. Keep only
+        // the shard identity and release the host-staged raw weights before
+        // the KV pool and the decode arenas claim their share of the card.
+        let loaded_rank = weights.rank;
+        drop(weights);
+        let device_ctx = self.ctx.as_device_context();
+        // One shared YaRN table for every absolute position a request can
+        // reach, uploaded once instead of rebuilt per prefill step.
+        let (cos_host, sin_host) = build_yarn_rope_cache(KIMI_MAX_REQUEST_TOKENS);
+        let rope_cos = device_ctx.stream.clone_htod(&cos_host)?;
+        let rope_sin = device_ctx.stream.clone_htod(&sin_host)?;
         // Allocate the shared KV pool eagerly: an OOM should kill bringup,
         // not the first request that fills the pool.
         let kv_pool_started = Instant::now();
-        let kv_pool = KimiWorkerKvPool::new(
-            &self.ctx.as_device_context(),
-            KIMI_K2_LAYERS,
-            self.kv_pool_pages,
-        )
-        .with_context(|| {
-            format!(
-                "failed to allocate Kimi rank {rank} KV pool ({} pages)",
-                self.kv_pool_pages
-            )
-        })?;
+        let kv_pool = KimiWorkerKvPool::new(&device_ctx, KIMI_K2_LAYERS, self.kv_pool_pages)
+            .with_context(|| {
+                format!(
+                    "failed to allocate Kimi rank {rank} KV pool ({} pages)",
+                    self.kv_pool_pages
+                )
+            })?;
         debug!(
             "rank {rank} KV pool ({} pages, {} tokens) alloc cost {:.2}s",
             self.kv_pool_pages,
@@ -116,16 +125,18 @@ impl KimiRankThreadState {
             &expert_kernel_weights,
         );
         let loaded = KimiRankLoadedWeights {
-            gpu: weights,
+            rank: loaded_rank,
+            rope_cos,
+            rope_sin,
             expert_kernels: expert_kernel_weights,
             one_token_cache,
             kv_pool,
             decode_arenas,
         };
         ensure!(
-            loaded.gpu.rank == report.rank,
+            loaded.rank == report.rank,
             "Kimi loaded rank {} does not match report rank {}",
-            loaded.gpu.rank,
+            loaded.rank,
             report.rank
         );
         ensure!(
@@ -216,13 +227,15 @@ impl KimiRankThreadState {
             device_ordinal: self.decode_aux_ctx.device_ordinal,
         };
         let KimiRankLoadedWeights {
-            gpu,
+            rank,
+            rope_cos,
+            rope_sin,
             expert_kernels,
             one_token_cache: cache,
             kv_pool,
             decode_arenas,
         } = loaded;
-        let rank = gpu.rank;
+        let rank = *rank;
         let active_len = token_ids.len();
         ensure!(
             (1..=KIMI_DECODE_MAX_BATCH).contains(&decode_batch_size),
@@ -267,6 +280,8 @@ impl KimiRankThreadState {
                         decode_arena,
                         active_len,
                         local_heads,
+                        rope_cos,
+                        rope_sin,
                         deepep,
                     )
                 });
@@ -286,6 +301,8 @@ impl KimiRankThreadState {
                     decode_arena,
                     active_len,
                     local_heads,
+                    rope_cos,
+                    rope_sin,
                     deepep,
                 )
             }
@@ -308,6 +325,8 @@ impl KimiRankThreadState {
                         decode_arena,
                         active_len,
                         local_heads,
+                        rope_cos,
+                        rope_sin,
                         None,
                     )
                 },
@@ -325,6 +344,8 @@ impl KimiRankThreadState {
                 decode_arena,
                 active_len,
                 local_heads,
+                rope_cos,
+                rope_sin,
                 deepep,
             )
         };
@@ -439,13 +460,15 @@ impl KimiRankThreadState {
         let tp_comm_ref = self.tp_comm.as_ref().map(super::OwnedRankComm::get);
         let device_ctx = self.ctx.as_device_context();
         let KimiRankLoadedWeights {
-            gpu,
+            rank,
+            rope_cos,
+            rope_sin,
             expert_kernels,
             one_token_cache: cache,
             kv_pool,
             decode_arenas,
         } = loaded;
-        let rank = gpu.rank;
+        let rank = *rank;
         let seq_len = input_ids.len();
         let input_token_id = *input_ids
             .last()
@@ -477,11 +500,15 @@ impl KimiRankThreadState {
                 })?;
         }
 
-        // RoPE table must cover absolute positions up to cached + seq_len - 1:
-        // the suffix rotates at positions cached_tokens.. on a cache hit.
-        let (cos_host, sin_host) = build_yarn_rope_cache(cached_tokens + seq_len);
-        let cos = device_ctx.stream.clone_htod(&cos_host)?;
-        let sin = device_ctx.stream.clone_htod(&sin_host)?;
+        // The rank-resident table covers every absolute position a request can
+        // reach; a longer prefill would rotate its suffix against a shorter
+        // table and silently write wrong positions.
+        ensure!(
+            cached_tokens + seq_len <= KIMI_MAX_REQUEST_TOKENS,
+            "Kimi prefill total positions {} exceed cached RoPE table {}",
+            cached_tokens + seq_len,
+            KIMI_MAX_REQUEST_TOKENS
+        );
         let mut normed = GpuTensor::<KIMI_K2_HIDDEN>::zeros(&device_ctx, seq_len)?;
         let mut next_hidden = GpuTensor::<KIMI_K2_HIDDEN>::zeros(&device_ctx, seq_len)?;
         let decode_aux_ctx = DeviceContext {
@@ -489,18 +516,17 @@ impl KimiRankThreadState {
             stream: Arc::clone(&self.decode_aux_ctx.stream),
             device_ordinal: self.decode_aux_ctx.device_ordinal,
         };
-        let mut deepep_prefill = if tp_comm_ref.is_none() && ep_max_seq_len > 0 {
-            Some(
-                crate::runner::moe_deepep::KimiMoeDeepEpPrefill::new(&device_ctx, ep_max_seq_len)
-                    .with_context(|| {
-                    format!(
-                        "Kimi rank {rank} DeepEP prefill buffers (ep_max_seq_len={ep_max_seq_len})"
-                    )
-                })?,
-            )
-        } else {
-            None
-        };
+        // One buffer set for the whole stack instead of a fresh set per layer.
+        // `from_gpu_weights` pins the cache at `KIMI_K2_LAYERS` entries, so the
+        // last layer supplies the rank-local `kv_b` width.
+        let kv_b_out = cache.layers[KIMI_K2_LAYERS - 1].attention.kv_b_proj.rows;
+        let mut pass_buffers = KimiPrefillPassBuffers::new(
+            &device_ctx,
+            seq_len,
+            cached_tokens,
+            &self.local_dims,
+            kv_b_out,
+        )?;
 
         let mut dense_layers_executed = 0usize;
         let mut moe_layers_executed = 0usize;
@@ -510,13 +536,14 @@ impl KimiRankThreadState {
                 tp_comm_ref,
                 layer.layer_idx,
                 &layer.attention,
-                &cos,
-                &sin,
+                rope_cos,
+                rope_sin,
                 kv_pool,
                 decode_arena,
                 &mut hidden,
                 &mut normed,
                 &mut next_hidden,
+                &mut pass_buffers,
                 cached_tokens,
                 slot_pages_start,
                 self.local_dims.local_heads,
@@ -532,12 +559,13 @@ impl KimiRankThreadState {
                         &mut hidden,
                         &mut normed,
                         &mut next_hidden,
+                        &mut pass_buffers.projected,
                     )
                     .with_context(|| format!("Kimi dense MLP layer {}", layer.layer_idx))?;
                     dense_layers_executed += 1;
                 }
                 KimiLayerForwardKindCache::Moe(moe) => {
-                    if let Some(prefill) = deepep_prefill.as_mut() {
+                    if tp_comm_ref.is_none() && ep_max_seq_len > 0 {
                         let ep = self
                             .deepep
                             .as_ref()
@@ -545,6 +573,14 @@ impl KimiRankThreadState {
                                 anyhow::anyhow!("Kimi rank {rank} TP1 prefill requires DeepEP")
                             })?
                             .ep();
+                        let moe_bufs = KimiPrefillMoeBuffers::deepep(
+                            &mut pass_buffers.moe,
+                            &device_ctx,
+                            &decode_aux_ctx,
+                            seq_len,
+                            ep_max_seq_len,
+                            moe,
+                        )?;
                         crate::runner::moe_deepep::forward_moe_layer_prefill_deepep(
                             &device_ctx,
                             &decode_aux_ctx,
@@ -556,12 +592,19 @@ impl KimiRankThreadState {
                             &mut hidden,
                             &mut normed,
                             &mut next_hidden,
-                            prefill,
+                            &mut pass_buffers.projected,
+                            moe_bufs,
                         )
                         .with_context(|| {
                             format!("Kimi MoE DeepEP prefill layer {}", layer.layer_idx)
                         })?;
                     } else {
+                        let moe_bufs = KimiPrefillMoeBuffers::nccl(
+                            &mut pass_buffers.moe,
+                            &device_ctx,
+                            seq_len,
+                            moe,
+                        )?;
                         Self::forward_moe_layer(
                             &device_ctx,
                             tp_comm_ref,
@@ -572,6 +615,8 @@ impl KimiRankThreadState {
                             &mut hidden,
                             &mut normed,
                             &mut next_hidden,
+                            &mut pass_buffers.projected,
+                            moe_bufs,
                         )
                         .with_context(|| format!("Kimi MoE layer {}", layer.layer_idx))?;
                     }
@@ -580,25 +625,39 @@ impl KimiRankThreadState {
             }
         }
 
+        // Every layer is done: release the reused MLA/MoE buffer set and the
+        // ping-pong hidden scratch before the tail projection, so the 61-layer
+        // peak is not still resident underneath the 1-row `lm_head`.
+        drop(pass_buffers);
+        drop(normed);
+        drop(next_hidden);
+        let mut last_hidden = GpuTensor::<KIMI_K2_HIDDEN>::zeros(&device_ctx, 1)?;
+        {
+            let offset = (seq_len - 1) * KIMI_K2_HIDDEN;
+            let last_row = hidden.data.slice(offset..offset + KIMI_K2_HIDDEN);
+            device_ctx
+                .stream
+                .memcpy_dtod(&last_row, &mut last_hidden.data)?;
+        }
+        let mut last_normed = GpuTensor::<KIMI_K2_HIDDEN>::zeros(&device_ctx, 1)?;
         typed_ops::rms_norm_into(
             &device_ctx,
-            &hidden,
+            &last_hidden,
             &cache.final_norm,
             KIMI_K2_RMS_NORM_EPS,
-            &mut normed,
+            &mut last_normed,
         )?;
-        let mut logits_hidden = HiddenStates::zeros(&device_ctx, cache.vocab_rows, seq_len)?;
-        typed_ops::gemm_runtime_out_into(&device_ctx, &cache.lm_head, &normed, &mut logits_hidden)?;
-        let logits_offset = (seq_len - 1) * cache.vocab_rows;
-        let logits_last = logits_hidden
-            .data
-            .slice(logits_offset..logits_offset + cache.vocab_rows);
-        let mut logits_data = device_ctx.stream.alloc_zeros(cache.vocab_rows)?;
-        device_ctx
-            .stream
-            .memcpy_dtod(&logits_last, &mut logits_data)?;
+        // Only the last row feeds sampling; projecting all `seq_len` rows would
+        // compute `seq_len - 1` rows nobody reads.
+        let mut logits_hidden = HiddenStates::zeros(&device_ctx, cache.vocab_rows, 1)?;
+        typed_ops::gemm_runtime_out_into(
+            &device_ctx,
+            &cache.lm_head,
+            &last_normed,
+            &mut logits_hidden,
+        )?;
         let logits = DeviceVec {
-            data: logits_data,
+            data: logits_hidden.data,
             len: cache.vocab_rows,
         };
         let (mut local_next, local_top_logit_f32) =
@@ -673,13 +732,14 @@ impl KimiRankThreadState {
         comm: Option<&Comm>,
         layer_idx: usize,
         attention: &KimiAttentionForwardCache,
-        cos: &CudaSlice<half::bf16>,
-        sin: &CudaSlice<half::bf16>,
+        rope_cos: &CudaSlice<half::bf16>,
+        rope_sin: &CudaSlice<half::bf16>,
         kv_pool: &mut KimiWorkerKvPool,
         decode_arena: &mut KimiWorkerDecodeArena,
         hidden: &mut GpuTensor<KIMI_K2_HIDDEN>,
         normed: &mut GpuTensor<KIMI_K2_HIDDEN>,
         next_hidden: &mut GpuTensor<KIMI_K2_HIDDEN>,
+        pass: &mut KimiPrefillPassBuffers,
         cached_tokens: usize,
         slot_pages_start: usize,
         local_heads: usize,
@@ -688,122 +748,154 @@ impl KimiRankThreadState {
         let kv_len = cached_tokens + seq_len;
         let q_proj_out = local_heads * KIMI_K2_MLA_Q_HEAD_DIM;
         let kv_b_out = attention.kv_b_proj.rows;
-        pegainfer_kernels::typed_pipeline! {
-            ctx = ctx, eps = KIMI_K2_RMS_NORM_EPS, seq_len = seq_len, gemm = prefill;
-            tensor qkv_a: KIMI_K2_MLA_QKV_A_OUT;
-            tensor q_a: KIMI_K2_Q_LORA_RANK;
-            tensor q_a_normed: KIMI_K2_Q_LORA_RANK;
-            tensor compressed_kv: KIMI_K2_MLA_KV_LORA_RANK;
-            tensor k_rope: KIMI_K2_MLA_ROPE_DIM;
-            tensor compressed_normed: KIMI_K2_MLA_KV_LORA_RANK;
-            tensor append_kpe: KIMI_K2_MLA_ROPE_DIM;
-
-            rms_norm(hidden => normed, attention.input_norm);
-            gemm(normed => &mut qkv_a, attention.fused_qkv_a_proj);
-            try kimi_mla_split_qkv_a(ctx, &qkv_a, &mut q_a, &mut compressed_kv, &mut k_rope);
-            rms_norm(&q_a => &mut q_a_normed, attention.q_a_norm);
-        }
-        let mut q_proj = HiddenStates::zeros(ctx, q_proj_out, seq_len)?;
-        typed_ops::gemm_dm_typed_to_hs(ctx, &attention.q_b_proj, &q_a_normed, &mut q_proj)?;
         typed_ops::rms_norm_into(
             ctx,
-            &compressed_kv,
+            hidden,
+            &attention.input_norm,
+            KIMI_K2_RMS_NORM_EPS,
+            normed,
+        )?;
+        typed_ops::gemm_into(
+            ctx,
+            &attention.fused_qkv_a_proj,
+            normed,
+            &mut pass.mla.qkv_a,
+        )?;
+        kimi_mla_split_qkv_a(
+            ctx,
+            &pass.mla.qkv_a,
+            &mut pass.mla.q_a,
+            &mut pass.mla.compressed_kv,
+            &mut pass.mla.k_rope,
+        )?;
+        typed_ops::rms_norm_into(
+            ctx,
+            &pass.mla.q_a,
+            &attention.q_a_norm,
+            KIMI_K2_RMS_NORM_EPS,
+            &mut pass.mla.q_a_normed,
+        )?;
+        typed_ops::gemm_dm_typed_to_hs(
+            ctx,
+            &attention.q_b_proj,
+            &pass.mla.q_a_normed,
+            &mut pass.mla.q_proj,
+        )?;
+        let mla = &mut pass.mla;
+        typed_ops::rms_norm_into(
+            ctx,
+            &mla.compressed_kv,
             &attention.kv_a_norm,
             KIMI_K2_RMS_NORM_EPS,
-            &mut compressed_normed,
+            &mut mla.compressed_normed,
         )?;
         kimi_mla_rope_apply_kpe(
             ctx,
-            &k_rope,
-            cos,
-            sin,
+            &mla.k_rope,
+            rope_cos,
+            rope_sin,
             &decode_arena.positions_d,
-            &mut append_kpe,
+            &mut mla.append_kpe,
         )?;
         decode_arena.append_prefill_layer_kv(
             ctx,
             kv_pool,
             layer_idx,
-            &compressed_normed,
-            &append_kpe,
+            &mla.compressed_normed,
+            &mla.append_kpe,
         )?;
-        let mut kv_b = HiddenStates::zeros(ctx, kv_b_out, seq_len)?;
-        typed_ops::gemm_dm_typed_to_hs(ctx, &attention.kv_b_proj, &compressed_normed, &mut kv_b)?;
-
-        let mut k_cache = ctx
-            .stream
-            .alloc_zeros(kv_len * local_heads * KIMI_K2_MLA_Q_HEAD_DIM)?;
-        let mut v_cache = ctx
-            .stream
-            .alloc_zeros(kv_len * local_heads * KIMI_K2_MLA_V_HEAD_DIM)?;
-        if cached_tokens > 0 {
+        debug_assert_eq!(
+            mla.kv_b.hidden_dim, kv_b_out,
+            "Kimi prefill kv_b buffer width must match this rank's kv_b projection"
+        );
+        typed_ops::gemm_dm_typed_to_hs(
+            ctx,
+            &attention.kv_b_proj,
+            &mla.compressed_normed,
+            &mut mla.kv_b,
+        )?;
+        debug_assert_eq!(
+            mla.k_cache.len(),
+            kv_len * local_heads * KIMI_K2_MLA_Q_HEAD_DIM,
+            "Kimi prefill k_cache buffer must cover the whole sequence"
+        );
+        debug_assert_eq!(
+            mla.v_cache.len(),
+            kv_len * local_heads * KIMI_K2_MLA_V_HEAD_DIM,
+            "Kimi prefill v_cache buffer must cover the whole sequence"
+        );
+        if let Some(cached) = mla.cached_kv.as_mut() {
             let layer_cache = kv_pool.layer_mut(layer_idx)?;
-            let mut ckv_gathered =
-                GpuTensor::<KIMI_K2_MLA_KV_LORA_RANK>::zeros(ctx, cached_tokens)?;
             kimi_mla_gather_cached_ckv_rt(
                 ctx,
                 &layer_cache.ckv_cache,
                 &decode_arena.page_indices_d,
                 slot_pages_start,
                 &decode_arena.layout,
-                &mut ckv_gathered,
+                &mut cached.ckv_gathered,
             )?;
-            let mut kv_b_cached = HiddenStates::zeros(ctx, kv_b_out, cached_tokens)?;
             typed_ops::gemm_dm_typed_to_hs(
                 ctx,
                 &attention.kv_b_proj,
-                &ckv_gathered,
-                &mut kv_b_cached,
+                &cached.ckv_gathered,
+                &mut cached.kv_b_cached,
             )?;
             kimi_mla_assemble_cached_kv_rt(
                 ctx,
-                &kv_b_cached,
+                &cached.kv_b_cached,
                 &layer_cache.kpe_cache,
                 &decode_arena.page_indices_d,
                 slot_pages_start,
                 &decode_arena.layout,
-                &mut k_cache,
-                &mut v_cache,
+                &mut mla.k_cache,
+                &mut mla.v_cache,
                 kv_len,
                 local_heads,
             )?;
         }
-        let mut q_attn = HiddenStates::zeros(ctx, q_proj_out, seq_len)?;
+        debug_assert_eq!(
+            mla.q_attn.hidden_dim, q_proj_out,
+            "Kimi prefill q_attn buffer width must match the rank-local query width"
+        );
         kimi_mla_rope_assemble_prefill_rt(
             ctx,
-            &q_proj,
-            &k_rope,
-            &kv_b,
-            cos,
-            sin,
-            &mut q_attn,
-            &mut k_cache,
-            &mut v_cache,
+            &mla.q_proj,
+            &mla.k_rope,
+            &mla.kv_b,
+            rope_cos,
+            rope_sin,
+            &mut mla.q_attn,
+            &mut mla.k_cache,
+            &mut mla.v_cache,
             cached_tokens,
             local_heads,
         )?;
 
         let o_proj_in = local_heads * KIMI_K2_MLA_V_HEAD_DIM;
-        let mut attn_out = HiddenStates::zeros(ctx, o_proj_in, seq_len)?;
+        debug_assert_eq!(
+            mla.attn_out.hidden_dim, o_proj_in,
+            "Kimi prefill attn_out buffer width must match the attention output width"
+        );
         kimi_flashinfer_single_prefill_mla_rt(
             ctx,
-            &q_attn,
-            &k_cache,
-            &v_cache,
-            &mut attn_out,
+            &mla.q_attn,
+            &mla.k_cache,
+            &mla.v_cache,
+            &mut mla.attn_out,
             kimi_mla_softmax_scale(),
             kv_len,
             local_heads,
         )?;
-        let mut projected = GpuTensor::<KIMI_K2_HIDDEN>::zeros(ctx, seq_len)?;
-        typed_ops::gemm_dm_hs_to_typed(ctx, &attention.o_proj, &attn_out, &mut projected)?;
+        // The prefill `o_proj` result is consumed by the residual add below, so
+        // it can reuse the pass buffer the MoE shared expert also writes.
+        typed_ops::gemm_dm_hs_to_typed(ctx, &attention.o_proj, &mla.attn_out, &mut pass.projected)?;
         if let Some(comm) = comm {
-            comm.all_reduce_in_place(&mut projected.data, &ReduceOp::Sum)
+            comm.all_reduce_in_place(&mut pass.projected.data, &ReduceOp::Sum)
                 .map_err(|err| {
                     anyhow::anyhow!("Kimi TP all-reduce bf16 hidden failed: status={:?}", err.0)
                 })?;
         }
-        typed_ops::add_into(ctx, hidden, &projected, next_hidden)?;
+        typed_ops::add_into(ctx, hidden, &pass.projected, next_hidden)?;
         std::mem::swap(hidden, next_hidden);
         Ok(())
     }
@@ -816,6 +908,7 @@ impl KimiRankThreadState {
         hidden: &mut GpuTensor<KIMI_K2_HIDDEN>,
         normed: &mut GpuTensor<KIMI_K2_HIDDEN>,
         next_hidden: &mut GpuTensor<KIMI_K2_HIDDEN>,
+        mlp_out: &mut GpuTensor<KIMI_K2_HIDDEN>,
     ) -> Result<()> {
         forward_dense_mlp_batch_into(
             ctx,
@@ -825,9 +918,11 @@ impl KimiRankThreadState {
             hidden,
             normed,
             next_hidden,
+            mlp_out,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn forward_moe_layer(
         ctx: &DeviceContext,
         comm: Option<&Comm>,
@@ -838,6 +933,8 @@ impl KimiRankThreadState {
         hidden: &mut GpuTensor<KIMI_K2_HIDDEN>,
         normed: &mut GpuTensor<KIMI_K2_HIDDEN>,
         next_hidden: &mut GpuTensor<KIMI_K2_HIDDEN>,
+        shared_out: &mut GpuTensor<KIMI_K2_HIDDEN>,
+        moe_bufs: &mut KimiPrefillNcclMoeBuffers,
     ) -> Result<()> {
         crate::runner::moe_nccl::forward_moe_layer_batch_into(
             ctx,
@@ -849,6 +946,8 @@ impl KimiRankThreadState {
             hidden,
             normed,
             next_hidden,
+            shared_out,
+            moe_bufs,
         )
     }
 }
