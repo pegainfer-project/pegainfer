@@ -52,6 +52,9 @@ pub(crate) struct EnvelopeInner {
     pub(crate) tx: StepSender,
     pub(crate) request: Request,
     pub(crate) queued_at: Instant,
+    /// Frontend capacity held for this request; moves onto the ledger account
+    /// in `register`, so it is released when the engine retires the request.
+    pub(crate) retire: Option<super::sink::RetireGuard>,
 }
 
 impl RequestEnvelope {
@@ -61,6 +64,7 @@ impl RequestEnvelope {
         tx: StepSender,
         request: Request,
         queued_at: Instant,
+        retire: Option<super::sink::RetireGuard>,
     ) -> Self {
         Self {
             inner: Some(EnvelopeInner {
@@ -69,6 +73,7 @@ impl RequestEnvelope {
                 tx,
                 request,
                 queued_at,
+                retire,
             }),
         }
     }

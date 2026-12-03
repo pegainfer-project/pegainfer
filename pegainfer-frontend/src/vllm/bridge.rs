@@ -61,11 +61,14 @@ use crate::engine::GenerateRequest;
 use crate::engine::PrefixCacheCounters;
 use crate::engine::RequestAbortReason;
 use crate::engine::RequestTag;
+use crate::engine::RetireGuard;
 use crate::engine::SchedulerMetrics;
 use crate::engine::SpecDecodeCounters;
 use crate::engine::TokenEvent;
 use crate::engine::TokenSink;
 use crate::engine::TokenStreamReceiver;
+use crate::vllm::admission::Admission;
+use crate::vllm::admission::Reject;
 use crate::vllm::wire::convert_finish_reason;
 use crate::vllm::wire::convert_sampling;
 use crate::vllm::wire::lora_adapter_from_sampling_params;
@@ -81,6 +84,7 @@ pub(crate) struct LocalEngineBridge {
     pub(crate) engine_index: u32,
     pub(crate) data_parallel_size: u32,
     pub(crate) metrics_watch: Option<watch::Receiver<SchedulerMetrics>>,
+    pub(crate) admission: Arc<Admission>,
 }
 
 impl LocalEngineBridge {
@@ -264,6 +268,17 @@ impl LocalEngineBridge {
                 Some(rejection(unsupported)),
             );
         }
+        let params = convert_sampling(&sampling_params);
+        if let Err(reason) = params.validate() {
+            let message = format!("invalid sampling parameters: {reason}");
+            warn!("request {request_id} rejected: {message}");
+            return send_refusal(
+                self.engine_index,
+                output_tx,
+                request_id,
+                Some(rejection(message)),
+            );
+        }
         let lora_adapter = match lora_adapter_from_sampling_params(&sampling_params) {
             Ok(adapter) => adapter,
             Err(error) => {
@@ -287,9 +302,30 @@ impl LocalEngineBridge {
             &sampling_params.stop_token_ids,
         );
 
+        // One HTTP completion may expand into many engine requests (`prompt[]`,
+        // `n`, `best_of`). The HTTP gate admits the connection; this gate caps
+        // the generation work the scheduler actually receives.
+        let permit = match self.admission.try_acquire() {
+            Ok(permit) => permit,
+            Err(reject) => {
+                let message = engine_admission_message(reject);
+                warn!("request {request_id} rejected: {message}");
+                return send_refusal(
+                    self.engine_index,
+                    output_tx,
+                    request_id,
+                    Some(rejection(message.to_string())),
+                );
+            }
+        };
+
         let tag: RequestTag = Arc::from(request_id.as_str());
         let abort_reason = Arc::new(AtomicU8::new(RequestAbortReason::None as u8));
-        let token_tx = TokenSink::new(tag.clone(), event_tx.clone(), Arc::clone(&abort_reason));
+        // The permit rides the sink, which the scheduler holds for the
+        // request's whole life: an aborted or disconnected stream keeps
+        // occupying engine capacity until the scheduler retires it.
+        let token_tx = TokenSink::new(tag.clone(), event_tx.clone(), Arc::clone(&abort_reason))
+            .with_retire_guard(RetireGuard::new(permit));
         // Open the request's root span here, before submit, so its context can
         // travel into the scheduler as the parent of the queue/prefill/decode
         // spans. When tracing is off we must build a *noop* span rather than a
@@ -312,7 +348,7 @@ impl LocalEngineBridge {
                 queued_at_unix_s: Some(request.arrival_time),
                 data_parallel_rank: Some(self.engine_index as usize),
                 prompt_tokens,
-                params: convert_sampling(&sampling_params),
+                params,
                 max_tokens: sampling_params.max_tokens as usize,
                 lora_adapter,
                 kv_transfer_params,
@@ -912,6 +948,13 @@ async fn output_loop(
 /// The error for a request refused because of what it asks for: upstream
 /// answers a validation error with a 400 carrying `message`. Engine faults
 /// carry no error and stay a 500.
+pub(super) fn engine_admission_message(reject: Reject) -> &'static str {
+    match reject {
+        Reject::Draining => "server is draining; retry later",
+        Reject::Full | Reject::Deadline => "engine admission queue is full; retry later",
+    }
+}
+
 fn rejection(message: String) -> RequestError {
     RequestError {
         code: RequestError::VALIDATION_ERROR.to_string(),
