@@ -50,14 +50,14 @@ Design decisions worth knowing before touching it:
    - `step(ledger)` — one scheduling step: admit/reject, execute, push tokens, finish/fail/retire. Return `Err` only for engine-fatal states.
    - `metrics()` — KV occupancy + running/waiting counts for routers and shutdown draining.
    - Extra capabilities (LoRA etc.) are not trait methods: mint the private channel before spawning, close the scheduler over the receiver, drain it inside `step`.
-2. `spawn_scheduler(name, scheduler)` per scheduler, or `scheduler_pair` plus `drive` when launch must await thread-local initialization, as single-GPU Qwen3.5 does for CUDA/cuBLAS; return `Engine { schedulers, info: EngineInfo { kv_capacity, servable_len }, lora }` — the required-metadata fields are the checklist, and `lora: Some(client)` only when the line actually serves adapter control.
+2. `spawn_scheduler(name, scheduler)` per scheduler, or `scheduler_pair` plus `drive` when launch must await thread-local initialization, as single-GPU Qwen3.5 does for CUDA/cuBLAS; return `Engine { schedulers, info: EngineInfo { kv_capacity, servable_len, features }, lora }` — the required-metadata fields are the checklist (`RequestFeatures` defaults to all-false so the bridge refuses any feature the line does not explicitly declare), and `lora: Some(client)` only when the line actually serves adapter control.
 3. `ModelLine::launch` returns `LaunchedEngine::Stepped(engine)`. `pegainfer-sim` is the CPU-only reference (`SimScheduler` in `pegainfer-sim/src/lib.rs`); it has no `ModelLine` and hands the `Engine` to `vllm::serve` directly.
 
 The contract's own invariants are tested in `ledger.rs`/`driver.rs` tests; the qwen3 adapter's contract tests (`frontend_adapter/tests.rs`) are the CPU reference for testing a model's protocol behaviour end to end with a fake executor. Gemma 4's ignored GPU lifecycle gates drive the same `spawn_scheduler`/`StepOutputs` surface.
 
 ## The legacy handle contract (migration pending)
 
-`request.rs`/`event.rs`/`sink.rs`/`kv.rs`/`handle.rs` still carry the previous generation: `launch -> EngineHandle`, per-request `TokenSink` events (`Scheduled … Token* … terminal` by convention), send-failure-as-cancellation. glm52, kimi-k2 and deepseek-v2-lite launch through it (`LaunchedEngine::Handle`), and the vllm stack keeps both bridge paths (`bridge.rs` for handles, `bridge/stepped.rs` for step engines). KV-prefix resolution (`KvPrefix`, `submit_resolved`) currently exists only on the legacy path; step schedulers can refuse only the features represented by `Request`, including non-null `kv_transfer_params`.
+`request.rs`/`event.rs`/`sink.rs`/`kv.rs`/`handle.rs` still carry the previous generation: `launch -> EngineHandle`, per-request `TokenSink` events (`Scheduled … Token* … terminal` by convention), send-failure-as-cancellation. glm52, kimi-k2 and deepseek-v2-lite launch through it (`LaunchedEngine::Handle`), and the vllm stack keeps both bridge paths (`bridge.rs` for handles, `bridge/stepped.rs` for step engines). KV-prefix resolution (`KvPrefix`, `submit_resolved`) currently exists only on the legacy path; both bridge paths enforce each line's declared `RequestFeatures` (`request_stop_ids`, `sampling`, `kv_transfer`, `logprobs`, `prompt_logprobs`) before submitting requests to the scheduler.
 
 ## Crate layout
 

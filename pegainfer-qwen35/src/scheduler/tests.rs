@@ -678,27 +678,6 @@ fn send_rejection_reports_lifetime_kv_and_context_limits() {
 }
 
 #[test]
-fn prompt_logprobs_filter_rejects_unsupported_requests() {
-    let mut unsupported = test_request("unsupported-prompt-logprobs", vec![1, 2, 3], 4);
-    unsupported.prompt_logprobs = Some(0);
-    let updates = run_step(
-        vec![unsupported, test_request("regular", vec![1], 1)],
-        &[],
-        |mut pending, ledger| {
-            reject_unsupported_prompt_logprobs(&mut pending, ledger);
-            assert_eq!(pending.len(), 1);
-            assert_eq!(pending[0].request.client_label.as_deref(), Some("regular"));
-            ledger.retire(pending[0].id);
-            Ok(())
-        },
-    );
-    assert_eq!(updates.len(), 1);
-    assert!(matches!(&updates[0].terminal, Some(Terminal::Rejected {
-        reason: pegainfer_frontend::engine::RejectReason::Unsupported { feature }, prompt_tokens: 3,
-    }) if feature == "prompt_logprobs"));
-}
-
-#[test]
 #[ignore = "requires two CUDA devices and Qwen3.5 weights"]
 fn tp2_scheduler_runs_forced_mixed_steps() {
     let Some(model_path) =

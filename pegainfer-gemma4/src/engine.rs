@@ -25,6 +25,7 @@ use pegainfer_frontend::engine::PromptEcho;
 use pegainfer_frontend::engine::QueuedRequest;
 use pegainfer_frontend::engine::RejectReason;
 use pegainfer_frontend::engine::Request;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::RequestId;
 use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
@@ -361,6 +362,10 @@ fn start_with_knobs(
         info: EngineInfo {
             kv_capacity: None,
             servable_len: Some(servable),
+            features: RequestFeatures {
+                kv_transfer: false,
+                ..RequestFeatures::ALL
+            },
         },
         lora: None,
     })
@@ -607,9 +612,10 @@ impl Drop for AsyncPrefillLane {
 }
 
 /// The fail-closed request validation every admission path shares; `Err`
-/// carries the typed refusal. Refuse every unsupported capability carried by
-/// the stepped `Request` (LoRA and P/D transfer metadata) rather than
-/// silently ignoring it, and a scored prompt longer than `score_ceiling`.
+/// carries the typed refusal. Refuse unsupported request shapes (LoRA,
+/// empty prompts, zero max_tokens, context overflow) and scored prompts
+/// longer than `score_ceiling` (KV transfer is refused at the frontend
+/// bridge via `EngineInfo.features`).
 fn validate_request(
     request: &Request,
     max_context: usize,
@@ -645,11 +651,6 @@ fn validate_request(
         return Err(RejectReason::EchoPrefillTokens {
             prompt_tokens,
             limit: score_ceiling,
-        });
-    }
-    if request.kv_transfer_params.is_some() {
-        return Err(RejectReason::Unsupported {
-            feature: "kv_transfer".into(),
         });
     }
     Ok(context_len)

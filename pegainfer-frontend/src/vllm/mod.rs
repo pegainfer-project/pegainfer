@@ -45,7 +45,6 @@ mod http;
 mod lora;
 mod reasoning_effort;
 mod request_contract;
-pub use request_contract::greedy_text_routes;
 mod wire;
 
 use bridge::LocalEngineBridge;
@@ -293,12 +292,6 @@ where
     let health_slot = http::new_health_slot();
     let admission = admission::Admission::new();
 
-    // The HTTP server runs concurrently with the engine load: vllm-server
-    // spends ~1s loading the tokenizer and chat templates before it waits for
-    // an engine to register, so neither waits on the other. This task attaches
-    // the bridge once the engine resolves and runs it to completion; on engine
-    // failure it cancels the server so the error surfaces instead of hanging
-    // in the registration wait.
     // The signal token only starts the frontend drain; the server token stays
     // alive until the drain finishes so the listener keeps answering /ready
     // 503 and refuses new work while in-flight requests complete.
@@ -306,6 +299,52 @@ where
     // The bridge must outlive the drain: requests still travel through it.
     // It goes away with the server once the drain has finished.
     let bridge_shutdown = server_shutdown.child_token();
+
+    // Start resolving the engine immediately so it runs concurrently with
+    // loading the checkpoint's tokenizer/template backends below.
+    let engine_future = tokio::spawn(engine);
+
+    // The request-shaping layers and the bridge's stop-token check read the
+    // served checkpoint's template, tokenizer, and EOS hints once here;
+    // vllm-server loads its own afterwards and reports its own error if the
+    // model is genuinely broken.
+    let backends = match Box::pin(load_model_backends(
+        &model_id,
+        LoadModelBackendsOptions {
+            language_model_only: true,
+            ..Default::default()
+        },
+    ))
+    .await
+    {
+        Ok(backends) => Some(backends),
+        Err(error) => {
+            warn!(
+                "chat request shaping and stop-ID EOS probe disabled: \
+                 backends for {model_id} did not load: {error}"
+            );
+            None
+        }
+    };
+    let model_eos = backends
+        .as_ref()
+        .and_then(|b| match b.text_backend.sampling_hints() {
+            Ok(hints) => Some(Arc::new(wire::ModelEosInfo {
+                primary: hints.primary_eos_token_id,
+                extra: hints.extra_eos_token_ids,
+            })),
+            Err(error) => {
+                warn!("stop-ID EOS probe disabled: sampling_hints for {model_id} failed: {error}");
+                None
+            }
+        });
+
+    // The HTTP server runs concurrently with the engine load: vllm-server
+    // spends ~1s loading the tokenizer and chat templates before it waits for
+    // an engine to register, so neither waits on the other. This task attaches
+    // the bridge once the engine resolves and runs it to completion; on engine
+    // failure it cancels the server so the error surfaces instead of hanging
+    // in the registration wait.
     let engine_task = tokio::spawn({
         let server_shutdown = server_shutdown.clone();
         let bridge_shutdown = bridge_shutdown.clone();
@@ -313,12 +352,17 @@ where
         let output_address = output_address.clone();
         let health_slot = health_slot.clone();
         let admission = admission.clone();
+        let model_eos = model_eos.clone();
         async move {
-            let launched = match engine.await {
-                Ok(launched) => launched,
-                Err(error) => {
+            let launched = match engine_future.await {
+                Ok(Ok(launched)) => launched,
+                Ok(Err(error)) => {
                     server_shutdown.cancel();
                     return Err(error);
+                }
+                Err(join_error) => {
+                    server_shutdown.cancel();
+                    return Err(anyhow::anyhow!("engine startup task failed: {join_error}"));
                 }
             };
             let mut bridges = tokio::task::JoinSet::new();
@@ -342,6 +386,7 @@ where
                             input_address: input_address.clone(),
                             output_address: output_address.clone(),
                             handle: handle.clone(),
+                            model_eos: model_eos.clone(),
                             max_model_len,
                             engine_index: engine_index as u32,
                             data_parallel_size,
@@ -376,6 +421,8 @@ where
                             output_address: output_address.clone(),
                             scheduler: scheduler.handle,
                             kv_capacity: info.kv_capacity,
+                            features: info.features,
+                            model_eos: model_eos.clone(),
                             max_model_len,
                             engine_index: engine_index as u32,
                             data_parallel_size,
@@ -447,24 +494,6 @@ where
         }
     });
 
-    // The two request-shaping layers read the served checkpoint's template and
-    // tokenizer, loaded once here; the server loads its own afterwards and
-    // reports its own error if the model is genuinely broken.
-    let backends = match load_model_backends(
-        &model_id,
-        LoadModelBackendsOptions {
-            language_model_only: true,
-            ..Default::default()
-        },
-    )
-    .await
-    {
-        Ok(backends) => Some(backends),
-        Err(error) => {
-            warn!("chat request shaping disabled: backends for {model_id} did not load: {error}");
-            None
-        }
-    };
     let effort_aliases = reasoning_effort::probe_effort_aliases(&model_id, backends.as_ref());
     let boundary = backends.map(|b| Arc::new(history::Boundary::new(&b)));
 
@@ -573,7 +602,12 @@ where
         tls: None,
     };
 
-    let result = vllm_server::serve_with_router_extension(config, server_shutdown, extension).await;
+    let result = Box::pin(vllm_server::serve_with_router_extension(
+        config,
+        server_shutdown,
+        extension,
+    ))
+    .await;
     // Stop the bridge (no-op if the caller's shutdown already cancelled it),
     // then collect the engine task. If the server failed while the engine is
     // still loading, the uncancellable blocking load must finish first.
