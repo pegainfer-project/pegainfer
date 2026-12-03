@@ -67,16 +67,8 @@ impl<M: Executor> RocmScheduler<M> {
         }
     }
     fn unsupported(&self, r: &Request) -> Option<String> {
-        if !r.params.is_greedy() {
-            return Some("ROCm first release supports greedy sampling (temperature=0)".into());
-        }
-        if r.logprobs.is_some() || r.prompt_logprobs.is_some() {
-            return Some(
-                "ROCm first release does not support HTTP logprobs/prompt echo scoring".into(),
-            );
-        }
-        if r.lora_adapter.is_some() || r.kv_transfer_params.is_some() {
-            return Some("ROCm first release does not support LoRA or KV transfer".into());
+        if r.lora_adapter.is_some() {
+            return Some("ROCm first release does not support LoRA".into());
         }
         if r.prompt_tokens.is_empty() || r.max_tokens == 0 {
             return Some("empty prompt or max_tokens=0".into());
@@ -368,7 +360,7 @@ mod tests {
         let (mut handle, backend) = scheduler_pair();
         let mut steps = handle.take_steps().unwrap();
         let mut invalid = request(1, 1);
-        invalid.params.temperature = 0.5;
+        invalid.lora_adapter = Some("adapter".into());
         handle.submit(invalid);
         handle.submit(request(8, 1));
         handle.submit(request(0, 1));

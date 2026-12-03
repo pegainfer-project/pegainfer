@@ -789,16 +789,16 @@ fn run_mixed_serving_rejection_isolation(
     let (invalid_tx, mut invalid_rx) = TokenSink::standalone();
     let invalid_req = GenerateRequest {
         trace_parent: None,
-        request_id: Some("mixed-invalid-logprobs".to_string()),
+        request_id: Some("mixed-invalid-lora".to_string()),
         queued_at_unix_s: None,
         data_parallel_rank: None,
         prompt_tokens: vec![1, 2, 3],
         params: SamplingParams::default(),
         max_tokens: 4,
-        lora_adapter: None,
+        lora_adapter: Some("unsupported-lora".to_string()),
         kv_transfer_params: None,
         token_tx: invalid_tx,
-        logprobs: Some(1),
+        logprobs: None,
         prompt_logprobs: None,
     };
 
@@ -825,8 +825,8 @@ fn run_mixed_serving_rejection_isolation(
             TokenEvent::Scheduled { .. } => {}
             TokenEvent::Rejected { message, .. } => {
                 ensure!(
-                    message.contains("logprobs"),
-                    "invalid request rejection should mention logprobs, got {message}"
+                    message.contains("LoRA"),
+                    "invalid request rejection should mention LoRA, got {message}"
                 );
                 saw_rejection = true;
                 break;

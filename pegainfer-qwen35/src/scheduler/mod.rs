@@ -41,6 +41,7 @@ use pegainfer_frontend::engine::LiveScheduler;
 use pegainfer_frontend::engine::QueuedRequest;
 use pegainfer_frontend::engine::RejectReason as EngineRejectReason;
 use pegainfer_frontend::engine::Request;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::RequestId as FrontendRequestId;
 use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
@@ -92,6 +93,12 @@ use crate::tp_executor::TpPrefillChunkItem;
 use crate::tp_executor::TpSlotCompaction;
 use crate::tp_executor::TpUnifiedPlan;
 use crate::weights::Qwen35Model;
+
+const QWEN35_FEATURES: RequestFeatures = RequestFeatures {
+    kv_transfer: false,
+    prompt_logprobs: false,
+    ..RequestFeatures::ALL
+};
 
 // ── Internal types ──────────────────────────────────────────────────────
 
@@ -279,6 +286,7 @@ pub(crate) fn start_with_capacity_and_overlap(
                 total_blocks,
                 block_size,
             }),
+            features: QWEN35_FEATURES,
         },
         lora: None,
     })
@@ -329,6 +337,7 @@ pub(crate) fn start_tp_with_capacity(
         info: EngineInfo {
             servable_len: Some(servable),
             kv_capacity: Some(kv_capacity),
+            features: QWEN35_FEATURES,
         },
         lora: None,
     })
@@ -480,7 +489,6 @@ impl Qwen35Scheduler {
         }
 
         prune_closed_requests(backend, active, prefilling, pending, ledger)?;
-        reject_unsupported_prompt_logprobs(pending, ledger);
 
         if prefill_ready {
             // Commit completed prefill updates before starting another prefill or decode.

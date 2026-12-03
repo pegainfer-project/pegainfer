@@ -193,9 +193,7 @@ fn terminal_reason_label(finish_reason: FinishReason, error: Option<&str>) -> &'
         (FinishReason::Error, Some(message)) if message.contains("disconnected") => "disconnected",
         (FinishReason::Error, Some(message)) if message.contains("cancelled") => "cancelled",
         (FinishReason::Error, Some(message))
-            if message.contains("supports greedy")
-                || message.contains("logprobs")
-                || message.contains("LoRA")
+            if message.contains("LoRA")
                 || message.contains("non-empty prompt")
                 || message.contains("context")
                 || message.contains("unsupported") =>

@@ -212,6 +212,41 @@ impl From<Engine> for LaunchedEngine {
     }
 }
 
+/// Request-level features a model line honours.
+///
+/// The frontend bridge checks these declarations in one place before a request
+/// reaches the scheduler: anything left `false` is refused with an explicit
+/// 400 naming the feature instead of being silently dropped.
+///
+/// Defaults to all `false` (strictest) so a newly onboarded model line must
+/// opt into each feature it actually consumes.
+// Five independent capability flags, not a state machine.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RequestFeatures {
+    /// Honours explicit per-request `stop_token_ids` via [`super::Request::stop_policy`].
+    pub request_stop_ids: bool,
+    /// Honours non-greedy sampling (`temperature > 0`, `top_k`, `top_p`, `min_p`).
+    pub sampling: bool,
+    /// Honours P/D `kv_transfer_params`.
+    pub kv_transfer: bool,
+    /// Returns completion token `logprobs`.
+    pub logprobs: bool,
+    /// Returns prompt echo `prompt_logprobs`.
+    pub prompt_logprobs: bool,
+}
+
+impl RequestFeatures {
+    /// Every request feature enabled (useful for struct update syntax and tests).
+    pub const ALL: Self = Self {
+        request_stop_ids: true,
+        sampling: true,
+        kv_transfer: true,
+        logprobs: true,
+        prompt_logprobs: true,
+    };
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct EngineInfo {
     /// KV pool capacity, or an explicit `None` for engines that do not report
@@ -220,4 +255,7 @@ pub struct EngineInfo {
     /// Longest servable request in tokens, or an explicit `None` to leave the
     /// protocol stack's max-length validation at the model context window.
     pub servable_len: Option<u32>,
+    /// Request features this engine honours; anything left `false` is refused
+    /// at the frontend bridge before reaching the scheduler.
+    pub features: RequestFeatures,
 }

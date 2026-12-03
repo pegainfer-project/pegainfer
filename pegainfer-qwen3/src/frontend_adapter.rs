@@ -41,6 +41,7 @@ use pegainfer_frontend::engine::LoraControlReceiver;
 use pegainfer_frontend::engine::PromptEcho;
 use pegainfer_frontend::engine::QueuedRequest;
 use pegainfer_frontend::engine::RejectReason;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
 use pegainfer_frontend::engine::SchedulerMetrics;
@@ -213,6 +214,10 @@ where
         info: EngineInfo {
             kv_capacity: Some(kv_capacity),
             servable_len: Some(servable),
+            features: RequestFeatures {
+                kv_transfer: false,
+                ..RequestFeatures::ALL
+            },
         },
         lora,
     }
