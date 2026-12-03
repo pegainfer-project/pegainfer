@@ -162,12 +162,6 @@ impl<T: BlockMetadata + Sync> BlockManager<T> {
         self.store.active_prefix_len(seq_hash)
     }
 
-    /// Whether one hash is resident in the active or inactive pool. This
-    /// matches what a prefix lookup can still reuse without promoting it.
-    pub fn has_resident_block(&self, seq_hash: SequenceHash) -> bool {
-        self.store.active_prefix_len(&[seq_hash]) == 1 || self.store.has_inactive(seq_hash)
-    }
-
     /// Contiguous prefix length resident in the active or inactive pool.
     /// Nothing is promoted or pinned.
     pub fn resident_prefix_len(&self, seq_hash: &[SequenceHash]) -> usize {

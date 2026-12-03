@@ -395,10 +395,11 @@ impl<T: BlockMetadata + Sync> BlockStore<T> {
             .iter()
             .take_while(|hash| {
                 if let Some(&block_id) = inner.active_by_hash.get(*hash) {
-                    match &inner.slots[block_id].state {
-                        SlotState::Primary { inner, .. } => inner.strong_count() > 0,
-                        _ => false,
-                    }
+                    // A Primary whose last strong Arc is mid-drop is still
+                    // resident: lookup eagerly moves it to Inactive and
+                    // resurrects it. Counting strong_count here would race a
+                    // concurrent release_primary into a false negative.
+                    matches!(&inner.slots[block_id].state, SlotState::Primary { .. })
                 } else {
                     inner.inactive.has(**hash)
                 }
