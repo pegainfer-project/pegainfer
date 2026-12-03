@@ -159,6 +159,7 @@ impl GdnAcceptance {
             max_prefill_tokens,
             overlap,
             StepPolicy::Fixed,
+            0,
         )
     }
 }
