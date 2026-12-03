@@ -203,6 +203,7 @@ pub fn start_with_capacity(
         max_prefill_tokens,
         Qwen35DecodeOverlap::Off,
         StepPolicy::Fixed,
+        0,
     )
 }
 
@@ -213,6 +214,7 @@ pub(crate) fn start_with_capacity_and_overlap(
     max_prefill_tokens: usize,
     decode_overlap: Qwen35DecodeOverlap,
     step_policy: StepPolicy,
+    host_slot_count: usize,
 ) -> Result<Engine> {
     assert!(
         max_prefill_tokens > 0,
@@ -220,7 +222,7 @@ pub(crate) fn start_with_capacity_and_overlap(
     );
     // Static instance cap for the vLLM bridge's max_model_len. Live admission
     // still uses the current page budget inside the scheduler loop.
-    let backend = SingleGpuBackend::new(model, max_batch, decode_overlap)?;
+    let backend = SingleGpuBackend::new(model, max_batch, decode_overlap, host_slot_count)?;
     let total_blocks = backend.capacity_pages_for_requests();
     let block_size = backend.page_size();
     let servable = servable_len(
@@ -293,6 +295,7 @@ pub(crate) fn start_tp_with_capacity(
     enable_cuda_graph: bool,
     prefix_snapshot_bytes: usize,
     step_policy: StepPolicy,
+    host_snapshot_bytes: usize,
 ) -> Result<Engine> {
     assert!(
         max_prefill_tokens > 0,
@@ -305,6 +308,7 @@ pub(crate) fn start_tp_with_capacity(
         max_prefill_tokens,
         enable_cuda_graph,
         prefix_snapshot_bytes,
+        host_snapshot_bytes,
     )?;
     let servable = servable_len(
         backend.max_position_embeddings(),
@@ -727,7 +731,7 @@ impl Scheduler for Qwen35Scheduler {
                 as u64,
             num_waiting_reqs: self.pending.len() as u64,
             spec_decode: None,
-            prefix_cache: None,
+            prefix_cache: self.backend.prefix_cache_counters(),
         }
     }
 }
