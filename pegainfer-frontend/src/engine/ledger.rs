@@ -48,6 +48,11 @@ struct Account {
     prompt_len: usize,
     queued_at: Instant,
     state: AccountState,
+    /// The frontend's admission capacity for this request. The account is the
+    /// scheduler's answer-on-drop duty, so closing it (finish, fail, reject,
+    /// retire) is also the moment the request stops occupying the engine.
+    /// Abort only flips `abort`; the capacity follows retirement.
+    _retire: Option<super::sink::RetireGuard>,
 }
 
 enum AccountState {
@@ -326,6 +331,7 @@ impl RequestLedger {
             prompt_len: inner.request.prompt_tokens.len(),
             queued_at: inner.queued_at,
             state: AccountState::Queued,
+            _retire: inner.retire,
         };
         let previous = self.accounts.insert(inner.id, account);
         assert!(previous.is_none(), "duplicate request id {}", inner.id);
