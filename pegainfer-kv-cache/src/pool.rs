@@ -766,7 +766,7 @@ mod tests {
         assert!(pool.has_resident_prefix(&prefix));
         let boundary = *prefix.last().expect("non-empty prefix");
         let mut broken = prefix.clone();
-        broken[1] = [0xAB; 16];
+        broken[0] = [0xAB; 16];
         assert!(pool.has_resident_prefix(&[boundary]));
         assert!(
             !pool.has_resident_prefix(&broken),
