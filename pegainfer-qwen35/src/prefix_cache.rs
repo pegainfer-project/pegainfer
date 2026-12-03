@@ -432,6 +432,10 @@ impl HostSnapshotSlab {
         })
     }
 
+    /// Enqueue D2H on the copy stream. The source event orders it after the
+    /// compute that produced `src`; the next save into the reused GPU slot
+    /// waits on the spill event. This is synchronization, not a throughput
+    /// overlap claim.
     pub(crate) fn spill_from(
         &mut self,
         ctx: &DeviceContext,

@@ -87,15 +87,6 @@ impl BlockPool {
         self.block_manager.evict_inactive();
     }
 
-    /// Whether one packed lineage hash is still resident in the GPU prefix
-    /// cache. Inactive entries count; nothing is promoted or pinned.
-    pub fn has_resident_hash(&self, hash: [u8; 16]) -> bool {
-        let Some(hash) = sequence_hash_from_bytes(hash) else {
-            return false;
-        };
-        self.block_manager.has_resident_block(hash)
-    }
-
     /// Whether a whole packed prefix is still representable by the resident
     /// KV pages, in order. Active and inactive pages both count; nothing is
     /// promoted or pinned.
@@ -765,7 +756,7 @@ mod tests {
 
         let hashes = pool.active_prefix_hashes(prompt.clone(), None);
         assert_eq!(hashes.len(), 2);
-        assert!(pool.has_resident_hash(hashes[0]));
+        assert!(pool.has_resident_prefix(&hashes[..1]));
         let prefix: Vec<[u8; 16]> = request
             .assigned_block_hashes()
             .into_iter()
@@ -776,16 +767,16 @@ mod tests {
         let boundary = *prefix.last().expect("non-empty prefix");
         let mut broken = prefix.clone();
         broken[1] = [0xAB; 16];
-        assert!(pool.has_resident_hash(boundary));
+        assert!(pool.has_resident_prefix(&[boundary]));
         assert!(
             !pool.has_resident_prefix(&broken),
             "a resident boundary page must not hide a missing earlier page"
         );
         request.release().expect("release");
-        assert!(pool.has_resident_hash(hashes[0]));
+        assert!(pool.has_resident_prefix(&hashes[..1]));
         assert!(pool.has_resident_prefix(&prefix));
         pool.evict_inactive();
-        assert!(!pool.has_resident_hash(hashes[0]));
+        assert!(!pool.has_resident_prefix(&hashes[..1]));
         assert!(!pool.has_resident_prefix(&prefix));
         assert!(pool.active_prefix_hashes(prompt, None).is_empty());
     }
