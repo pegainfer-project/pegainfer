@@ -858,6 +858,7 @@ mod tests {
             0,
             Qwen35DecodeOverlap::Off,
             0,
+            0,
         )
         .err()
         .expect("zero prefill budget should reject the launch")
