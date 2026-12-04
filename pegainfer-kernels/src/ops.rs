@@ -62,6 +62,7 @@ pub use attention::dflash_qk_norm_rope_into;
 pub use attention::eagle3_rope_into;
 pub use attention::paged_attention_batch_decode_into;
 pub use attention::paged_attention_batch_decode_split_kv_into;
+pub use attention::paged_prefill_noncausal_split_into;
 pub use attention::prefill_attention_paged_into;
 pub use attention::qk_norm_rope_batch_decode_into;
 pub use attention::single_decode_nhd_into;
