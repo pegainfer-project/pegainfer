@@ -25,4 +25,6 @@ mod probe;
 pub mod weights;
 
 pub use probe::MODEL_TYPE;
+pub use probe::MOE_MODEL_TYPE;
+pub use probe::MOE_TEXT_MODEL_TYPE;
 pub use probe::TEXT_MODEL_TYPE;
