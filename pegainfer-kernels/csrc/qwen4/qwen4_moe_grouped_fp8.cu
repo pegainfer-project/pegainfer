@@ -17,11 +17,13 @@
 // block. Both tile extents divide 128, so a tile never straddles a block
 // boundary and its whole weight panel needs one scale.
 //
-// Work is enumerated on the device: a plan kernel turns `indptr` into a prefix
-// sum of per-expert tile counts, and the GEMM launches a grid bounded by
-// `(pairs / kBlockM + experts) * n_tiles`, each block resolving its own
-// (expert, row tile, column tile) by binary search and returning when its index
-// is past the plan. `indptr` therefore never reaches the host.
+// Work is enumerated on the device: a one-block plan kernel turns `indptr` into
+// a prefix sum of per-expert tile counts (one coalesced burst plus a warp scan,
+// so its cost is a launch rather than a serial pass over the experts), and the
+// GEMM launches a grid bounded by
+// `(pairs / kBlockM + min(experts, pairs)) * n_tiles`, each block resolving its
+// own (expert, row tile, column tile) by binary search and returning when its
+// index is past the plan. `indptr` therefore never reaches the host.
 //
 // Two tile shapes, because the routed rows per expert move with the batch:
 // at decode a few rows land on each of ~60 experts and a 16-row tile keeps the
@@ -80,20 +82,47 @@ struct Tile {
                 "a tile must lie inside one scale block");
 };
 
-/// `out[e] = ` the first tile index of expert `e`, `out[experts]` the total.
-/// One block, one thread: the loop is over the expert count, not the pair count.
-__global__ void qwen4_moe_grouped_fp8_plan_kernel(const int* __restrict__ indptr,
-                                                 int* __restrict__ tile_offsets,
-                                                 int experts, int n_tiles, int block_m) {
-  if (blockIdx.x != 0 || threadIdx.x != 0) return;
-  int running = 0;
-  for (int e = 0; e < experts; ++e) {
-    tile_offsets[e] = running;
-    const int rows = indptr[e + 1] - indptr[e];
-    const int row_tiles = (rows + block_m - 1) / block_m;
-    running += row_tiles * n_tiles;
+/// `s_off[e]` = the first tile index of expert `e`, `s_off[experts]` the total.
+/// The block loads `indptr` in one coalesced burst and warp 0 scans the
+/// per-expert spans a warp at a time; the prefix is the same one a serial scan
+/// produces.
+__device__ __forceinline__ void build_plan(const int* __restrict__ indptr,
+                                           int* __restrict__ s_indptr, int* __restrict__ s_off,
+                                           int experts, int n_tiles, int block_m) {
+  const int tid = static_cast<int>(threadIdx.x);
+  for (int i = tid; i <= experts; i += kThreads) s_indptr[i] = indptr[i];
+  __syncthreads();
+  if (tid < WARP_SIZE) {
+    int running = 0;
+    for (int e0 = 0; e0 < experts; e0 += WARP_SIZE) {
+      const int e = e0 + tid;
+      const int rows = e < experts ? s_indptr[e + 1] - s_indptr[e] : 0;
+      const int span = ((rows + block_m - 1) / block_m) * n_tiles;
+      int inclusive = span;
+#pragma unroll
+      for (int off = 1; off < WARP_SIZE; off <<= 1) {
+        const int above = __shfl_up_sync(0xffffffffu, inclusive, off);
+        if (tid >= off) inclusive += above;
+      }
+      if (e < experts) s_off[e] = running + inclusive - span;
+      running += __shfl_sync(0xffffffffu, inclusive, WARP_SIZE - 1);
+    }
+    if (tid == 0) s_off[experts] = running;
   }
-  tile_offsets[experts] = running;
+  __syncthreads();
+}
+
+/// `tile_offsets[0..experts]` = the prefix `build_plan` computes, one block.
+__global__ void qwen4_moe_grouped_fp8_plan_kernel(const int* __restrict__ indptr,
+                                                 int* __restrict__ tile_offsets, int experts,
+                                                 int n_tiles, int block_m) {
+  extern __shared__ int s_plan[];
+  int* s_indptr = s_plan;
+  int* s_off = s_plan + experts + 1;
+  build_plan(indptr, s_indptr, s_off, experts, n_tiles, block_m);
+  for (int i = static_cast<int>(threadIdx.x); i <= experts; i += kThreads) {
+    tile_offsets[i] = s_off[i];
+  }
 }
 
 /// The expert owning global tile `tile`: the last `e` with `tile_offsets[e] <= tile`.
@@ -342,14 +371,18 @@ CUresult launch(int* plan, const __nv_bfloat16* x, const __nv_fp8_e4m3* w, const
   const int n_tiles = (n + kBlockN - 1) / kBlockN;
   const int scale_cols = (k + kScaleBlock - 1) / kScaleBlock;
 
-  qwen4_moe_grouped_fp8_plan_kernel<<<1, 1, 0, stream>>>(indptr, plan, experts, n_tiles, kBlockM_);
+  const size_t plan_smem = sizeof(int) * 2 * static_cast<size_t>(experts + 1);
+  qwen4_moe_grouped_fp8_plan_kernel<<<1, kThreads, plan_smem, stream>>>(indptr, plan, experts,
+                                                                       n_tiles, kBlockM_);
   const CUresult planned = consume_last_cuda_error();
   if (planned != CUDA_SUCCESS) return planned;
 
-  // Every expert's tiles are enumerated from its own row count, so the grid is
-  // bounded by one tile per `kBlockM_` rows of the whole batch plus one partial
-  // tile per expert. Blocks past the plan return immediately.
-  const int64_t row_tiles = (static_cast<int64_t>(pairs) + kBlockM_ - 1) / kBlockM_ + experts;
+  // Every active expert owns at least one row, so the true tile count is at
+  // most `ceil(pairs / kBlockM_) + min(experts, pairs)`: one tile per tile-row
+  // of the whole batch plus one partial tile per active expert. Blocks past
+  // the plan return after one read of its total.
+  const int64_t bound = experts < pairs ? experts : pairs;
+  const int64_t row_tiles = (static_cast<int64_t>(pairs) + kBlockM_ - 1) / kBlockM_ + bound;
   const int64_t blocks = row_tiles * n_tiles;
   if (blocks > 2147483647LL) return CUDA_ERROR_INVALID_VALUE;
   qwen4_moe_grouped_fp8_gemm_kernel<kBlockM_, kWarpsM_, kWarpsN_, kBlockK_>
@@ -391,6 +424,12 @@ CUresult qwen4_moe_grouped_fp8_gemm_cuda(const __nv_bfloat16* x, const __nv_fp8_
     return CUDA_ERROR_INVALID_VALUE;
   }
   if (plan_bytes < qwen4_moe_grouped_fp8_plan_bytes(experts)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  // The plan kernel's shared copy of the row offsets and the prefix is
+  // `2 * (experts + 1)` i32; cap it at 16 KiB (4095 experts), well inside the
+  // default 48 KiB per-block shared budget.
+  if (sizeof(int) * 2 * static_cast<size_t>(experts + 1) > 16 * 1024) {
     return CUDA_ERROR_INVALID_VALUE;
   }
   if (pairs == 0) return CUDA_SUCCESS;
