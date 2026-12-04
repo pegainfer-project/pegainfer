@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B-FP8
 
-> **TL;DR:** `Qwen/Qwen4-35B-A3B-FP8` (revision `7e689cc8`) is the **same architecture** as Qwen3.8-Flash-Next — the two transformers modules diff class for class, so this line serves it under a second identity (`qwen4_moe` / `qwen4_moe_text`, `Qwen4MoeForConditionalGeneration`) with only config-derived widths differing: hidden 2048 (stream 8192), 40 layers (30 GDN + 10 full), 256 experts top-8, GDN 16/32 heads, 16 query and 2 K/V heads. Its routed experts and n-gram table are **fp8**: the experts carry per-128×128-block f32 `weight_scale_inv` and stay e4m3 in HBM, because a dequantized bank would be 64 GB against a 48 GB card; a new grouped GEMM dequantizes each tile with its block scale and computes in bf16, which is upstream's `dequantize=True` numerics. The tensor contract derived from its own config matches all 64,361 shard headers (62,463 text tensors + 333 vision + 1,565 MTP), checked once against the real checkpoint and recorded below rather than guarded by CI; four kernels gained a second instantiation — MoE route `(256, 8)`, QSA sparse attention `(16, 2)`, PLE block `(2048, 4)`, plus the fp8 grouped GEMM — each behind its own host-oracle gate. **Verified on real weights**: on an RTX 6000D (sm_120, CUDA 12.8) the CPU contract/geometry tests, all kernel gates, the layer-0 loader/bank-layout check and the layer 0/3 model gate (8 decode steps against transformers 5.27) pass. The full 40-layer model and serving numbers are still open.
+> **TL;DR:** `Qwen/Qwen4-35B-A3B-FP8` (revision `7e689cc8`) is the **same architecture** as Qwen3.8-Flash-Next — the two transformers modules diff class for class, so this line serves it under a second identity (`qwen4_moe` / `qwen4_moe_text`, `Qwen4MoeForConditionalGeneration`) with only config-derived widths differing: hidden 2048 (stream 8192), 40 layers (30 GDN + 10 full), 256 experts top-8, GDN 16/32 heads, 16 query and 2 K/V heads. Its routed experts and n-gram table are **fp8**: the experts carry per-128×128-block f32 `weight_scale_inv` and stay e4m3 in HBM, because a dequantized bank would be 64 GB against a 48 GB card; a new grouped GEMM dequantizes each tile with its block scale and computes in bf16, which is upstream's `dequantize=True` numerics. The tensor contract derived from its own config matches all 64,361 shard headers (62,463 text tensors + 333 vision + 1,565 MTP), checked once against the real checkpoint and recorded below rather than guarded by CI; four kernels gained a second instantiation — MoE route `(256, 8)`, QSA sparse attention `(16, 2)`, PLE block `(2048, 4)`, plus the fp8 grouped GEMM — each behind its own host-oracle gate. **Verified on real weights**: on an RTX 6000D (sm_120, CUDA 12.8) the CPU contract/geometry tests, all kernel gates, the layer-0 loader/bank-layout check and the layer 0/3 model gate (8 decode steps against transformers 5.27) pass. The grouped expert GEMM is tuned on that same card: two pipelined tile shapes chosen from the batch's rows per expert, bit-identical to the first version, 1.3–2.8× per leg from 1 to 4096 prompt tokens. The full 40-layer model and serving numbers are still open.
 >
 > **Last touched:** 2026-12
 
@@ -44,7 +44,7 @@ GQA 8 is in `SUPPORTED_GQA_GROUP_SIZES`, so this checkpoint's decode could use t
 
 Everything else — the attention projections, the GDN projections, the hyper-connection mixes, the PLE projections, the router, the shared expert, the embedding and the head — stays bf16.
 
-**Storage stays e4m3.** 40 layers of routed experts are 30.0 GiB in e4m3 and 60 GiB dequantized; with the 5.25 GiB of bf16 text weights that is ~35.3 GiB resident, which is what makes one 48 GB L20 the target. The new `csrc/qwen4/qwen4_moe_grouped_fp8.cu` therefore reads the e4m3 bank directly: a plan kernel turns `indptr` into a prefix sum of per-expert tile counts, each block resolves its own `(expert, row tile, column tile)` by binary search, and each 64×64×32 tile is dequantized to bf16 in registers with the one scale its 128-aligned extent needs. The loader fuses the per-expert gate and up tensors into the `[experts, 2·I, H]` bank the kernel expects — the fused scale grid is the concatenation of the two per-part grids, which is exactly the row-block index the kernel computes.
+**Storage stays e4m3.** 40 layers of routed experts are 30.0 GiB in e4m3 and 60 GiB dequantized; with the 5.25 GiB of bf16 text weights that is ~35.3 GiB resident, which is what makes one 48 GB L20 the target. The new `csrc/qwen4/qwen4_moe_grouped_fp8.cu` therefore reads the e4m3 bank directly: a plan kernel turns `indptr` into a prefix sum of per-expert tile counts, each block resolves its own `(expert, row tile, column tile)` by binary search, and each tile is dequantized to bf16 in registers with the one scale its 128-aligned extent needs. The loader fuses the per-expert gate and up tensors into the `[experts, 2·I, H]` bank the kernel expects — the fused scale grid is the concatenation of the two per-part grids, which is exactly the row-block index the kernel computes.
 
 **Numerics.** `bf16(f32(e4m3) · f32(scale))` is what upstream's `_dequantize_fp8_weight` produces when it casts both operands to bf16 first, so this path is bit-identical to a dequantized bf16 bank and differs from one only by the GEMM's accumulation order — the same bound the bf16 grouped path already carries against the per-expert cuBLAS loop. It is *not* an fp8-kernel numerics: activations stay bf16, so the reference for a gate must be dumped with `dequantize=True` (or on CPU), which is what a CPU reference would do anyway.
 
@@ -63,12 +63,32 @@ Kernel gates on device (`cargo test --release -p pegainfer-kernels --features qw
 
 | Test | Geometry | Measured |
 | --- | --- | --- |
-| `qwen4_moe_grouped_fp8_parity` | 8 experts, both leg shapes (`[2·512, 2048]`, `[2048, 512]`) | max \|diff\| 7.99e0 over a 3.5e3 peak (bound 1.4e1); swapped-scale control 2.0e3 |
+| `qwen4_moe_grouped_fp8_parity` | 8 experts, both leg shapes (`[2·512, 2048]`, `[2048, 512]`), decode- and prefill-sized batches | max \|diff\| 8.0e0 over a 3.5e3 peak (bound 1.4e1) on both batch sizes; swapped-scale control 2.0e3 |
 | `qwen4_moe_route_geometries` | (512, 10) and (256, 8) | weights and ids **bitwise** against the reference sequence, renorm on and off |
 | `qwen4_qsa_sparse_attention_geometries` | (24, 2) and (16, 2) | 6.0e-4 and 8.2e-4 over a 0.26 peak (bound 3.6e-3); bent-mask control 3.8e-2 |
 | `qwen4_ple_block_geometries` | (2560, 4) and (2048, 4) | 3.1e-2 and 1.6e-2 over a 7.5 peak (bound 1.5e-1) |
 
 The existing Flash-Next gates (`qwen4_moe_block_gate`, `qwen4_qsa_indexer_score_parity`, the two trap tests) still pass unchanged, which is what says the first instantiation survived the templating.
+
+## Tuned tiles
+
+The first version of this kernel was correctness-first: one 64×64×32 tile, one staged buffer, one multiply-and-round per weight. It now runs one pipelined body at two tile shapes, chosen on the host from the batch's routed rows per expert (`pairs / experts`): under 32 rows a 16-row tile with a 128-wide reduction step, at or above it a 32-row tile with a 64-wide one. Both issue the next reduction step's global loads into registers while the current one multiplies, and the dequantization and shared-memory store happen on values already in flight. The narrow shape can afford the wide step — it halves its barriers per pass — while the taller shape's 64-wide step keeps the register and shared-memory footprint low enough to leave more resident. Every shape accumulates in ascending 16-element steps, so the choice changes only speed: at both batch densities the two bodies reproduce the original kernel's output bit for bit (memcmp over both legs at seven batch sizes), and the parity gate's numbers did not move.
+
+Same-context A/B on one RTX 6000D (sm_120, CUDA 12.8, 2430 MHz; p50 of 21 samples of 10 launches after 5 warmup; the plan kernel's launch is inside every number; a 512 MiB device-to-device copy measures 1273 GB/s). Per leg, ms:
+
+| batch tokens | pairs | rows/expert | gate_up (`[1024, 2048]`) | down (`[2048, 512]`) |
+| --- | --- | --- | --- | --- |
+| 1 | 8 | 0.03 | 0.060 → 0.027 (2.2×) | 0.027 → 0.021 (1.3×) |
+| 8 | 64 | 0.25 | 0.239 → 0.085 (2.8×) | 0.089 → 0.046 (1.9×) |
+| 32 | 256 | 1.0 | 0.771 → 0.280 (2.8×) | 0.292 → 0.161 (1.8×) |
+| 128 | 1024 | 4.0 | 1.128 → 0.424 (2.7×) | 0.426 → 0.231 (1.8×) |
+| 512 | 4096 | 16 | 1.185 → 0.465 (2.5×) | 0.459 → 0.266 (1.7×) |
+| 2048 | 16384 | 64 | 1.590 → 0.761 (2.1×) | 0.738 → 0.438 (1.7×) |
+| 4096 | 32768 | 128 | 2.377 → 1.216 (2.0×) | 1.219 → 0.721 (1.7×) |
+
+"Batch tokens" is the forward's row count; the engine's batched decode enters the same kernel with one row per live slot, so 8 at the 8-slot ceiling. The rows per expert are the uniform-routing mean; a skewed control (a power law over the expert index, the same comparison) leaves every shape ahead of the original kernel.
+
+The sweep also says why the tile moves with the batch. A 64-row tile is 3–12% behind the dispatched one at 2048+ tokens but far behind at decode-sized batches, where its padded rows cost more than the weight panels it saves; a 128-row tile with a 32-wide step, the only 128-row shape that fits, is 60–85% behind at 4096 tokens; and the wider shapes — 128 rows or 128 columns at a 64-wide step, or 64 rows at a 128-wide step — exceed the 48 KB of static shared memory once the f32 epilogue is counted, so they were not candidates. The non-prefetched body at the same tile shape is 10–55% behind once the batch carries real rows.
 
 ## Verification on the real checkpoint
 
@@ -85,5 +105,5 @@ The reference dump needed three API adaptations for transformers 5.27, all in `s
 
 - **The full 40-layer model and serving numbers are unmeasured.** The layer 0/3 gate exercises both layer kinds, the fp8 MoE, the GDN, QSA dense attention and the bookends, but not the n-gram layer or a 40-layer chain. A full run needs the whole 60.2 GB checkpoint and ~35.3 GiB of device plus 20.5 GB of mapped n-gram shards.
 - **Serving numbers are unknown**, including whether ~8 GiB of headroom on a 48 GB L20 is enough for the KV pools, GDN state and prefill activations at the engine's 8 slots.
-- **The fp8 grouped GEMM is correctness-first**: 64×64×32 tiles, one buffer, wmma. It has no measured tuning, and the plan kernel serializes over the expert count.
+- **The plan kernel and the launch shape are untuned.** The plan serializes over the expert count in one thread, and every forward pays two launches; at decode-sized batches that fixed cost is a visible share of a leg. Folding the plan into the GEMM (each block deriving the offsets from `indptr`, which is 1 KB and L2-hot) is the obvious next step, and split-K would give the smallest batches more parallelism than one tile per expert.
 - **A bf16 sibling of this checkpoint** would want 60 GiB of experts and so only fits an 84 GB card; the fused-stack path it would take is the unchanged Flash-Next one.

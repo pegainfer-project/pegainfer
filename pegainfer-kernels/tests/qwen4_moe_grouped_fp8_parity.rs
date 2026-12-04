@@ -9,10 +9,12 @@
 //! freedom the bf16 grouped path carries against the per-expert cuBLAS loop.
 //!
 //! Both legs of the MoE block are covered at their real widths (gate_up is
-//! `[2 * 512, 2048]` and down is `[2048, 512]`), with an expert distribution
-//! that leaves experts empty, crosses a 64-row tile boundary and leaves a
-//! partial tile. A negative control swaps two experts' scale grids and must
-//! leave the bound.
+//! `[2 * 512, 2048]` and down is `[2048, 512]`), at two batch densities so both
+//! of the kernel's tile shapes run: a decode-sized batch (~17 routed rows per
+//! expert, the 16-row tile) and a prefill-sized one (~36 rows per expert, the
+//! 32-row prefetched tile). The expert distribution leaves experts empty,
+//! crosses a tile boundary and leaves partial tiles. A negative control swaps
+//! two experts' scale grids and must leave the bound.
 //!
 //!   cargo test --release -p pegainfer-kernels --features qwen4 \
 //!     --test qwen4_moe_grouped_fp8_parity -- --nocapture
@@ -51,7 +53,7 @@ fn e4m3_to_f32(byte: u8) -> f32 {
 
 /// Deterministic junk, distinct per element.
 struct Case {
-    name: &'static str,
+    name: String,
     n: usize,
     k: usize,
     /// Rows per expert; the sum is the pair count.
@@ -59,22 +61,22 @@ struct Case {
 }
 
 fn cases() -> Vec<Case> {
-    // Empty experts, a row count past one 64-row tile, and a partial tile.
-    let rows = vec![3, 0, 70, 1, 64, 0, 0, 2];
-    vec![
-        Case {
-            name: "gate_up leg",
-            n: 2 * 512,
-            k: 2048,
-            rows: rows.clone(),
-        },
-        Case {
-            name: "down leg",
-            n: 2048,
-            k: 512,
-            rows,
-        },
-    ]
+    // 140 pairs -> 17 rows per expert (the 16-row tile); 287 -> 35 (the 64-row
+    // tile). Both leave experts empty and mix whole and partial tiles.
+    let small = vec![3, 0, 70, 1, 64, 0, 0, 2];
+    let large = vec![130, 0, 90, 1, 64, 0, 0, 2];
+    let mut cases = Vec::new();
+    for (label, rows) in [("decode-sized", small), ("prefill-sized", large)] {
+        for (leg, n, k) in [("gate_up leg", 2 * 512, 2048), ("down leg", 2048, 512)] {
+            cases.push(Case {
+                name: format!("{leg} ({label} batch)"),
+                n,
+                k,
+                rows: rows.clone(),
+            });
+        }
+    }
+    cases
 }
 
 fn indptr(rows: &[usize]) -> Vec<i32> {
