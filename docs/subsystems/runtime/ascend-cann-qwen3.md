@@ -104,7 +104,7 @@ HF golden results, using the CUDA gate's bounds (`MEAN_TOL=0.06`, `P99_TOL=0.20`
 | 4B | ragged batch4 | 0.0317 | 0.108 |
 | 4B | mixed prefill/decode | 0.0311 | 0.110 |
 
-The HTTP gate covers health/models, completions, streaming concurrency, stop strings, chat, unsupported-parameter 400s, context boundaries, queued and active cancellation, slot re-admission, idle metrics, and shutdown. On SIGINT the server drains the scheduler, logs `scheduler drained after frontend shutdown, exiting`, exits 0, and leaves no NPU process; the script requires that path. CANN installs its own SIGINT handler after the process has been up for a few minutes, so the frontend re-installs its handler every 100 ms; otherwise CTRL+C would become a signal exit after a few minutes of uptime. A request that outlives the shared frontend shutdown deadline is aborted with a 500, which is frontend policy rather than an Ascend difference.
+The HTTP gate covers health/models, completions, streaming concurrency, stop strings, chat, unsupported-parameter 400s, context boundaries, queued and active cancellation, slot re-admission, idle metrics, and shutdown. On SIGINT the server drains the scheduler, logs `scheduler drained after frontend shutdown, exiting`, exits 0, and leaves no NPU process; the script requires that path. The server uses the shared frontend Tokio SIGINT/SIGTERM handling rather than a backend-specific signal path; on CANN/driver combinations that replace the process SIGINT handler after a while, CTRL+C can turn into a signal exit, which is a platform teardown issue. A request that outlives the shared frontend shutdown deadline is aborted with a 500, which is frontend policy rather than an Ascend difference.
 
 ## CANN 9.2.1 notes
 
