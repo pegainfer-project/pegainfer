@@ -18,6 +18,9 @@ use half::bf16;
 use crate::device::Buffer;
 use crate::device::Device;
 use crate::device::DeviceRepr;
+use crate::device::OwnedTensor;
+use crate::device::OwnedTensorList;
+use crate::device::strides;
 use crate::sys;
 
 fn dims(values: &[usize]) -> Result<usize> {
@@ -52,16 +55,6 @@ fn key(op: &str, shapes: &[i64], ptrs: &[usize]) -> u64 {
         p.hash(&mut h);
     }
     h.finish()
-}
-
-fn strides(shape: &[i64]) -> Vec<i64> {
-    let mut out = vec![1; shape.len()];
-    let mut acc = 1i64;
-    for i in (0..shape.len()).rev() {
-        out[i] = acc;
-        acc *= shape[i];
-    }
-    out
 }
 
 /// ACLNN keeps pointers to the shape/stride arrays, so they must outlive the
@@ -128,26 +121,6 @@ impl Drop for Tensors {
                 sys::aclDestroyTensor(t);
             }
         }
-    }
-}
-
-/// Descriptors for cached executors are destroyed with the device; their
-/// shape/stride arrays are leaked deliberately (bounded, one per shape).
-fn mk_tensor_owned(shape: &[i64], dtype: u32, ptr: *mut c_void) -> *mut sys::aclTensor {
-    let dims: &'static [i64] = Box::leak(shape.to_vec().into_boxed_slice());
-    let st: &'static [i64] = Box::leak(strides(shape).into_boxed_slice());
-    {
-        sys::aclCreateTensor(
-            dims.as_ptr(),
-            shape.len(),
-            dtype,
-            st.as_ptr(),
-            0,
-            sys::ACL_FORMAT_ND,
-            dims.as_ptr(),
-            shape.len(),
-            ptr,
-        )
     }
 }
 
@@ -297,29 +270,30 @@ pub fn gemm(
     );
     d.run(|stream| {
         let (executor, ws) = d.cached_gemm(cache_key, || {
-            let tx = mk_tensor_owned(
+            let tx = OwnedTensor::new(
                 &[rows as i64, k as i64],
                 sys::ACL_BF16,
                 x.as_ptr().cast_mut().cast(),
-            );
-            let tw = mk_tensor_owned(
+            )?;
+            let tw = OwnedTensor::new(
                 &[k as i64, n as i64],
                 sys::ACL_BF16,
                 w.as_ptr().cast_mut().cast(),
-            );
-            let to = mk_tensor_owned(
+            )?;
+            let to = OwnedTensor::new(
                 &[rows as i64, n as i64],
                 sys::ACL_BF16,
                 out.as_mut_ptr().cast(),
-            );
-            ensure!(
-                !tx.is_null() && !tw.is_null() && !to.is_null(),
-                "gemm tensor"
-            );
+            )?;
             let mut ws = 0u64;
             let mut ex = std::ptr::null_mut();
             crate::device::check(sys::aclnnMatmulGetWorkspaceSize(
-                tx, tw, to, 0, &mut ws, &mut ex,
+                tx.as_ptr(),
+                tw.as_ptr(),
+                to.as_ptr(),
+                0,
+                &mut ws,
+                &mut ex,
             ))?;
             crate::device::check(sys::aclSetAclOpExecutorRepeatable(ex))?;
             // The repeatable executor keeps references to these descriptors;
@@ -413,17 +387,20 @@ pub fn add(
             stream,
             cache_key,
             || {
-                let ta = mk_tensor_owned(&[n as i64], sys::ACL_BF16, a.as_ptr().cast_mut().cast());
-                let tb = mk_tensor_owned(&[n as i64], sys::ACL_BF16, b.as_ptr().cast_mut().cast());
-                let to = mk_tensor_owned(&[n as i64], sys::ACL_BF16, out.as_mut_ptr().cast());
-                ensure!(
-                    !ta.is_null() && !tb.is_null() && !to.is_null(),
-                    "add tensor"
-                );
+                let ta =
+                    OwnedTensor::new(&[n as i64], sys::ACL_BF16, a.as_ptr().cast_mut().cast())?;
+                let tb =
+                    OwnedTensor::new(&[n as i64], sys::ACL_BF16, b.as_ptr().cast_mut().cast())?;
+                let to = OwnedTensor::new(&[n as i64], sys::ACL_BF16, out.as_mut_ptr().cast())?;
                 let mut ws = 0u64;
                 let mut ex = std::ptr::null_mut();
                 crate::device::check(sys::aclnnAddGetWorkspaceSize(
-                    ta, tb, alpha.0, to, &mut ws, &mut ex,
+                    ta.as_ptr(),
+                    tb.as_ptr(),
+                    alpha.0,
+                    to.as_ptr(),
+                    &mut ws,
+                    &mut ex,
                 ))?;
                 crate::device::check(sys::aclSetAclOpExecutorRepeatable(ex))?;
                 d.keep_tensors(vec![ta, tb, to]);
@@ -446,16 +423,18 @@ fn mul_locked(
 ) -> Result<()> {
     let cache_key = key("mul", &[n as i64], &[a as usize, b as usize, out as usize]);
     let (executor, ws) = d.cached_gemm(cache_key, || {
-        let ta = mk_tensor_owned(&[n as i64], sys::ACL_BF16, a);
-        let tb = mk_tensor_owned(&[n as i64], sys::ACL_BF16, b);
-        let to = mk_tensor_owned(&[n as i64], sys::ACL_BF16, out);
-        ensure!(
-            !ta.is_null() && !tb.is_null() && !to.is_null(),
-            "mul tensor"
-        );
+        let ta = OwnedTensor::new(&[n as i64], sys::ACL_BF16, a)?;
+        let tb = OwnedTensor::new(&[n as i64], sys::ACL_BF16, b)?;
+        let to = OwnedTensor::new(&[n as i64], sys::ACL_BF16, out)?;
         let mut ws = 0u64;
         let mut ex = std::ptr::null_mut();
-        crate::device::check(sys::aclnnMulGetWorkspaceSize(ta, tb, to, &mut ws, &mut ex))?;
+        crate::device::check(sys::aclnnMulGetWorkspaceSize(
+            ta.as_ptr(),
+            tb.as_ptr(),
+            to.as_ptr(),
+            &mut ws,
+            &mut ex,
+        ))?;
         crate::device::check(sys::aclSetAclOpExecutorRepeatable(ex))?;
         d.keep_tensors(vec![ta, tb, to]);
         Ok((ex as usize, ws))
@@ -501,12 +480,16 @@ pub fn silu(
             stream,
             cache_key,
             || {
-                let ta = mk_tensor_owned(&[n as i64], sys::ACL_BF16, a_ptr);
-                let tmp = mk_tensor_owned(&[n as i64], sys::ACL_BF16, activated);
-                ensure!(!ta.is_null() && !tmp.is_null(), "silu tensor");
+                let ta = OwnedTensor::new(&[n as i64], sys::ACL_BF16, a_ptr)?;
+                let tmp = OwnedTensor::new(&[n as i64], sys::ACL_BF16, activated)?;
                 let mut ws = 0u64;
                 let mut ex = std::ptr::null_mut();
-                crate::device::check(sys::aclnnSiluGetWorkspaceSize(ta, tmp, &mut ws, &mut ex))?;
+                crate::device::check(sys::aclnnSiluGetWorkspaceSize(
+                    ta.as_ptr(),
+                    tmp.as_ptr(),
+                    &mut ws,
+                    &mut ex,
+                ))?;
                 crate::device::check(sys::aclSetAclOpExecutorRepeatable(ex))?;
                 d.keep_tensors(vec![ta, tmp]);
                 Ok((ex as usize, ws))
@@ -790,47 +773,44 @@ pub fn attention(
             &[q_ptr, out_ptr, keys_ptr, values_ptr],
         );
         let descs = d.cached_descs(cache_key, || {
-            let tq = mk_tensor_owned(
+            let tq = OwnedTensor::new(
                 &[1, s.heads as i64, 1, s.dim as i64],
                 sys::ACL_BF16,
                 q_ptr as *mut c_void,
-            );
-            let tc = mk_tensor_owned(
+            )?;
+            let tc = OwnedTensor::list_member(
                 &[1, s.kv_heads as i64, s.context as i64, s.dim as i64],
                 sys::ACL_BF16,
                 keys_ptr as *mut c_void,
-            );
-            let tv = mk_tensor_owned(
+            )?;
+            let tv = OwnedTensor::list_member(
                 &[1, s.kv_heads as i64, s.context as i64, s.dim as i64],
                 sys::ACL_BF16,
                 values_ptr as *mut c_void,
-            );
-            let to = mk_tensor_owned(
+            )?;
+            let to = OwnedTensor::new(
                 &[1, s.heads as i64, 1, s.dim as i64],
                 sys::ACL_BF16,
                 out_ptr as *mut c_void,
-            );
-            ensure!(
-                !tq.is_null() && !tc.is_null() && !tv.is_null() && !to.is_null(),
-                "attention tensor"
-            );
-            let karr = [tc as *const sys::aclTensor];
-            let varr = [tv as *const sys::aclTensor];
-            let klist = sys::aclCreateTensorList(karr.as_ptr(), 1);
-            let vlist = sys::aclCreateTensorList(varr.as_ptr(), 1);
-            ensure!(!klist.is_null() && !vlist.is_null(), "tensor list");
+            )?;
+            let karr = [tc.as_ptr().cast_const()];
+            let varr = [tv.as_ptr().cast_const()];
+            let klist = OwnedTensorList::new(&karr)?;
+            let vlist = OwnedTensorList::new(&varr)?;
             // CANN 9.2.1 double-frees when a tensor list and a tensor it
-            // contains are both destroyed, so `tensors` keeps only the
-            // standalone query/output descriptors; the lists own K/V.
+            // contains are both destroyed, so `lists` owns the K/V handles,
+            // `members` keeps their arrays alive, and `tensors` owns the
+            // standalone query/output descriptors.
             Ok(crate::device::Descs {
-                tensors: vec![tq as usize, to as usize],
-                lists: vec![klist as usize, vlist as usize],
+                lists: vec![klist, vlist],
+                members: vec![tc, tv],
+                tensors: vec![tq, to],
             })
         })?;
-        let tq = descs.tensors[0] as *mut sys::aclTensor;
-        let to = descs.tensors[1] as *mut sys::aclTensor;
-        let klist = descs.lists[0] as *mut sys::aclTensorList;
-        let vlist = descs.lists[1] as *mut sys::aclTensorList;
+        let tq = descs.tensors[0].as_ptr();
+        let to = descs.tensors[1].as_ptr();
+        let klist = descs.lists[0].as_ptr();
+        let vlist = descs.lists[1].as_ptr();
         let actual = d.int_array(seq_len)? as *mut sys::aclIntArray;
         d.run(|stream| {
             let layout = c"BNSD";

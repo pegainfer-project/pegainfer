@@ -62,16 +62,16 @@ struct Inner {
     /// Repeatable executors, one per (op, shape, address). CANN does not
     /// reclaim these, so `Drop` destroys them.
     gemm_cache: Mutex<HashMap<u64, (usize, u64)>>,
-    /// Tensor descriptors referenced by the cached repeatable executors.
-    /// Destroyed after the executors in `Drop`.
-    keepalive: Mutex<Vec<*mut sys::aclTensor>>,
+    /// Tensor descriptors (and their shape/stride arrays) referenced by the
+    /// cached repeatable executors. Dropped after the executors in `Drop`.
+    keepalive: Mutex<Vec<OwnedTensor>>,
     /// Device scratch, keyed by byte size. Cached executors capture tensor
     /// addresses, so their inputs must stay at a stable address. Freed in
     /// `Drop`.
     scratch: Mutex<HashMap<usize, usize>>,
     /// Attention descriptors. Destroying them between IFA calls aborts on
     /// CANN 9.2.1, so they are cached and reused by address. Freed in `Drop`.
-    descs: Mutex<HashMap<u64, Descs>>,
+    descs: Mutex<HashMap<u64, Arc<Descs>>>,
     /// IFA takes a host `aclIntArray`; one is cached per sequence length and
     /// freed in `Drop`.
     int_arrays: Mutex<HashMap<i64, usize>>,
@@ -103,19 +103,13 @@ impl Drop for Inner {
             cache.clear();
         }
         if let Ok(keep) = self.keepalive.get_mut() {
-            for tensor in keep.drain(..) {
-                let _ = sys::aclDestroyTensor(tensor);
-            }
+            // Dropping each `OwnedTensor` destroys the descriptor and frees the
+            // shape/stride arrays it owns.
+            keep.clear();
         }
         if let Ok(descs) = self.descs.get_mut() {
-            for d in descs.values() {
-                for &tensor in &d.tensors {
-                    let _ = sys::aclDestroyTensor(tensor as *const sys::aclTensor);
-                }
-                for &list in &d.lists {
-                    let _ = sys::aclDestroyTensorList(list as *const sys::aclTensorList);
-                }
-            }
+            // Dropping each `Descs` releases its lists, then the member
+            // arrays, then the standalone descriptors.
             descs.clear();
         }
         if let Ok(arrays) = self.int_arrays.get_mut() {
@@ -136,14 +130,125 @@ impl Drop for Inner {
     }
 }
 
-/// Cached attention descriptors. `tensors` holds only descriptors that are not
-/// members of a list: CANN 9.2.1 double-frees if both a list and a tensor it
-/// contains are destroyed. The lists own their member tensors.
-#[derive(Clone)]
-pub(crate) struct Descs {
-    pub(crate) tensors: Vec<usize>,
-    pub(crate) lists: Vec<usize>,
+/// Row-major strides for `shape` (element counts, innermost last).
+pub(crate) fn strides(shape: &[i64]) -> Vec<i64> {
+    let mut out = vec![1; shape.len()];
+    let mut acc = 1i64;
+    for i in (0..shape.len()).rev() {
+        out[i] = acc;
+        acc *= shape[i];
+    }
+    out
 }
+
+/// An ACL tensor descriptor together with the shape/stride arrays ACLNN keeps
+/// pointers into. The owner is created as soon as the descriptor is allocated,
+/// so a failing caller releases both the handle and the arrays on the spot.
+pub(crate) struct OwnedTensor {
+    tensor: *mut sys::aclTensor,
+    // ACLNN references these arrays for the descriptor's lifetime; they are
+    // never read here but must outlive `tensor`.
+    _dims: Box<[i64]>,
+    _strides: Box<[i64]>,
+    // A tensor that is a member of a tensor list is released by the list, so
+    // only the arrays are owned here.
+    destroy_tensor: bool,
+}
+
+impl OwnedTensor {
+    pub(crate) fn new(shape: &[i64], dtype: u32, ptr: *mut c_void) -> Result<Self> {
+        Self::build(shape, dtype, ptr, true)
+    }
+
+    /// A descriptor whose handle is owned by a tensor list; only the backing
+    /// shape/stride arrays are owned here.
+    pub(crate) fn list_member(shape: &[i64], dtype: u32, ptr: *mut c_void) -> Result<Self> {
+        Self::build(shape, dtype, ptr, false)
+    }
+
+    fn build(shape: &[i64], dtype: u32, ptr: *mut c_void, destroy_tensor: bool) -> Result<Self> {
+        let dims = shape.to_vec().into_boxed_slice();
+        let st = strides(shape).into_boxed_slice();
+        let tensor = sys::aclCreateTensor(
+            dims.as_ptr(),
+            shape.len(),
+            dtype,
+            st.as_ptr(),
+            0,
+            sys::ACL_FORMAT_ND,
+            dims.as_ptr(),
+            shape.len(),
+            ptr,
+        );
+        ensure!(!tensor.is_null(), "aclCreateTensor returned null");
+        Ok(Self {
+            tensor,
+            _dims: dims,
+            _strides: st,
+            destroy_tensor,
+        })
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut sys::aclTensor {
+        self.tensor
+    }
+}
+
+impl Drop for OwnedTensor {
+    fn drop(&mut self) {
+        if self.destroy_tensor && !self.tensor.is_null() {
+            let _ = sys::aclDestroyTensor(self.tensor);
+        }
+    }
+}
+
+// Access is serialized by the owning `Device`; the raw handle is only touched
+// under that lock.
+unsafe impl Send for OwnedTensor {}
+unsafe impl Sync for OwnedTensor {}
+
+/// An ACL tensor list, released on drop.
+pub(crate) struct OwnedTensorList(*mut sys::aclTensorList);
+
+impl OwnedTensorList {
+    pub(crate) fn new(members: &[*const sys::aclTensor]) -> Result<Self> {
+        let list = sys::aclCreateTensorList(members.as_ptr(), members.len());
+        ensure!(!list.is_null(), "aclCreateTensorList returned null");
+        Ok(Self(list))
+    }
+
+    pub(crate) fn as_ptr(&self) -> *mut sys::aclTensorList {
+        self.0
+    }
+}
+
+impl Drop for OwnedTensorList {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = sys::aclDestroyTensorList(self.0);
+        }
+    }
+}
+
+unsafe impl Send for OwnedTensorList {}
+unsafe impl Sync for OwnedTensorList {}
+
+/// Cached attention descriptors. A tensor list and the tensors it contains
+/// share a free path on CANN 9.2.1, so the lists own their member handles and
+/// `members` only keeps those members' shape/stride arrays alive. Fields drop
+/// in declaration order, so the lists release their members before the arrays
+/// backing them are freed.
+pub(crate) struct Descs {
+    pub(crate) lists: Vec<OwnedTensorList>,
+    // Never read: these keep the member tensors' shape/stride arrays alive
+    // until the lists above release the handles. Kept for drop ordering.
+    #[allow(dead_code)]
+    pub(crate) members: Vec<OwnedTensor>,
+    pub(crate) tensors: Vec<OwnedTensor>,
+}
+
+unsafe impl Send for Descs {}
+unsafe impl Sync for Descs {}
 
 #[derive(Clone)]
 pub struct Device {
@@ -156,6 +261,42 @@ pub struct DeviceInfo {
     pub device_id: i32,
 }
 
+/// Owns an ACL context until it is handed to an `Inner`. If any step between
+/// creating the context and constructing `Inner` fails, `Drop` still releases
+/// it.
+struct ContextGuard(*mut c_void);
+impl ContextGuard {
+    fn into_raw(self) -> *mut c_void {
+        let raw = self.0;
+        std::mem::forget(self);
+        raw
+    }
+}
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = sys::aclrtDestroyContext(self.0);
+        }
+    }
+}
+
+/// Owns an ACL stream until it is handed to an `Inner`.
+struct StreamGuard(*mut c_void);
+impl StreamGuard {
+    fn into_raw(self) -> *mut c_void {
+        let raw = self.0;
+        std::mem::forget(self);
+        raw
+    }
+}
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = sys::aclrtDestroyStream(self.0);
+        }
+    }
+}
+
 impl Device {
     pub fn new(ordinal: usize) -> Result<Self> {
         init_acl()?;
@@ -163,14 +304,17 @@ impl Device {
         check(sys::aclrtSetDevice(device_id))?;
         let mut context = std::ptr::null_mut();
         check(sys::aclrtCreateContext(&raw mut context, device_id))?;
-        check(sys::aclrtSetCurrentContext(context))?;
+        // Take ownership immediately so a later failure releases the context.
+        let context = ContextGuard(context);
+        check(sys::aclrtSetCurrentContext(context.0))?;
         let mut stream = std::ptr::null_mut();
         check(sys::aclrtCreateStream(&raw mut stream))?;
+        let stream = StreamGuard(stream);
         Ok(Self {
             inner: Arc::new(Inner {
                 device_id,
-                context,
-                stream,
+                context: context.into_raw(),
+                stream: stream.into_raw(),
                 lock: Mutex::new(()),
                 gemm_cache: Mutex::new(HashMap::new()),
                 keepalive: Mutex::new(Vec::new()),
@@ -314,17 +458,19 @@ impl Device {
         &self,
         key: u64,
         create: impl FnOnce() -> Result<Descs>,
-    ) -> Result<Descs> {
+    ) -> Result<Arc<Descs>> {
         let mut cache = self
             .inner
             .descs
             .lock()
             .map_err(|_| anyhow::anyhow!("Ascend descriptor cache poisoned"))?;
         if let Some(d) = cache.get(&key) {
-            return Ok(d.clone());
+            return Ok(Arc::clone(d));
         }
-        let d = create()?;
-        cache.insert(key, d.clone());
+        // `create` owns everything it allocates until it returns; on error it
+        // drops the partial set, and on success the device cache owns it.
+        let d = Arc::new(create()?);
+        cache.insert(key, Arc::clone(&d));
         Ok(d)
     }
 
@@ -343,7 +489,7 @@ impl Device {
         Ok(ptr)
     }
 
-    pub(crate) fn keep_tensors(&self, tensors: Vec<*mut sys::aclTensor>) {
+    pub(crate) fn keep_tensors(&self, tensors: Vec<OwnedTensor>) {
         if let Ok(mut keep) = self.inner.keepalive.lock() {
             keep.extend(tensors);
         }
@@ -439,8 +585,6 @@ impl<T: DeviceRepr> Drop for Buffer<T> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn device_repr_sizes_are_stable() {
         assert_eq!(std::mem::size_of::<half::bf16>(), 2);
