@@ -28,3 +28,9 @@ pub(crate) const EXPECTED_DTYPE: Dtype = Dtype::BF16;
 
 /// The n-gram partition vectors are stored as integers.
 pub(crate) const INTEGER_INDEX_DTYPE: Dtype = Dtype::I64;
+
+/// A quantized checkpoint stores its converted weights in e4m3.
+pub(crate) const FP8_DTYPE: Dtype = Dtype::F8_E4M3;
+
+/// ... and the per-block scales of the routed experts in f32.
+pub(crate) const FP8_BLOCK_SCALE_DTYPE: Dtype = Dtype::F32;
