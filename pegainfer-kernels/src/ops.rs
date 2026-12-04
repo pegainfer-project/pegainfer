@@ -288,6 +288,7 @@ pub use qwen4::qsa_sparse_attention_into;
 pub use qwen4::qwen4_moe_combine_into;
 #[cfg(feature = "qwen4")]
 pub use qwen4::qwen4_moe_grouped_fp8_gemm_into;
+#[cfg(feature = "qwen4")]
 pub use qwen4::qwen4_moe_grouped_gemm_into;
 #[cfg(feature = "qwen4")]
 pub use qwen4::qwen4_moe_route_into;
