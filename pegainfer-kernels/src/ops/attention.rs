@@ -1084,6 +1084,139 @@ pub fn single_prefill_nhd_noncausal_range_into(
     Ok(())
 }
 
+/// Non-causal attention over a **paged** K/V pool whose per-layer K and V are
+/// separate tensors (the DFlash draft pool: `[kv_dim, total_slots]` each).
+///
+/// Every query sees the whole prefix plus the entire unverified draft block —
+/// the drafter's trained mask — so this runs FlashInfer's paged prefill with
+/// `MaskMode::kNone` rather than the target's causal mask. A `window_left` >= 0
+/// trims the KV start for a sliding-window drafter; it is token-granular (not
+/// page-aligned) and only maps exactly when each request occupies one Q tile.
+#[allow(clippy::too_many_arguments)]
+pub fn paged_prefill_noncausal_split_into(
+    ctx: &DeviceContext,
+    q: &HiddenStates,
+    k_pool: &HiddenStates,
+    v_pool: &HiddenStates,
+    plan: &PrefillPagedPlan,
+    output: &mut HiddenStates,
+    page_size: usize,
+    num_qo_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    window_left: i32,
+) -> Result<()> {
+    let kv_dim = num_kv_heads * head_dim;
+    anyhow::ensure!(
+        q.hidden_dim == num_qo_heads * head_dim,
+        "paged noncausal q dim {} != {num_qo_heads} heads x {head_dim}",
+        q.hidden_dim
+    );
+    anyhow::ensure!(
+        output.hidden_dim == q.hidden_dim && output.seq_len == q.seq_len,
+        "paged noncausal output shape mismatch"
+    );
+    anyhow::ensure!(
+        q.seq_len == plan.total_tokens,
+        "paged noncausal q rows {} != plan rows {}",
+        q.seq_len,
+        plan.total_tokens
+    );
+    anyhow::ensure!(
+        plan.num_qo_heads == num_qo_heads
+            && plan.num_kv_heads == num_kv_heads
+            && plan.head_dim == head_dim,
+        "paged noncausal plan geometry mismatch"
+    );
+    anyhow::ensure!(
+        k_pool.hidden_dim == kv_dim && v_pool.hidden_dim == kv_dim,
+        "paged noncausal pool dim {} vs kv_dim {kv_dim}",
+        k_pool.hidden_dim
+    );
+    anyhow::ensure!(
+        k_pool.seq_len == v_pool.seq_len,
+        "paged noncausal pool K/V slots {} vs {}",
+        k_pool.seq_len,
+        v_pool.seq_len
+    );
+    anyhow::ensure!(
+        page_size > 0 && k_pool.seq_len.is_multiple_of(page_size),
+        "paged noncausal pool slots {} not a multiple of page_size {page_size}",
+        k_pool.seq_len
+    );
+    let pages = k_pool.seq_len / page_size;
+    anyhow::ensure!(
+        plan.max_page_index >= 0 && (plan.max_page_index as usize) < pages,
+        "paged noncausal page {} outside the {pages}-page pool",
+        plan.max_page_index
+    );
+    anyhow::ensure!(
+        plan.max_last_page_len >= 1 && plan.max_last_page_len as usize <= page_size,
+        "paged noncausal last_page_len {} outside 1..={page_size}",
+        plan.max_last_page_len
+    );
+    // The launcher is compiled for one head dimension.
+    anyhow::ensure!(
+        head_dim == 128,
+        "paged noncausal split kernel is compiled for head_dim 128, got {head_dim}"
+    );
+
+    let stride_page = (page_size * kv_dim) as i64;
+    let sm_scale = 1.0f32 / (head_dim as f32).sqrt();
+
+    let (q_ptr, _gq) = q.data.device_ptr(&ctx.stream);
+    let (o_ptr, _go) = output.data.device_ptr_mut(&ctx.stream);
+    let (k_ptr, _gk) = k_pool.data.device_ptr(&ctx.stream);
+    let (v_ptr, _gv) = v_pool.data.device_ptr(&ctx.stream);
+    let (pi_ptr, _) = plan.page_indices_d.device_ptr(&ctx.stream);
+    let (pip_ptr, _) = plan.page_indptr_d.device_ptr(&ctx.stream);
+    let (lpl_ptr, _) = plan.last_page_len_d.device_ptr(&ctx.stream);
+    let (qi_ptr, _) = plan.q_indptr_d.device_ptr(&ctx.stream);
+    let (ri_ptr, _) = plan.request_indices_d.device_ptr(&ctx.stream);
+    let (qti_ptr, _) = plan.qo_tile_indices_d.device_ptr(&ctx.stream);
+    let (kti_ptr, _) = plan.kv_tile_indices_d.device_ptr(&ctx.stream);
+    let (kcs_ptr, _) = plan.kv_chunk_size_d.device_ptr(&ctx.stream);
+    let (tnr_ptr, _) = plan.total_num_rows_d.device_ptr(&ctx.stream);
+
+    let stream = crate::tensor::active_cu_stream(ctx);
+    let result = unsafe {
+        ffi::batch_prefill_paged_split_noncausal_cuda_with_cta_tile_q(
+            q_ptr as *const ffi::Half,
+            o_ptr as *mut ffi::Half,
+            k_ptr as *const ffi::Half,
+            v_ptr as *const ffi::Half,
+            stride_page,
+            pi_ptr as *const i32,
+            pip_ptr as *const i32,
+            lpl_ptr as *const i32,
+            qi_ptr as *const i32,
+            ri_ptr as *const i32,
+            qti_ptr as *const i32,
+            kti_ptr as *const i32,
+            kcs_ptr as *const i32,
+            tnr_ptr as *const u32,
+            num_qo_heads as i32,
+            num_kv_heads as i32,
+            head_dim as i32,
+            page_size as i32,
+            q.seq_len as i32,
+            plan.batch_size(),
+            plan.num_tiles,
+            sm_scale,
+            plan.cta_tile_q(),
+            window_left,
+            stream,
+        )
+    };
+    if result != 0 {
+        anyhow::bail!(
+            "batch_prefill_paged_split_noncausal_cuda_with_cta_tile_q failed with error {result}{}",
+            crate::ops::ffi_exception_message(result)
+        );
+    }
+    Ok(())
+}
+
 /// Single-query **decode** over a contiguous NHD KV cache — the draft chain's
 /// per-step attention. One query (`q.seq_len == 1`) attends the whole `[0, kv_len)`
 /// prefix.

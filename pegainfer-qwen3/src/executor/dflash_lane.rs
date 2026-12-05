@@ -9,7 +9,6 @@
 use std::collections::HashMap;
 
 use anyhow::Result;
-use cudarc::driver::CudaSlice;
 use pegainfer_core::tensor::DeviceContext;
 use pegainfer_core::tensor::HiddenStates;
 use pegainfer_frontend::sampler::SamplingParams;
@@ -67,21 +66,17 @@ pub(super) struct DFlashLaneState {
     hedge_branch_positions: Vec<usize>,
     /// Draft K/V addressed by the target KV's block IDs. It shares the target
     /// radix cache's lifetime: every registered block was materialized before
-    /// it became matchable. `None` with `--no-prefix-cache` (no match can
-    /// consume it; the request mirror is still materialized for the draft).
-    draft_pool: Option<DFlashDraftKvPool>,
+    /// it became matchable. The trailing per-slot pages hold the unverified
+    /// in-fill block and are never registered.
+    draft_pool: DFlashDraftKvPool,
     /// Lane-level scratch for materializing a step's target context.
     materialize: DFlashKvMaterializeScratch,
     /// Target KV page size and pool block count.
     page_size: usize,
     total_blocks: usize,
-    /// Locations for gathering a restored prefix out of the pool.
-    restore_locs: CudaSlice<i32>,
-    restore_locs_host: Vec<i32>,
-    /// Bytes the KV reservation set aside for request-owned draft state. Shared
-    /// prefix blocks are billed once by the pool, but each request still owns
-    /// its own dense draft K/V mirror, so the lane must bound the sum or a
-    /// shared-prefix batch allocates far past the reservation.
+    /// Bytes the KV reservation set aside for request-owned draft state. The
+    /// paged draft K/V is shared; a request only carries its host-side page
+    /// list, so this is normally 0.
     draft_state_budget_bytes: usize,
     /// Per-token charge for one request's draft state.
     draft_state_bytes_per_token: usize,
@@ -95,10 +90,18 @@ impl DFlashLaneState {
         page_size: usize,
         total_blocks: usize,
         max_prefill_tokens: usize,
-        prefix_cache: bool,
+        _prefix_cache: bool,
         draft_state_budget_bytes: usize,
         draft_state_bytes_per_token: usize,
     ) -> Result<Self> {
+        // The draft block lands in one in-fill page beyond the committed KV, so
+        // a block spanning more than one page has no place to go.
+        anyhow::ensure!(
+            model.block_size() <= page_size,
+            "DFlash draft block {} exceeds the KV page size {}",
+            model.block_size(),
+            page_size
+        );
         let scratch = model.new_batch_scratch(ctx, max_decode_batch_size)?;
         let sampling = model
             .uses_selector()
@@ -132,19 +135,18 @@ impl DFlashLaneState {
             log::info!("spec hedge auto: self-pricing controller on (C in 0..={max_chains})");
             super::auto_hedge::AutoHedge::new(max_chains)
         });
-        let draft_pool = if prefix_cache {
-            let pool = model.new_draft_kv_pool(ctx, total_blocks, page_size)?;
-            log::info!(
-                "Qwen3 DFlash draft KV pool: {} layers x {} slots x {} dim ({} MiB)",
-                pool.k.len(),
-                pool.slots(),
-                model.kv_dim(),
-                pool.slots() * model.kv_dim() * 2 * pool.k.len() * 2 / (1024 * 1024)
-            );
-            Some(pool)
-        } else {
-            None
-        };
+        // The paged draft pool is mandatory: it is the drafter's only K/V
+        // store. `prefix_cache` only governs whether the executor matches and
+        // registers target prefixes.
+        let draft_pool =
+            model.new_draft_kv_pool(ctx, total_blocks, max_decode_batch_size, page_size)?;
+        log::info!(
+            "Qwen3 DFlash draft KV pool: {} layers x {} slots x {} dim ({} MiB)",
+            draft_pool.k.len(),
+            draft_pool.slots(),
+            model.kv_dim(),
+            draft_pool.slots() * model.kv_dim() * 2 * draft_pool.k.len() * 2 / (1024 * 1024)
+        );
         let materialize_rows = max_prefill_tokens.max(model.block_size() + 1);
         let materialize = model.new_materialize_scratch(ctx, materialize_rows)?;
         if draft_state_budget_bytes > 0 {
@@ -154,8 +156,6 @@ impl DFlashLaneState {
                 draft_state_bytes_per_token
             );
         }
-        let restore_rows = model.max_position_embeddings();
-        let restore_locs = ctx.stream.alloc_zeros(restore_rows)?;
         Ok(Self {
             model,
             requests: HashMap::new(),
@@ -173,8 +173,6 @@ impl DFlashLaneState {
             materialize,
             page_size,
             total_blocks,
-            restore_locs,
-            restore_locs_host: vec![0; restore_rows],
             draft_state_budget_bytes,
             draft_state_bytes_per_token,
         })
@@ -200,17 +198,10 @@ impl DFlashLaneState {
         used.saturating_add(needed) <= self.draft_state_budget_bytes
     }
 
-    /// Copy a matched prefix's draft K/V out of the paged pool. The executor
-    /// has already checked every page's content tag; an empty page list is the
-    /// fallback (target KV hit, no draft state).
-    pub(super) fn restore_prefix_captures(
-        &mut self,
-        ctx: &DeviceContext,
-        requests: &[PrefillStepItem],
-    ) -> Result<()> {
-        let Some(draft_pool) = self.draft_pool.as_ref() else {
-            return Ok(());
-        };
+    /// Adopt a matched prefix's pages. The executor has already checked every
+    /// page's content tag; the draft attention reads the pages in place, so no
+    /// K/V moves here.
+    pub(super) fn restore_prefix_captures(&mut self, requests: &[PrefillStepItem]) -> Result<()> {
         for req in requests {
             if req.capture_prefix_pages.is_empty()
                 || self.requests.contains_key(&req.request_id)
@@ -229,11 +220,13 @@ impl DFlashLaneState {
                 req.cached_tokens.unwrap_or(0),
                 req.request_id
             );
-            anyhow::ensure!(
-                cached <= self.restore_locs_host.len(),
-                "DFlash restore tokens {cached} exceed restore scratch {}",
-                self.restore_locs_host.len()
-            );
+            for page in pages {
+                anyhow::ensure!(
+                    *page >= 0 && (*page as usize) < self.total_blocks,
+                    "DFlash restore page {page} out of range {}",
+                    self.total_blocks
+                );
+            }
             let max_cache_len =
                 (req.prompt_tokens.len() + req.max_output_tokens + self.model.block_size())
                     .min(self.model.max_position_embeddings());
@@ -245,29 +238,10 @@ impl DFlashLaneState {
                 );
                 continue;
             }
-            for (i, page) in pages.iter().enumerate() {
-                anyhow::ensure!(
-                    *page >= 0 && (*page as usize) < self.total_blocks,
-                    "DFlash restore page {page} out of range {}",
-                    self.total_blocks
-                );
-                for j in 0..block {
-                    self.restore_locs_host[i * block + j] = (*page as usize * block + j) as i32;
-                }
-            }
-            let mut locs_dst = self.restore_locs.slice_mut(..cached);
-            ctx.stream
-                .memcpy_htod(&self.restore_locs_host[..cached], &mut locs_dst)?;
-            let mut state = self.model.new_request_state(ctx, max_cache_len)?;
-            if let Err(error) = DFlashDraftModel::gather_restored_kv(
-                ctx,
-                &mut state,
-                draft_pool,
-                &self.restore_locs,
-                cached,
-            ) {
+            let mut state = self.model.new_request_state(max_cache_len)?;
+            if let Err(error) = state.restore_pages(pages, cached, block) {
                 log::warn!(
-                    "Qwen3 DFlash prefix draft KV restore failed for {:?}: {error}",
+                    "Qwen3 DFlash prefix draft restore failed for {:?}: {error}",
                     req.request_id
                 );
                 continue;
@@ -291,9 +265,8 @@ impl LocalQwen3Lane {
         &mut self,
         requests: &[PrefillStepItem],
     ) -> Result<()> {
-        let ctx = self.model.device_ctx().clone();
         if let Some(dflash) = self.dflash.as_mut() {
-            dflash.restore_prefix_captures(&ctx, requests)?;
+            dflash.restore_prefix_captures(requests)?;
         }
         Ok(())
     }
@@ -374,7 +347,7 @@ impl LocalQwen3Lane {
                         req.request_id,
                         req.chunk_start
                     );
-                    dflash.model.new_request_state(&ctx, max_cache_len)?
+                    dflash.model.new_request_state(max_cache_len)?
                 };
                 anyhow::ensure!(
                     state.committed_len == req.chunk_start,
@@ -392,7 +365,7 @@ impl LocalQwen3Lane {
                     req.chunk_tokens,
                     start_pos,
                     kv_views[i].page_indices(),
-                    dflash.draft_pool.as_mut(),
+                    &mut dflash.draft_pool,
                     &mut dflash.materialize,
                 )?;
                 state.committed_len += req.chunk_tokens;
@@ -466,7 +439,7 @@ impl LocalQwen3Lane {
                 accepted,
                 start_pos,
                 kv_views[i].page_indices(),
-                dflash.draft_pool.as_mut(),
+                &mut dflash.draft_pool,
                 &mut dflash.materialize,
             )?;
             state.committed_len += accepted;
@@ -548,6 +521,7 @@ impl LocalQwen3Lane {
                 hedge_cap,
                 hedge_branch_positions,
                 proposal_rows,
+                draft_pool,
                 ..
             } = &mut dflash;
             let mut state_refs: Vec<&mut DFlashRequestState> =
@@ -562,6 +536,7 @@ impl LocalQwen3Lane {
                     &mut state_refs,
                     &current_tokens,
                     scratch,
+                    draft_pool,
                 )?;
                 let draft_len = draft_logits.seq_len;
                 anyhow::ensure!(

@@ -645,6 +645,38 @@ unsafe extern "C" {
         stream: CUstream,
     ) -> i32;
 
+    // Non-causal paged prefill over split K/V tensors (FlashInfer BatchPrefill,
+    // MaskMode::kNone). The DFlash draft block attends to the whole prefix plus
+    // the entire unverified block, so the queries are not causal within it.
+    // `window_left` >= 0 trims the KV start for a sliding-window drafter.
+    pub fn batch_prefill_paged_split_noncausal_cuda_with_cta_tile_q(
+        q: *const Half,
+        output: *mut Half,
+        k_data: *const Half,
+        v_data: *const Half,
+        stride_page: i64,
+        page_indices: *const i32,
+        page_indptr: *const i32,
+        last_page_len_d: *const i32,
+        q_indptr: *const i32,
+        request_indices: *const i32,
+        qo_tile_indices: *const i32,
+        kv_tile_indices: *const i32,
+        kv_chunk_size_ptr: *const i32,
+        total_num_rows: *const u32,
+        num_qo_heads: i32,
+        num_kv_heads: i32,
+        head_dim: i32,
+        page_size: i32,
+        seq_len: i32,
+        batch_size: i32,
+        padded_batch_size: i32,
+        sm_scale: f32,
+        cta_tile_q_override: i32,
+        window_left: i32,
+        stream: CUstream,
+    ) -> i32;
+
     // Single-request prefill with contiguous HND KV cache (FlashInfer SinglePrefill, causal).
     pub fn single_prefill_cuda(
         q: *const Half,
