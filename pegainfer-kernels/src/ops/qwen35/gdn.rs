@@ -57,6 +57,27 @@ pub struct Qwen35GdnWorkspace {
     tokens: usize,
 }
 
+impl Qwen35GdnWorkspace {
+    /// Update the active token count and `cu_seqlens` metadata in place so one
+    /// allocated launch workspace can serve variable-length chunks.
+    pub fn set_tokens(&mut self, ctx: &DeviceContext, tokens: usize) -> Result<()> {
+        ensure!(
+            tokens > 0 && tokens <= (i32::MAX as usize / Qwen35GdnGeometry::PRODUCTION.h_v),
+            "Qwen3.5 GDN T must fit the generated i32 gate extent"
+        );
+        if self.tokens != tokens {
+            let end = i64::try_from(tokens).context("Qwen3.5 GDN T exceeds i64")?;
+            ctx.stream
+                .memcpy_htod(&[0_i64, end], &mut self.cu_seqlens)
+                .map_err(|error| {
+                    anyhow::anyhow!("upload Qwen3.5 GDN sequence metadata: {error}")
+                })?;
+            self.tokens = tokens;
+        }
+        Ok(())
+    }
+}
+
 // The handle is bound to one CUDA device and all launches are issued by the
 // owning model thread on its DeviceContext stream.
 unsafe impl Send for Qwen35GdnAot {}
@@ -209,8 +230,8 @@ impl Qwen35GdnAot {
             "Qwen3.5 GDN tensor geometry mismatch"
         );
         ensure!(
-            alpha.len() == t * geometry.h_v
-                && beta.len() == t * geometry.h_v
+            alpha.len() >= t * geometry.h_v
+                && beta.len() >= t * geometry.h_v
                 && launch_workspace.workspace.len() >= self.workspace_bytes
                 && launch_workspace.cu_seqlens.len() == 2
                 && launch_workspace.tokens == t,

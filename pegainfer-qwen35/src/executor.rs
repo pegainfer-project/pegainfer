@@ -16,6 +16,8 @@ use pegainfer_kv_cache::RequestKv;
 use crate::batch_decode_graph::BatchDecodeGraphState;
 use crate::decode_buffers::BatchDecodeBuffers35;
 use crate::logprobs::snapshot_requested_logprobs;
+use crate::prefill::PREFILL_CHUNK_LEN;
+use crate::prefill::PrefillWorkspace;
 use crate::prefix_cache::Qwen35PrefixCache;
 use crate::recurrent_state::RecurrentState;
 use crate::weights::Qwen35Model;
@@ -114,6 +116,7 @@ pub struct Qwen35Executor {
     model: Qwen35Model,
     kv_cache: Qwen35PrefixCache,
     graph_state: BatchDecodeGraphState,
+    prefill_workspace: Option<PrefillWorkspace>,
     active: Vec<ActiveRequest>,
 }
 
@@ -130,8 +133,23 @@ impl Qwen35Executor {
             model,
             kv_cache,
             graph_state,
+            prefill_workspace: None,
             active: Vec::new(),
         })
+    }
+
+    fn ensure_prefill_workspace(&mut self, required_tokens: usize) -> Result<()> {
+        let target = required_tokens.clamp(1, PREFILL_CHUNK_LEN);
+        let needs_alloc = self
+            .prefill_workspace
+            .as_ref()
+            .is_none_or(|ws| ws.capacity() < target);
+        if needs_alloc {
+            // Release the previous workspace first so growing never doubles peak memory.
+            self.prefill_workspace = None;
+            self.prefill_workspace = Some(self.model.create_prefill_workspace(target)?);
+        }
+        Ok(())
     }
 
     pub fn execute_prefill(&mut self, plan: PrefillPlan<'_>) -> Result<PrefillResult> {
@@ -216,11 +234,18 @@ impl Qwen35Executor {
             })
             .collect::<Result<_>>()?;
         let mut recurrent_refs: Vec<&mut RecurrentState> = recurrent_states.iter_mut().collect();
+        let max_prompt_len = prompts.iter().map(|p| p.len()).max().unwrap_or(1);
+        self.ensure_prefill_workspace(max_prompt_len)?;
+        let prefill_workspace = self
+            .prefill_workspace
+            .as_mut()
+            .expect("prefill workspace initialized");
         let logits = match self.model.batch_prefill_logits(
             &prompts,
             &views,
             &mut recurrent_refs,
             self.kv_cache.buffer(),
+            prefill_workspace,
         ) {
             Ok(logits) => logits,
             Err(error) => {
