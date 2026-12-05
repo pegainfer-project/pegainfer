@@ -24,7 +24,8 @@ mod common;
 
 use half::bf16;
 use pegainfer_kernels::ops::logprob_topk_batch_bf16_into;
-use pegainfer_kernels::tensor::{DeviceContext, HiddenStates};
+use pegainfer_kernels::tensor::DeviceContext;
+use pegainfer_kernels::tensor::HiddenStates;
 
 struct OracleRow {
     picked_lp: f32,
@@ -165,8 +166,16 @@ fn oracle_equivalence_across_shapes_and_k_paths() {
         let row_indices: Vec<i32> = (0..rows as i32).collect();
         let picked: Vec<i32> = (0..rows).map(|r| ((r * 997 + 13) % vocab) as i32).collect();
 
-        let (lp, rank, vals, ids) =
-            run_gpu(&ctx, &logits, rows, vocab, &row_indices, &picked, top_k, k_max);
+        let (lp, rank, vals, ids) = run_gpu(
+            &ctx,
+            &logits,
+            rows,
+            vocab,
+            &row_indices,
+            &picked,
+            top_k,
+            k_max,
+        );
 
         for r in 0..rows {
             let k = top_k[r] as usize;
@@ -219,18 +228,33 @@ fn edge_cases_ties_equal_and_neg_inf() {
     // Row 1: all equal
     logits.extend(std::iter::repeat_n(bf16::from_f32(1.25), vocab));
     // Row 2: all -inf
-    logits.extend(std::iter::repeat_n(bf16::from_f32(f32::NEG_INFINITY), vocab));
+    logits.extend(std::iter::repeat_n(
+        bf16::from_f32(f32::NEG_INFINITY),
+        vocab,
+    ));
 
     let row_indices = [0i32, 1, 2];
     let picked = [17i32, 512, 0];
 
     for &k_max in &[8usize, 20, 25] {
         let top_k = [k_max as i32; 3];
-        let (lp, rank, vals, ids) =
-            run_gpu(&ctx, &logits, 3, vocab, &row_indices, &picked, &top_k, k_max);
+        let (lp, rank, vals, ids) = run_gpu(
+            &ctx,
+            &logits,
+            3,
+            vocab,
+            &row_indices,
+            &picked,
+            &top_k,
+            k_max,
+        );
 
         for r in 0..3 {
-            let oracle = oracle_row(&logits[r * vocab..(r + 1) * vocab], picked[r] as usize, k_max);
+            let oracle = oracle_row(
+                &logits[r * vocab..(r + 1) * vocab],
+                picked[r] as usize,
+                k_max,
+            );
             assert_eq!(
                 rank[r], oracle.picked_rank,
                 "edge row={r} k_max={k_max} rank"
