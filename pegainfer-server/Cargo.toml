@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
+libc = { workspace = true, optional = true }
 log = { workspace = true }
 pegainfer-ascend = { workspace = true, optional = true }
 pegainfer-deepseek-v2-lite = { workspace = true, optional = true }
@@ -52,7 +53,7 @@ qwen4 = ["dep:pegainfer-qwen4", "pegainfer-qwen4/qwen4"]
 rocm = ["dep:pegainfer-rocm", "pegainfer-rocm/rocm"]
 # Qwen3 on Ascend (CANN). Needs the CANN SDK at build time; pair it with
 # --no-default-features so the CUDA crates stay out of the build.
-ascend = ["dep:pegainfer-ascend", "pegainfer-ascend/ascend"]
+ascend = ["dep:pegainfer-ascend", "pegainfer-ascend/ascend", "dep:libc"]
 
 [lints]
 workspace = true
