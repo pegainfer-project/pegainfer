@@ -181,6 +181,52 @@ fn spawn_shutdown_deadline(
     });
 }
 
+/// CANN installs its own SIGINT/SIGTERM handlers once its runtime is up, which
+/// turns CTRL+C into a signal exit instead of the frontend drain. On Ascend,
+/// keep a handler of our own armed and cancel the shutdown token from a manager
+/// thread. This is gated to the Ascend feature so every other backend keeps the
+/// shared frontend's Tokio signal behavior untouched.
+#[cfg(all(unix, feature = "ascend"))]
+fn install_ascend_signal_shutdown(shutdown: tokio_util::sync::CancellationToken) {
+    use std::sync::Once;
+    use std::sync::atomic::AtomicBool;
+
+    static RECEIVED: AtomicBool = AtomicBool::new(false);
+    static ONCE: Once = Once::new();
+
+    extern "C" fn handler(_: libc::c_int) {
+        RECEIVED.store(true, Ordering::SeqCst);
+    }
+
+    fn install() {
+        // SAFETY: initializing the mask and installing a plain handler is sound.
+        unsafe {
+            let mut action: libc::sigaction = std::mem::zeroed();
+            action.sa_sigaction = handler as extern "C" fn(libc::c_int) as usize;
+            action.sa_flags = libc::SA_RESTART;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+            libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+        }
+    }
+
+    ONCE.call_once(move || {
+        install();
+        let _ = std::thread::Builder::new()
+            .name("ascend-signal".into())
+            .spawn(move || {
+                loop {
+                    // CANN re-installs its handler once its runtime is up; re-arm ours.
+                    install();
+                    if RECEIVED.swap(false, Ordering::SeqCst) {
+                        shutdown.cancel();
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+    });
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     logging::init_default();
@@ -272,6 +318,8 @@ async fn main() -> anyhow::Result<()> {
         let shutdown = tokio_util::sync::CancellationToken::new();
         spawn_shutdown_deadline(shutdown.clone(), serve_done.clone());
         pegainfer_frontend::vllm::cancel_token_on_signal(&shutdown);
+        #[cfg(all(unix, feature = "ascend"))]
+        install_ascend_signal_shutdown(shutdown.clone());
         pegainfer_frontend::vllm::serve_model_with_lora_routes(
             engine,
             model_path.to_string_lossy().into_owned(),
@@ -297,6 +345,8 @@ async fn main() -> anyhow::Result<()> {
                 // default kill behavior until the engine is up; only then
                 // switch to graceful shutdown.
                 pegainfer_frontend::vllm::cancel_token_on_signal(&shutdown);
+                #[cfg(all(unix, feature = "ascend"))]
+                install_ascend_signal_shutdown(shutdown.clone());
                 anyhow::Ok(handle)
             }
         };

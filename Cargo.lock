@@ -3946,6 +3946,7 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "log",
  "pegainfer-ascend",
  "pegainfer-deepseek-v2-lite",
