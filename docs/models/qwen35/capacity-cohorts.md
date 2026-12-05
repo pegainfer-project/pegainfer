@@ -9,8 +9,8 @@
 > minimum KV reservation and the executable context limit, so a short-context
 > deployment does not reserve KV for 262,144 tokens. A single GPU can hold two
 > 64-row cohorts (128 resident); below 64 concurrent requests only cohort A runs,
-> and once the survivors of a burst fit one cohort they are repacked into A so
-> both decode in the same step.
+> and once the survivors of a burst fit one cohort and A owns free slots for
+> them, they are repacked into A so both decode in the same step.
 >
 > **Last touched:** 2026-12
 
@@ -64,10 +64,13 @@ alternates A and B: one step advances one cohort.
 That alternation costs the survivors of a burst. Two requests left alive, one in
 each cohort, decode one row per step, so the interval between decoded tokens
 doubles. `repack_survivors_into_cohort_a` runs after retirement in every step: if
-both cohorts hold rows and the total fits one decode width, it copies each
-cohort-B request's recurrent and conv state into a free cohort-A slot and moves
-the request into A. KV pages stay with the request; only the state slots
-migrate. A packed pair then rides one step.
+both cohorts hold rows, the total fits one decode width, and A owns a free slot
+for every cohort-B survivor, it copies each cohort-B request's recurrent and conv
+state into a cohort-A slot and moves the request into A. Unfinished prefills
+already own their slots, so a drained decoder's slot can belong to a replacement
+prompt; the repack waits for that prefill to release the slot instead of
+allocating into an occupied cohort. KV pages stay with the request; only the
+state slots migrate. A packed pair then rides one step.
 
 Measured on 1x H20 96 GB, Qwen3.5-4B, 256-token generations, engine-level (no
 HTTP): a pair admitted together decodes at `4.01 ms`/token; a pair that survives

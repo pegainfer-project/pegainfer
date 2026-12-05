@@ -48,16 +48,22 @@ pub(super) fn next_decode_cohort(
     }
 }
 
-/// Reports whether both cohorts' survivors fit one cohort's decode width.
+/// Reports whether both cohorts' survivors can move into and decode together in A.
 ///
 /// A pair split across A and B decodes one row per step, because the turn cursor
 /// alternates cohorts; packing the survivors into A lets one step advance both.
 /// Requiring a survivor in each cohort keeps this from firing on the ordinary
-/// single-cohort shape.
-pub(super) fn survivors_fit_one_cohort(active_counts: [usize; 2], decode_width: usize) -> bool {
-    active_counts[CohortId::A.index()] > 0
-        && active_counts[CohortId::B.index()] > 0
-        && active_counts[CohortId::A.index()] + active_counts[CohortId::B.index()] <= decode_width
+/// single-cohort shape. Moving a B survivor needs a free A slot, and unfinished
+/// prefills already own their slots: the row count alone is not enough, because
+/// a drained decoder's slot can belong to a prompt that is still prefilling.
+pub(super) fn survivors_fit_one_cohort(
+    active_counts: [usize; 2],
+    cohort_free: [usize; 2],
+    decode_width: usize,
+) -> bool {
+    let a = active_counts[CohortId::A.index()];
+    let b = active_counts[CohortId::B.index()];
+    a > 0 && b > 0 && a + b <= decode_width && cohort_free[CohortId::A.index()] >= b
 }
 
 pub(super) struct AdmissionOutcome<T> {
@@ -1253,13 +1259,23 @@ mod tests {
 
     #[test]
     fn survivors_pack_into_one_cohort_only_when_both_hold_rows_and_they_fit() {
-        assert!(survivors_fit_one_cohort([1, 1], 64));
-        assert!(survivors_fit_one_cohort([32, 32], 64));
-        assert!(survivors_fit_one_cohort([63, 1], 64));
-        assert!(!survivors_fit_one_cohort([33, 32], 64));
-        assert!(!survivors_fit_one_cohort([2, 0], 64));
-        assert!(!survivors_fit_one_cohort([0, 2], 64));
-        assert!(!survivors_fit_one_cohort([0, 0], 64));
+        assert!(survivors_fit_one_cohort([1, 1], [63, 63], 64));
+        assert!(survivors_fit_one_cohort([32, 32], [63, 63], 64));
+        assert!(survivors_fit_one_cohort([63, 1], [63, 63], 64));
+        assert!(!survivors_fit_one_cohort([33, 32], [63, 63], 64));
+        assert!(!survivors_fit_one_cohort([2, 0], [63, 63], 64));
+        assert!(!survivors_fit_one_cohort([0, 2], [63, 63], 64));
+        assert!(!survivors_fit_one_cohort([0, 0], [63, 63], 64));
+    }
+
+    #[test]
+    fn survivors_do_not_pack_into_slots_held_by_unfinished_prefills() {
+        // Width 2, one decoder in each cohort: the row count fits, but A's
+        // second slot belongs to a replacement prompt still prefilling.
+        assert!(!survivors_fit_one_cohort([1, 1], [0, 1], 2));
+        assert!(survivors_fit_one_cohort([1, 1], [1, 1], 2));
+        // A prefill in B does not block moving B's survivor into A.
+        assert!(survivors_fit_one_cohort([1, 1], [1, 0], 2));
     }
 
     #[test]

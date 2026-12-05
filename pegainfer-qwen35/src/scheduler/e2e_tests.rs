@@ -1273,3 +1273,83 @@ fn test_e2e_qwen35_dual_cohort_burst_drain_repacks_survivors() {
         drained_ms / packed_ms
     );
 }
+
+/// A width-2 cohort pair can look packable while A's second slot belongs to a
+/// replacement prompt that is still prefilling. The repack must count that
+/// occupied slot and wait, not move B's survivor into it and fail the scheduler.
+#[test]
+fn test_e2e_qwen35_dual_cohort_repack_waits_for_prefill_slot() {
+    pegainfer_frontend::logging::init_default();
+    let Some(model_path) =
+        common::model_path_or_skip("test_e2e_qwen35_dual_cohort_repack_waits_for_prefill_slot")
+    else {
+        return;
+    };
+
+    let engine = crate::start_engine(
+        Path::new(&model_path),
+        EngineLoadOptions {
+            enable_cuda_graph: true,
+            device_ordinals: vec![0],
+            seed: 42,
+            ..EngineLoadOptions::default()
+        },
+        2,
+        4,
+        crate::DEFAULT_MAX_PREFILL_TOKENS,
+    )
+    .expect("Failed to start the width-2 dual-cohort scheduler");
+    assert_eq!(engine.info.max_num_seqs, Some(4));
+    let mut handle = EngineHarness::new(engine);
+
+    // Two long generations fill A; a one-token request and a two-token request
+    // spill into B. The replacement prompt stays pending until the one-token
+    // request retires, then owns that A slot while it prefills.
+    let long_a = submit_repeated_token_request(&handle, "prefill-slot-long-a", 9707, 8, 64);
+    let short_a = submit_repeated_token_request(&handle, "prefill-slot-short-a", 9707, 8, 1);
+    let long_b = submit_repeated_token_request(&handle, "prefill-slot-long-b", 9707, 8, 64);
+    let short_b = submit_repeated_token_request(&handle, "prefill-slot-short-b", 9707, 8, 2);
+    let replacement =
+        submit_repeated_token_request(&handle, "prefill-slot-replacement", 9707, 8_192, 8);
+
+    // Draining the one-token request frees A's second slot and admits the
+    // replacement; the two-token B request retires on its next turn, leaving one
+    // decoder in each cohort while the replacement still owns A's free slot.
+    let short_a_tokens = drain_to_terminal(&mut handle, &short_a);
+    assert_eq!(
+        short_a_tokens.len(),
+        1,
+        "the one-token request must decode exactly one token"
+    );
+    let admission_deadline = Instant::now() + std::time::Duration::from_secs(120);
+    while handle.metrics().num_waiting_reqs != 0 {
+        assert!(
+            Instant::now() < admission_deadline,
+            "the replacement prompt must be admitted into the retired slot"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    for (name, guard) in [
+        ("prefill-slot-long-a", long_a),
+        ("prefill-slot-long-b", long_b),
+        ("prefill-slot-replacement", replacement),
+    ] {
+        let res = collect_generation_with_timeout(
+            &mut handle,
+            &guard,
+            name,
+            None,
+            std::time::Duration::from_secs(120),
+        );
+        assert!(
+            matches!(res.finish_reason, FinishReason::Length | FinishReason::Stop),
+            "{name} must finish after the repack defers to the prefilling prompt: {:?}",
+            res.finish_reason
+        );
+        assert!(
+            !res.tokens.is_empty(),
+            "{name} must decode at least one token"
+        );
+    }
+}

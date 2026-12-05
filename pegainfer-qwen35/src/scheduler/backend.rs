@@ -396,18 +396,26 @@ impl SingleGpuBackend {
     }
 
     /// Moves every cohort-B decode request into a free cohort-A slot once both
-    /// cohorts' survivors fit one decode width, and retires cohort B's pool.
+    /// cohorts' survivors fit one decode width and A owns enough free slots, and
+    /// retires cohort B's pool.
     ///
     /// Two survivors, one per cohort, alternate: the turn cursor runs one row on
     /// each step, so the interval between decoded tokens doubles for both. The
     /// packed pair runs both rows in one step. KV pages stay owned by the
-    /// request across the move; only the recurrent/conv slots migrate.
+    /// request across the move; only the recurrent/conv slots migrate. Unfinished
+    /// prefills hold their A slot, so the move waits until they release it.
     pub(super) fn repack_survivors_into_cohort_a(
         &mut self,
         active_cohorts: &mut [Vec<ActiveRequest35>; 2],
     ) -> Result<()> {
         let active_counts = [active_cohorts[0].len(), active_cohorts[1].len()];
-        if self.cohorts.len() < 2 || !survivors_fit_one_cohort(active_counts, self.decode_width) {
+        if self.cohorts.len() < 2
+            || !survivors_fit_one_cohort(
+                active_counts,
+                self.cohort_free_counts(),
+                self.decode_width,
+            )
+        {
             return Ok(());
         }
         let ctx = self.model.device_ctx();
