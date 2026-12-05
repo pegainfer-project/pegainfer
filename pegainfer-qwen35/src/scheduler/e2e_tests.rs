@@ -1352,4 +1352,10 @@ fn test_e2e_qwen35_dual_cohort_repack_waits_for_prefill_slot() {
             "{name} must decode at least one token"
         );
     }
+    let short_b_tokens = drain_to_terminal(&mut handle, &short_b);
+    assert_eq!(
+        short_b_tokens.len(),
+        2,
+        "the two-token B request must retire while the replacement holds A's slot"
+    );
 }
