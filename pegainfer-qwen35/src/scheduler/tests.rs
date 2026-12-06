@@ -768,6 +768,7 @@ fn tp2_scheduler_runs_forced_mixed_steps() {
         false,
         0,
         StepPolicy::Fixed,
+        None,
     )
     .expect("start TP2 scheduler");
     let LiveScheduler {

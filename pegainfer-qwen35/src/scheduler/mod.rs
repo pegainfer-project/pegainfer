@@ -209,7 +209,15 @@ pub fn start_with_capacity(
         max_prefill_tokens,
         Qwen35DecodeOverlap::Off,
         StepPolicy::Fixed,
+        None,
     )
+}
+
+fn scheduler_thread_name(base: &str, dp_rank: Option<usize>) -> String {
+    match dp_rank {
+        Some(rank) => format!("{base}-dp{rank}"),
+        None => base.to_owned(),
+    }
 }
 
 pub(crate) fn start_with_capacity_and_overlap(
@@ -218,6 +226,7 @@ pub(crate) fn start_with_capacity_and_overlap(
     max_prefill_tokens: usize,
     decode_overlap: Qwen35DecodeOverlap,
     step_policy: StepPolicy,
+    dp_rank: Option<usize>,
 ) -> Result<Engine> {
     assert!(
         max_prefill_tokens > 0,
@@ -241,7 +250,7 @@ pub(crate) fn start_with_capacity_and_overlap(
     let drive_health = health.clone();
 
     let join_handle = thread::Builder::new()
-        .name("scheduler-qwen35".into())
+        .name(scheduler_thread_name("scheduler-qwen35", dp_rank))
         .spawn(move || match bind_model_thread(backend.model()) {
             Ok(_guard) => {
                 let _ = startup_tx.send(Ok(()));
@@ -302,6 +311,7 @@ pub(crate) fn start_tp_with_capacity(
     enable_cuda_graph: bool,
     prefix_snapshot_bytes: usize,
     step_policy: StepPolicy,
+    dp_rank: Option<usize>,
 ) -> Result<Engine> {
     assert!(
         max_prefill_tokens > 0,
@@ -332,9 +342,10 @@ pub(crate) fn start_tp_with_capacity(
         block_size: backend.page_size(),
     };
 
+    let thread_name = scheduler_thread_name("scheduler-qwen35-tp", dp_rank);
     Ok(Engine {
         schedulers: vec![spawn_scheduler(
-            "scheduler-qwen35-tp",
+            &thread_name,
             Qwen35Scheduler::new(
                 SchedulerBackend::Tp(backend),
                 seed,

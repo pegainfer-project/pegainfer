@@ -81,7 +81,6 @@ use crate::weights::KimiLayerWeightKindNames;
 use crate::weights::KimiLayerWeightNames;
 use crate::weights::KimiRankExpertMarlinWeights;
 use crate::weights::KimiRankGpuContext;
-use crate::weights::KimiRankGpuWeights;
 use crate::weights::KimiRankSlicedLoadPlan;
 use crate::weights::KimiRankWeightNames;
 use crate::weights::KimiRouterDeviceWeights;
@@ -500,7 +499,15 @@ impl OwnedRankComm {
 }
 
 struct KimiRankLoadedWeights {
-    gpu: KimiRankGpuWeights,
+    /// Only the identity of the loaded shard survives; the raw host-staged
+    /// `KimiRankGpuWeights` is dropped as soon as the typed forward cache has
+    /// copied out of it, so it never sits resident next to the cache.
+    rank: usize,
+    /// YaRN `(cos, sin)` tables covering every absolute position one request
+    /// can reach, uploaded once and shared read-only by prefill and by the
+    /// CUDA graphs captured for decode.
+    rope_cos: CudaSlice<half::bf16>,
+    rope_sin: CudaSlice<half::bf16>,
     expert_kernels: KimiRankExpertMarlinWeights,
     one_token_cache: KimiOneTokenForwardCache,
     kv_pool: KimiWorkerKvPool,
@@ -650,8 +657,6 @@ struct KimiWorkerDecodeArena {
     partial_ckv_d: CudaSlice<half::bf16>,
     partial_lse_d: CudaSlice<f32>,
     token_ids_d: CudaSlice<u32>,
-    cos_d: CudaSlice<half::bf16>,
-    sin_d: CudaSlice<half::bf16>,
     scratch: KimiWorkerDecodeScratch,
     logits: HiddenStates,
     graph: CudaGraphState,
@@ -826,13 +831,17 @@ pub(super) use runtime::kimi_marlin_block_size;
 pub(super) use runtime::maybe_all_reduce_hidden_via_f32_in_place;
 pub(super) use runtime::reduce_scatter_f32_hidden_into;
 mod forward;
+mod prefill_buffers;
 mod state;
+// Prefill buffer sets the sibling `moe_nccl` / `moe_deepep` backends fill.
 // The split-KV plan is the single owner of decode tile geometry: the kernel
 // report builds its launch layout through it.
 #[cfg(feature = "kernel-report")]
 pub(crate) use cache::decode_kv_tiles;
 #[cfg(feature = "kernel-report")]
 pub(crate) use cache::plan_decode_kv_tiles;
+pub(super) use prefill_buffers::KimiPrefillDeepEpMoeBuffers;
+pub(super) use prefill_buffers::KimiPrefillNcclMoeBuffers;
 
 impl KimiRankWeightLoadReport {
     fn from_loaded_weights(

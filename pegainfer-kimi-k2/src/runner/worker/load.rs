@@ -1,4 +1,5 @@
 use super::*;
+use crate::weights::KimiRankGpuWeights;
 
 pub(super) fn load_layer_forward_cache(
     ctx: &KimiRankGpuContext,

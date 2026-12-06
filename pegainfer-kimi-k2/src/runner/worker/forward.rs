@@ -12,6 +12,8 @@ pub(super) fn forward_decode_batch_next_token_kernels(
     decode_arena: &mut KimiWorkerDecodeArena,
     active_len: usize,
     local_heads: usize,
+    rope_cos: &CudaSlice<half::bf16>,
+    rope_sin: &CudaSlice<half::bf16>,
     mut deepep: Option<&mut crate::runner::moe_deepep::KimiMoeDeepEpState>,
 ) -> Result<()> {
     typed_ops::embedding_vocab_shard_into(
@@ -36,6 +38,8 @@ pub(super) fn forward_decode_batch_next_token_kernels(
             decode_arena,
             layer.layer_idx,
             local_heads,
+            rope_cos,
+            rope_sin,
         )
         .with_context(|| format!("Kimi MLA batch decode layer {}", layer.layer_idx))?;
         maybe_all_reduce_hidden_via_f32_in_place(
@@ -131,6 +135,8 @@ fn forward_mla_decode_layer_into(
     arena: &mut KimiWorkerDecodeArena,
     layer_idx: usize,
     local_heads: usize,
+    rope_cos: &CudaSlice<half::bf16>,
+    rope_sin: &CudaSlice<half::bf16>,
 ) -> Result<()> {
     let KimiWorkerDecodeArena {
         layout,
@@ -147,8 +153,6 @@ fn forward_mla_decode_layer_into(
         row_valid_d,
         partial_ckv_d,
         partial_lse_d,
-        cos_d,
-        sin_d,
         scratch,
         ..
     } = arena;
@@ -187,8 +191,8 @@ fn forward_mla_decode_layer_into(
         ctx,
         &scratch.mla.q_proj,
         &scratch.mla.k_rope,
-        cos_d,
-        sin_d,
+        rope_cos,
+        rope_sin,
         positions_d,
         &mut scratch.mla.q_nope,
         &mut scratch.mla.q_pe,
@@ -275,6 +279,7 @@ pub(super) fn forward_dense_mlp_batch_into(
     hidden: &mut GpuTensor<KIMI_K2_HIDDEN>,
     normed: &mut GpuTensor<KIMI_K2_HIDDEN>,
     next_hidden: &mut GpuTensor<KIMI_K2_HIDDEN>,
+    mlp_out: &mut GpuTensor<KIMI_K2_HIDDEN>,
 ) -> Result<()> {
     let seq_len = hidden.seq_len;
     typed_ops::rms_norm_into(
@@ -284,19 +289,21 @@ pub(super) fn forward_dense_mlp_batch_into(
         KIMI_K2_RMS_NORM_EPS,
         normed,
     )?;
+    // The dense MLP runs on layer 0 only, so its `gate_up` and `activated`
+    // transients are freed when that layer ends, long before the 60 MoE layers
+    // reach their peak; only `mlp_out` is shared with the MoE path.
     let mut gate_up = HiddenStates::zeros(ctx, dense.gate_up_proj.rows, seq_len)?;
     typed_ops::gemm_dm_typed_to_hs(ctx, &dense.gate_up_proj, normed, &mut gate_up)?;
     let mut activated = HiddenStates::zeros(ctx, dense.down_proj.cols, seq_len)?;
     typed_ops::silu_mul_hs_fused_into(ctx, &gate_up, &mut activated)?;
-    let mut mlp_out = GpuTensor::<KIMI_K2_HIDDEN>::zeros(ctx, seq_len)?;
-    typed_ops::gemm_dm_hs_to_typed(ctx, &dense.down_proj, &activated, &mut mlp_out)?;
+    typed_ops::gemm_dm_hs_to_typed(ctx, &dense.down_proj, &activated, mlp_out)?;
     if let Some(comm) = comm {
         comm.all_reduce_in_place(&mut mlp_out.data, &ReduceOp::Sum)
             .map_err(|err| {
                 anyhow::anyhow!("Kimi TP all-reduce bf16 hidden failed: status={:?}", err.0)
             })?;
     }
-    typed_ops::add_into(ctx, hidden, &mlp_out, next_hidden)?;
+    typed_ops::add_into(ctx, hidden, mlp_out, next_hidden)?;
     std::mem::swap(hidden, next_hidden);
     Ok(())
 }

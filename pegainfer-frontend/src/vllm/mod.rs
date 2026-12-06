@@ -291,7 +291,7 @@ where
     let output_listener_fd = UnixListener::bind(namespace.join("output.sock"))?.into_raw_fd();
 
     let health_slot = http::new_health_slot();
-    let admission = admission::Admission::new();
+    let admission = admission::Admission::for_engine_count(engine_count);
 
     // The HTTP server runs concurrently with the engine load: vllm-server
     // spends ~1s loading the tokenizer and chat templates before it waits for
