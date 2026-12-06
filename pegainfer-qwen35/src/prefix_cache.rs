@@ -253,10 +253,10 @@ impl SnapshotCache {
             self.take_unpinned_victim(SnapshotTier::Gpu)?;
         if self.host_slot_count > 0 {
             self.drop_dead_unpinned(SnapshotTier::Host, is_live);
-            let host_slot = if let Some(slot) = self.free_host_slots.pop() {
-                slot
+            let (host_slot, replaced) = if let Some(slot) = self.free_host_slots.pop() {
+                (slot, false)
             } else if let Some((_, slot, _)) = self.take_unpinned_victim(SnapshotTier::Host) {
-                slot
+                (slot, true)
             } else {
                 self.insert(victim_key, victim_slot, SnapshotTier::Gpu, victim_hashes);
                 return None;
@@ -266,7 +266,7 @@ impl SnapshotCache {
                     key,
                     recurrent_slot: victim_slot,
                     prefix_hashes,
-                    replaced: false,
+                    replaced,
                 },
                 spill: Some(SnapshotSpill {
                     victim_key,
