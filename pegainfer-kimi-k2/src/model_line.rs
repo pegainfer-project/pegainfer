@@ -85,7 +85,7 @@ impl ModelLine for KimiK2Line {
                 cuda_graph: ctx.shared.cuda_graph,
             },
         )
-        .map(LaunchedEngine::Handle)
+        .map(LaunchedEngine::Stepped)
     }
 }
 

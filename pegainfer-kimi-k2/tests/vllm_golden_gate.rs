@@ -16,7 +16,7 @@
 //! comparison the gate bounds a two-sided |Δlogprob| distribution: pegainfer's
 //! own logprob of its pick against vLLM's logprob of the same token. Two
 //! passes through the *real serving path*
-//! (EngineHandle → DP coordinator → DeepEP → MLA kernels, TP1/DP8/EP8):
+//! (Engine → DP coordinator → DeepEP → MLA kernels, TP1/DP8/EP8):
 //!
 //!   * teacher-forced argmax sweep — for every position i, prefill
 //!     `prompt + tail[..i]` with max_tokens=1. pegainfer's pick must satisfy
@@ -51,17 +51,24 @@
 //! target at all requires the `kimi-k2` feature (`required-features` in
 //! Cargo.toml), so feature-less workspace test runs never see it.
 
+use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::path::Path;
+use std::thread::JoinHandle;
 use std::time::Duration;
 use std::time::Instant;
 
-use pegainfer_frontend::engine::EngineHandle;
 use pegainfer_frontend::engine::EngineLoadOptions;
+use pegainfer_frontend::engine::EosPolicy;
 use pegainfer_frontend::engine::EpBackend;
-use pegainfer_frontend::engine::TokenEvent;
+use pegainfer_frontend::engine::Request;
+use pegainfer_frontend::engine::RequestId;
+use pegainfer_frontend::engine::RequestUpdate;
+use pegainfer_frontend::engine::SchedulerHandle;
+use pegainfer_frontend::engine::StepReceiver;
+use pegainfer_frontend::engine::StopPolicy;
+use pegainfer_frontend::engine::Terminal;
 use pegainfer_frontend::engine::TokenLogprob;
-use pegainfer_frontend::engine::TokenSink;
-use pegainfer_frontend::engine::TokenStreamReceiver;
 use pegainfer_frontend::parallel::ParallelConfig;
 use pegainfer_frontend::sampler::SamplingParams;
 use safetensors::Dtype;
@@ -303,8 +310,8 @@ fn model_path() -> String {
     path
 }
 
-fn start_engine(path: &str) -> EngineHandle {
-    pegainfer_kimi_k2::start_engine(
+fn start_engine(path: &str) -> EngineHarness {
+    let mut engine = pegainfer_kimi_k2::start_engine(
         Path::new(path),
         EngineLoadOptions {
             enable_cuda_graph: false,
@@ -314,28 +321,37 @@ fn start_engine(path: &str) -> EngineHandle {
             seed: 42,
         },
     )
-    .expect("start kimi-k2 TP1/DP8/EP8 DeepEP engine")
+    .expect("start kimi-k2 TP1/DP8/EP8 DeepEP engine");
+    assert_eq!(
+        engine.schedulers.len(),
+        1,
+        "the golden gate drives one TP1/DP8 coordinator"
+    );
+    let scheduler = engine.schedulers.remove(0);
+    let mut handle = scheduler.handle;
+    let steps = handle.take_steps().expect("step stream");
+    EngineHarness {
+        handle,
+        steps: StepCollector::new(steps),
+        join: scheduler.join,
+    }
 }
 
-struct PendingRequest {
-    label: String,
-    rx: TokenStreamReceiver,
+struct EngineHarness {
+    handle: SchedulerHandle,
+    steps: StepCollector,
+    join: JoinHandle<()>,
 }
 
-fn submit(
-    engine: &EngineHandle,
-    label: String,
-    prompt: &[u32],
-    max_tokens: usize,
-    logprobs: usize,
-) -> PendingRequest {
-    let (tx, rx) = TokenSink::standalone();
-    engine
-        .submit(pegainfer_frontend::engine::GenerateRequest {
-            trace_parent: None,
-            request_id: Some(label.clone()),
-            queued_at_unix_s: None,
-            data_parallel_rank: None,
+impl EngineHarness {
+    fn submit(
+        &self,
+        label: String,
+        prompt: &[u32],
+        max_tokens: usize,
+        logprobs: usize,
+    ) -> PendingRequest {
+        let control = self.handle.submit(Request {
             prompt_tokens: prompt.to_vec(),
             params: SamplingParams {
                 temperature: 0.0,
@@ -345,63 +361,128 @@ fn submit(
                 seed: None,
                 ignore_eos: true,
             },
+            history_tokens: None,
+            history_marks: Vec::new(),
+            stop_policy: StopPolicy::new(EosPolicy::Ignore, Vec::new()),
             max_tokens,
             lora_adapter: None,
             kv_transfer_params: None,
-            token_tx: tx,
             logprobs: (logprobs > 0).then_some(logprobs),
             prompt_logprobs: None,
-        })
-        .expect("submit to kimi engine");
-    PendingRequest { label, rx }
+            trace_parent: None,
+            client_label: Some(label.clone().into()),
+        });
+        PendingRequest {
+            label,
+            id: control.id(),
+        }
+    }
+
+    fn collect(&mut self, pending: &PendingRequest) -> Vec<(u32, TokenLogprob)> {
+        self.steps.collect(pending)
+    }
+
+    fn shutdown(self) {
+        let Self {
+            handle,
+            steps,
+            join,
+        } = self;
+        drop(handle);
+        drop(steps);
+        join.join().expect("scheduler driver exits cleanly");
+    }
 }
 
-impl PendingRequest {
-    /// Drain the event stream to completion, returning the generated tokens
-    /// and their logprobs. A token arriving without a logprob when one was
-    /// requested is an engine bug — fail loudly, never compare less.
-    /// Any engine-side error or a stall beyond `RECV_TIMEOUT` is a loud fail.
-    fn collect(mut self) -> Vec<(u32, TokenLogprob)> {
-        let mut tokens = Vec::new();
-        let deadline = Instant::now() + RECV_TIMEOUT;
+struct PendingRequest {
+    label: String,
+    id: RequestId,
+}
+
+/// Demultiplex the step stream per request, preserving each request's update
+/// order. A request's update arrives at most once per step, but other
+/// requests' updates interleave on the same stream.
+struct StepCollector {
+    steps: StepReceiver,
+    buffered: HashMap<RequestId, VecDeque<RequestUpdate>>,
+}
+
+impl StepCollector {
+    fn new(steps: StepReceiver) -> Self {
+        Self {
+            steps,
+            buffered: HashMap::new(),
+        }
+    }
+
+    fn next_for(&mut self, pending: &PendingRequest, deadline: Instant) -> RequestUpdate {
         loop {
-            match self.rx.try_recv().map(|(_, event)| event) {
-                Ok(TokenEvent::Token { id, logprob }) => {
-                    let logprob = logprob.unwrap_or_else(|| {
-                        panic!(
-                            "[{}] token {id} arrived without a logprob — the \
-                             engine dropped a requested logprob",
-                            self.label
-                        )
-                    });
-                    tokens.push((id, logprob));
+            if let Some(update) = self
+                .buffered
+                .get_mut(&pending.id)
+                .and_then(VecDeque::pop_front)
+            {
+                return update;
+            }
+            match self.steps.try_recv() {
+                Ok(step) => {
+                    for update in step.updates {
+                        self.buffered
+                            .entry(update.id)
+                            .or_default()
+                            .push_back(update);
+                    }
                 }
-                Ok(TokenEvent::Finished { .. }) => return tokens,
-                Ok(TokenEvent::Error { message, .. }) => {
-                    panic!("[{}] engine error: {message}", self.label)
-                }
-                Ok(TokenEvent::Rejected { message, .. }) => {
-                    panic!("[{}] request rejected: {message}", self.label)
-                }
-                Ok(
-                    TokenEvent::Scheduled { .. }
-                    | TokenEvent::PromptTokens { .. }
-                    | TokenEvent::KvTransfer { .. },
-                ) => {}
                 Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
                     assert!(
                         Instant::now() < deadline,
-                        "[{}] no token event within {RECV_TIMEOUT:?} — engine hung",
-                        self.label
+                        "[{}] no step within {RECV_TIMEOUT:?} — engine hung",
+                        pending.label
                     );
                     std::thread::sleep(Duration::from_millis(2));
                 }
                 Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
                     panic!(
-                        "[{}] engine dropped the request channel without Finished",
-                        self.label
+                        "[{}] step stream closed before the request finished",
+                        pending.label
                     )
                 }
+            }
+        }
+    }
+
+    /// Fold the request's updates to its terminal. A token arriving without a
+    /// logprob when one was requested is an engine bug — fail loudly, never
+    /// compare less.
+    fn collect(&mut self, pending: &PendingRequest) -> Vec<(u32, TokenLogprob)> {
+        let deadline = Instant::now() + RECV_TIMEOUT;
+        let mut tokens = Vec::new();
+        loop {
+            let update = self.next_for(pending, deadline);
+            for (index, &id) in update.tokens.iter().enumerate() {
+                let logprob = update
+                    .logprobs
+                    .get(index)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "[{}] token {id} arrived without a logprob — the \
+                             engine dropped a requested logprob",
+                            pending.label
+                        )
+                    });
+                tokens.push((id, logprob));
+            }
+            match update.terminal {
+                Some(Terminal::Finished { .. }) => return tokens,
+                Some(Terminal::Rejected { reason, .. }) => {
+                    panic!("[{}] request rejected: {reason}", pending.label)
+                }
+                Some(Terminal::Failed { message, .. }) => {
+                    panic!("[{}] engine error: {message}", pending.label)
+                }
+                None => {}
             }
         }
     }
@@ -535,15 +616,14 @@ fn report(label: &str, stats: &RegretStats, failures: &mut Vec<String>) {
 /// single-token requests at prompt lengths `len(prompt) .. len(prompt)+D-1`.
 /// Mixed-length concurrent prefill is exactly the DP-coordinator admission
 /// shape the DeepEP path must handle (uneven per-rank rows, empty ranks).
-fn teacher_forced_sweep(engine: &EngineHandle, fixture: &Fixture) -> RegretStats {
+fn teacher_forced_sweep(engine: &mut EngineHarness, fixture: &Fixture) -> RegretStats {
     let mut stats = RegretStats::default();
     for seq in &fixture.seqs {
         let pending: Vec<PendingRequest> = (0..fixture.meta.decode_tokens)
             .map(|i| {
                 let mut prompt = seq.prompt_token_ids.clone();
                 prompt.extend_from_slice(&seq.tail_token_ids[..i]);
-                submit(
-                    engine,
+                engine.submit(
                     format!("tf:{}:{i}", seq.name),
                     &prompt,
                     1,
@@ -552,7 +632,7 @@ fn teacher_forced_sweep(engine: &EngineHandle, fixture: &Fixture) -> RegretStats
             })
             .collect();
         for (i, req) in pending.into_iter().enumerate() {
-            let tokens = req.collect();
+            let tokens = engine.collect(&req);
             assert_eq!(
                 tokens.len(),
                 1,
@@ -569,7 +649,7 @@ fn teacher_forced_sweep(engine: &EngineHandle, fixture: &Fixture) -> RegretStats
 /// Pass B: free-greedy decode parity over one set of sequences. Returns the
 /// per-sequence compared-position counts alongside the regret stats.
 fn greedy_parity(
-    engine: &EngineHandle,
+    engine: &mut EngineHarness,
     fixture: &Fixture,
     concurrent: bool,
 ) -> (RegretStats, usize) {
@@ -581,8 +661,7 @@ fn greedy_parity(
             .seqs
             .iter()
             .map(|seq| {
-                submit(
-                    engine,
+                engine.submit(
                     format!("greedy:{}", seq.name),
                     &seq.prompt_token_ids,
                     fixture.meta.decode_tokens,
@@ -590,27 +669,23 @@ fn greedy_parity(
                 )
             })
             .collect();
-        pending
-            .into_iter()
-            .enumerate()
-            .map(|(i, req)| (i, req.collect()))
-            .collect()
+        let mut outputs = Vec::with_capacity(pending.len());
+        for (i, req) in pending.into_iter().enumerate() {
+            outputs.push((i, engine.collect(&req)));
+        }
+        outputs
     } else {
-        fixture
-            .seqs
-            .iter()
-            .enumerate()
-            .map(|(i, seq)| {
-                let req = submit(
-                    engine,
-                    format!("greedy:{}", seq.name),
-                    &seq.prompt_token_ids,
-                    fixture.meta.decode_tokens,
-                    fixture.meta.top_k,
-                );
-                (i, req.collect())
-            })
-            .collect()
+        let mut outputs = Vec::with_capacity(fixture.seqs.len());
+        for (i, seq) in fixture.seqs.iter().enumerate() {
+            let req = engine.submit(
+                format!("greedy:{}", seq.name),
+                &seq.prompt_token_ids,
+                fixture.meta.decode_tokens,
+                fixture.meta.top_k,
+            );
+            outputs.push((i, engine.collect(&req)));
+        }
+        outputs
     };
 
     for (i, tokens) in outputs {
@@ -654,23 +729,23 @@ fn kimi_greedy_matches_vllm_golden() {
         fixture.meta.vllm_version,
         fixture.meta.model,
     );
-    let engine = start_engine(&path);
+    let mut engine = start_engine(&path);
     let total = fixture.seqs.len() * fixture.meta.decode_tokens;
     let mut failures = Vec::new();
 
     // Pass A — prefill numerics, position-independent.
-    let stats = teacher_forced_sweep(&engine, &fixture);
+    let stats = teacher_forced_sweep(&mut engine, &fixture);
     assert_eq!(stats.positions, total);
     report("teacher-forced sweep", &stats, &mut failures);
 
     // Pass B — decode-path parity, sequential then concurrent.
-    let (seq_stats, seq_compared) = greedy_parity(&engine, &fixture, false);
+    let (seq_stats, seq_compared) = greedy_parity(&mut engine, &fixture, false);
     report(
         &format!("greedy parity bs=1 ({seq_compared}/{total} positions compared)"),
         &seq_stats,
         &mut failures,
     );
-    let (con_stats, con_compared) = greedy_parity(&engine, &fixture, true);
+    let (con_stats, con_compared) = greedy_parity(&mut engine, &fixture, true);
     report(
         &format!("greedy parity concurrent ({con_compared}/{total} positions compared)"),
         &con_stats,
@@ -699,22 +774,20 @@ fn kimi_greedy_matches_vllm_golden() {
     // provably identical — an address/timing-sensitive accumulation order
     // somewhere in the decode path, not yet isolated (#293).
     let seq = &fixture.seqs[0];
-    let a = submit(
-        &engine,
+    let a_req = engine.submit(
         format!("det:{}:a", seq.name),
         &seq.prompt_token_ids,
         fixture.meta.decode_tokens,
         fixture.meta.top_k,
-    )
-    .collect();
-    let b = submit(
-        &engine,
+    );
+    let a = engine.collect(&a_req);
+    let b_req = engine.submit(
         format!("det:{}:b", seq.name),
         &seq.prompt_token_ids,
         fixture.meta.decode_tokens,
         fixture.meta.top_k,
-    )
-    .collect();
+    );
+    let b = engine.collect(&b_req);
     let tokens_a: Vec<u32> = a.iter().map(|&(t, _)| t).collect();
     let tokens_b: Vec<u32> = b.iter().map(|&(t, _)| t).collect();
     // Self-guard: `tokens_a == tokens_b` is vacuously true on empty streams,
@@ -744,6 +817,7 @@ fn kimi_greedy_matches_vllm_golden() {
         ));
     }
 
+    engine.shutdown();
     assert!(
         failures.is_empty(),
         "vllm_golden_gate failed:\n  {}",

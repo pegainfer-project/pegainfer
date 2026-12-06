@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use anyhow::Result;
-use pegainfer_frontend::engine::EngineHandle;
+use pegainfer_frontend::engine::Engine;
 use pegainfer_frontend::engine::EngineLoadOptions;
 #[cfg(feature = "kimi-k2")]
 use pegainfer_frontend::engine::EpBackend;
@@ -34,12 +34,12 @@ pub use config::KIMI_K2_LAYERS;
 
 #[cfg(feature = "kimi-k2")]
 #[allow(clippy::needless_pass_by_value)]
-pub fn start_engine(model_path: &Path, options: EngineLoadOptions) -> Result<EngineHandle> {
+pub fn start_engine(model_path: &Path, options: EngineLoadOptions) -> Result<Engine> {
     runner::start_engine(model_path, &options)
 }
 
 #[cfg(not(feature = "kimi-k2"))]
-pub fn start_engine(_model_path: &Path, _options: EngineLoadOptions) -> Result<EngineHandle> {
+pub fn start_engine(_model_path: &Path, _options: EngineLoadOptions) -> Result<Engine> {
     anyhow::bail!("Kimi-K2 runtime is feature-gated; rebuild with --features kimi-k2")
 }
 
@@ -58,7 +58,7 @@ pub struct KimiLaunchOptions {
 
 /// Start the Kimi-K2 engine from server-facing [`KimiLaunchOptions`].
 #[cfg(feature = "kimi-k2")]
-fn launch(model_path: &Path, options: KimiLaunchOptions) -> Result<EngineHandle> {
+fn launch(model_path: &Path, options: KimiLaunchOptions) -> Result<Engine> {
     use log::info;
     use pegainfer_frontend::parallel::ParallelConfig;
 

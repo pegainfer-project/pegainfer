@@ -1,157 +1,192 @@
 use pegainfer_frontend::engine::FinishReason;
-use pegainfer_frontend::engine::GenerateRequest;
-use pegainfer_frontend::engine::TokenEvent;
-use pegainfer_frontend::engine::unix_now_s;
+use pegainfer_frontend::engine::RejectReason;
+use pegainfer_frontend::engine::Request;
+use pegainfer_frontend::engine::RequestId;
+use pegainfer_frontend::engine::RequestLedger;
+use pegainfer_frontend::engine::StopCause;
+use pegainfer_frontend::engine::StopPolicy;
+use pegainfer_frontend::engine::TokenLogprob;
 
 use crate::runner::worker::KIMI_MAX_REQUEST_TOKENS;
 
+/// What admission must do with a request before any forward work.
+pub(super) enum PreflightVerdict {
+    /// `max_tokens == 0`: admit and finish at length without a forward pass.
+    EmptyCompletion,
+    /// The request can never be served on this path.
+    Reject(RejectReason),
+}
+
+/// Reject a request that cannot be honored before it takes a slot.
+pub(super) fn preflight_request(req: &Request) -> Option<PreflightVerdict> {
+    if req.max_tokens == 0 {
+        return Some(PreflightVerdict::EmptyCompletion);
+    }
+    if req.prompt_tokens.is_empty() {
+        return Some(PreflightVerdict::Reject(RejectReason::Unsupported {
+            feature: "empty prompt".into(),
+        }));
+    }
+    if req.prompt_logprobs.is_some() {
+        return Some(PreflightVerdict::Reject(RejectReason::Unsupported {
+            feature: "prompt logprobs".into(),
+        }));
+    }
+    if let Some(name) = &req.lora_adapter {
+        return Some(PreflightVerdict::Reject(RejectReason::UnknownLoraAdapter {
+            name: name.clone(),
+        }));
+    }
+    if req.kv_transfer_params.is_some() {
+        return Some(PreflightVerdict::Reject(RejectReason::Unsupported {
+            feature: "kv_transfer_params".into(),
+        }));
+    }
+
+    let params = &req.params;
+    if !params.temperature.is_finite() || params.temperature < 0.0 {
+        return Some(invalid_sampling(format!(
+            "temperature must be finite and >= 0, got {}",
+            params.temperature
+        )));
+    }
+    if params.top_k < -1 || params.top_k == 0 {
+        return Some(invalid_sampling(format!(
+            "top_k must be -1 (disabled) or >= 1, got {}",
+            params.top_k
+        )));
+    }
+    if !params.top_p.is_finite() || params.top_p <= 0.0 || params.top_p > 1.0 {
+        return Some(invalid_sampling(format!(
+            "top_p must be in (0, 1], got {}",
+            params.top_p
+        )));
+    }
+    if !params.min_p.is_finite() || params.min_p < 0.0 || params.min_p >= 1.0 {
+        return Some(invalid_sampling(format!(
+            "min_p must be in [0, 1), got {}",
+            params.min_p
+        )));
+    }
+    if let Err(message) = params.validate() {
+        return Some(invalid_sampling(message.to_string()));
+    }
+    None
+}
+
+fn invalid_sampling(message: String) -> PreflightVerdict {
+    PreflightVerdict::Reject(RejectReason::Unsupported { feature: message })
+}
+
 /// KV tokens a request can write over its lifetime. The final generated
-/// token is returned but never fed back, so its KV is never written (the
-/// same dangling-token contract as the qwen3 admission).
-fn request_max_kv_tokens(req: &GenerateRequest) -> usize {
+/// token is returned but never fed back, so its KV is never written.
+fn request_max_kv_tokens(req: &Request) -> usize {
     req.prompt_tokens.len() + req.max_tokens.saturating_sub(1)
 }
 
 /// Pool blocks a request may draw over its lifetime. One token more than
-/// `request_max_kv_tokens`: kvbm appends the final generated token to the
-/// sequence and provisions its block even though its KV is never written,
-/// so at boundary alignments the peak draw is `ceil((prompt + max) / bs)`.
-pub(in crate::runner) fn request_lifetime_blocks(
-    req: &GenerateRequest,
-    block_size: usize,
-) -> usize {
+/// [`request_max_kv_tokens`]: kvbm provisions the final dangling token's block
+/// even though its KV is never written, so at boundary alignments the peak
+/// draw is `ceil((prompt + max) / block_size)`.
+pub(in crate::runner) fn request_lifetime_blocks(req: &Request, block_size: usize) -> usize {
     (req.prompt_tokens.len() + req.max_tokens)
         .div_ceil(block_size)
         .max(1)
 }
 
-/// Honor-or-reject (#239): a request that can never fit — per-request KV
-/// capacity, pool size, or a path-specific prompt cap — is rejected at
-/// admission with the limit spelled out, instead of poisoning the batch
-/// mid-decode when the KV write finally lands out of bounds.
+/// Honor-or-reject: a request that can never fit is refused at admission with
+/// the limit spelled out, instead of poisoning the batch mid-decode when the
+/// KV write finally lands out of bounds.
 pub(in crate::runner) fn validate_kv_capacity(
-    req: &GenerateRequest,
+    req: &Request,
     block_size: usize,
     max_request_blocks: usize,
     max_prompt_tokens: Option<usize>,
-) -> Result<(), String> {
-    if let Some(max_prompt) = max_prompt_tokens
-        && req.prompt_tokens.len() > max_prompt
+) -> Result<(), RejectReason> {
+    if let Some(limit) = max_prompt_tokens
+        && req.prompt_tokens.len() > limit
     {
-        return Err(format!(
-            "prompt of {} tokens exceeds the per-request prompt cap of {max_prompt} \
-             tokens on this serving path",
-            req.prompt_tokens.len()
-        ));
+        return Err(RejectReason::PrefillStepBudget {
+            prompt_tokens: req.prompt_tokens.len(),
+            limit,
+        });
     }
+
     let max_kv_tokens = request_max_kv_tokens(req);
     if max_kv_tokens > KIMI_MAX_REQUEST_TOKENS {
-        return Err(format!(
-            "prompt_tokens ({}) + max_tokens ({}) needs {max_kv_tokens} KV tokens, \
-             exceeding the per-request capacity of {KIMI_MAX_REQUEST_TOKENS} tokens",
-            req.prompt_tokens.len(),
-            req.max_tokens
-        ));
+        return Err(RejectReason::ContextLength {
+            prompt_tokens: req.prompt_tokens.len(),
+            max_tokens: req.max_tokens,
+            limit: KIMI_MAX_REQUEST_TOKENS,
+        });
     }
+
     let blocks = request_lifetime_blocks(req, block_size);
     if blocks > max_request_blocks {
-        return Err(format!(
-            "request needs {blocks} KV blocks ({max_kv_tokens} KV tokens), exceeding \
-             the pool capacity of {max_request_blocks} blocks"
-        ));
+        return Err(RejectReason::KvBudget {
+            prompt_tokens: req.prompt_tokens.len(),
+            worst_case_tokens: max_kv_tokens,
+        });
     }
     Ok(())
 }
 
-pub(in crate::runner) fn preflight_prefill_candidate(
-    req: GenerateRequest,
-) -> Option<GenerateRequest> {
-    let Some(verdict) = unschedulable_verdict(&req) else {
-        return Some(req);
-    };
-    // Scheduled first, terminal event last — consumers stop at the terminal.
-    send_scheduled(&req);
-    match verdict {
-        UnschedulableVerdict::Finish => {
-            let _ = req.token_tx.send(TokenEvent::Finished {
-                finish_reason: FinishReason::Length,
-                prompt_tokens: req.prompt_tokens.len(),
-                completion_tokens: 0,
-            });
-        }
-        UnschedulableVerdict::Reject(message) => {
-            let _ = req.token_tx.send(TokenEvent::Rejected {
-                message,
-                prompt_tokens: req.prompt_tokens.len(),
-                completion_tokens: 0,
-            });
-        }
+/// Answer a request that just reached its end: silence if the frontend
+/// abandoned it, the finish otherwise.
+pub(super) fn finish_or_retire(
+    id: RequestId,
+    reason: FinishReason,
+    stop_cause: Option<StopCause>,
+    ledger: &mut RequestLedger,
+) {
+    if ledger.is_aborted(id) {
+        ledger.retire(id);
+    } else {
+        ledger.finish_with_cause(id, reason, stop_cause);
     }
-    None
 }
 
-pub(in crate::runner) fn send_scheduled(req: &GenerateRequest) {
-    let scheduled_at = unix_now_s();
-    let _ = req.token_tx.send(TokenEvent::Scheduled {
-        queued_at_unix_s: req.queued_at_unix_s.unwrap_or(scheduled_at),
-        scheduled_at_unix_s: scheduled_at,
-        prompt_tokens: req.prompt_tokens.len(),
-        // Emitted at admission, before the KV prefix match runs — the real
-        // hit count is not known yet (kimi prefix-cache usage reporting is a
-        // follow-up).
-        cached_tokens: 0,
-    });
+/// Fail a request unless the frontend already abandoned it.
+pub(super) fn fail_or_retire(id: RequestId, message: String, ledger: &mut RequestLedger) {
+    if ledger.is_aborted(id) {
+        ledger.retire(id);
+    } else {
+        ledger.fail(id, message);
+    }
 }
 
-enum UnschedulableVerdict {
-    Finish,
-    Reject(String),
-}
+/// Commit one generated token and apply the request's terminal rules.
+///
+/// The triggering stop token is pushed before the stop policy classifies it,
+/// so the token that ended the stream still reaches the frontend. Returns
+/// `true` when the request finished or was retired and must leave the active
+/// set.
+pub(super) fn emit_generated_token(
+    id: RequestId,
+    token_id: u32,
+    logprob: Option<TokenLogprob>,
+    stop_policy: &StopPolicy,
+    stop_token_ids: &[u32],
+    max_tokens: usize,
+    ledger: &mut RequestLedger,
+) -> bool {
+    if ledger.is_aborted(id) {
+        ledger.retire(id);
+        return true;
+    }
 
-fn unschedulable_verdict(req: &GenerateRequest) -> Option<UnschedulableVerdict> {
-    if req.max_tokens == 0 {
-        return Some(UnschedulableVerdict::Finish);
-    }
-    if req.prompt_tokens.is_empty() {
-        return Some(UnschedulableVerdict::Reject(
-            "Kimi-K2 forward requires at least one prompt token".to_string(),
-        ));
-    }
-    // Honor-or-reject (#236): prompt logprobs need per-position prompt
-    // logits, which the prefill path does not compute (lm_head runs on the
-    // last position only). Reject instead of silently returning a response
-    // with the prompt logprobs stripped.
-    if req.prompt_logprobs.is_some() {
-        return Some(UnschedulableVerdict::Reject(
-            "prompt logprobs are not supported on the Kimi-K2 serving path: \
-             all-position prompt logits are not computed"
-                .to_string(),
-        ));
-    }
-    if let Err(message) = validate_sampling_params(req) {
-        return Some(UnschedulableVerdict::Reject(message));
-    }
-    None
-}
+    let logprobs = [logprob];
+    ledger.push_tokens(id, &[token_id], &logprobs);
 
-/// Honor-or-reject (#237): a request whose sampling parameters cannot be
-/// honored exactly is rejected here, before any forward work.
-fn validate_sampling_params(req: &GenerateRequest) -> Result<(), String> {
-    let p = &req.params;
-    if !p.temperature.is_finite() || p.temperature < 0.0 {
-        return Err(format!(
-            "temperature must be finite and >= 0, got {}",
-            p.temperature
-        ));
+    if let Some(cause) = stop_policy.classify(token_id, |token| stop_token_ids.contains(&token)) {
+        ledger.finish_with_cause(id, FinishReason::Stop, Some(cause));
+        return true;
     }
-    if !p.top_p.is_finite() || p.top_p <= 0.0 || p.top_p > 1.0 {
-        return Err(format!("top_p must be in (0, 1], got {}", p.top_p));
+
+    if ledger.completion_tokens(id) >= max_tokens {
+        ledger.finish(id, FinishReason::Length);
+        return true;
     }
-    if p.top_k < -1 || p.top_k == 0 {
-        return Err(format!(
-            "top_k must be -1 (disabled) or >= 1, got {}",
-            p.top_k
-        ));
-    }
-    Ok(())
+
+    false
 }
