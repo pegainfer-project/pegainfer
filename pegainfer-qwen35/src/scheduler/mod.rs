@@ -741,6 +741,10 @@ impl Scheduler for Qwen35Scheduler {
             prefix_cache: None,
         }
     }
+
+    fn may_park_when_idle(&self) -> bool {
+        true
+    }
 }
 
 #[cfg(test)]
