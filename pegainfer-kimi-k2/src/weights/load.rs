@@ -1,5 +1,9 @@
 use bytesize::ByteSize;
 
+use super::package::KimiExpertPackScratch;
+use super::package::KimiHostRawTensor;
+use super::package::pack_loaded_expert_marlin_layers;
+use super::package::upload_fused_bf16_vstack_pair;
 use super::*;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -82,6 +86,33 @@ pub(crate) fn load_rank_sliced_weights_to_gpu(
         tensors: BTreeMap::new(),
         total_bytes: 0,
     };
+    let mut routed_expert_names = BTreeSet::new();
+    let mut vstack_source_names = BTreeSet::new();
+    for layer in &names.layers {
+        vstack_source_names.insert(layer.attention.q_a_proj.as_str());
+        vstack_source_names.insert(layer.attention.kv_a_proj_with_mqa.as_str());
+        match &layer.kind {
+            KimiLayerWeightKindNames::Dense(mlp) => {
+                vstack_source_names.insert(mlp.gate_proj.as_str());
+                vstack_source_names.insert(mlp.up_proj.as_str());
+            }
+            KimiLayerWeightKindNames::Moe(moe) => {
+                vstack_source_names.insert(moe.shared_experts.gate_proj.as_str());
+                vstack_source_names.insert(moe.shared_experts.up_proj.as_str());
+                for expert in &moe.routed_experts {
+                    routed_expert_names.insert(expert.gate_proj.weight_packed.as_str());
+                    routed_expert_names.insert(expert.gate_proj.weight_scale.as_str());
+                    routed_expert_names.insert(expert.up_proj.weight_packed.as_str());
+                    routed_expert_names.insert(expert.up_proj.weight_scale.as_str());
+                    routed_expert_names.insert(expert.down_proj.weight_packed.as_str());
+                    routed_expert_names.insert(expert.down_proj.weight_scale.as_str());
+                }
+            }
+        }
+    }
+    let mut host_experts: BTreeMap<String, KimiHostRawTensor> = BTreeMap::new();
+    let mut host_vstack: BTreeMap<String, KimiHostRawTensor> = BTreeMap::new();
+    let mut pack_scratch = KimiExpertPackScratch::new(ctx, names.plan.ep_rank)?;
     let mut loaded_tensor_count = 0usize;
     let mut loaded_total_bytes = 0usize;
     let mut packed_moe_layers = BTreeSet::new();
@@ -106,38 +137,74 @@ pub(crate) fn load_rank_sliced_weights_to_gpu(
                 .with_context(|| format!("missing tensor {} in {}", spec.name, path.display()))?;
             let shape = spec.slice.local_shape(view.shape())?;
             let bytes = spec.slice.local_bytes(view.shape(), view.dtype())?;
-            let data = if spec.slice == KimiTensorLoadSlice::Full {
-                ctx.stream()
-                    .clone_htod(view.data())
-                    .with_context(|| format!("failed to copy Kimi tensor {} to GPU", spec.name))?
-            } else {
-                let sliced =
+            let is_routed_expert = routed_expert_names.contains(spec.name.as_str());
+            let is_vstack_source =
+                !is_routed_expert && vstack_source_names.contains(spec.name.as_str());
+            if is_routed_expert || is_vstack_source {
+                let data = if spec.slice == KimiTensorLoadSlice::Full {
+                    view.data().to_vec()
+                } else {
                     sliced_tensor_bytes(view.data(), view.shape(), view.dtype(), &spec.slice)
-                        .with_context(|| format!("failed to slice Kimi tensor {}", spec.name))?;
-                ctx.stream()
-                    .clone_htod(sliced.as_slice())
-                    .with_context(|| format!("failed to copy Kimi tensor {} to GPU", spec.name))?
-            };
-            let tensor = KimiGpuRawTensor {
-                name: spec.name.clone(),
-                dtype: view.dtype(),
-                shape,
-                bytes,
-                data,
-            };
-            weights.total_bytes += tensor.bytes;
-            loaded_total_bytes += tensor.bytes;
-            loaded_tensor_count += 1;
-            ensure!(
-                weights.tensors.insert(spec.name.clone(), tensor).is_none(),
-                "duplicate Kimi tensor {} in rank {} sliced load plan",
-                spec.name,
-                load_plan.rank
-            );
+                        .with_context(|| format!("failed to slice Kimi tensor {}", spec.name))?
+                };
+                let tensor = KimiHostRawTensor {
+                    name: spec.name.clone(),
+                    dtype: view.dtype(),
+                    shape,
+                    bytes,
+                    data,
+                };
+                loaded_total_bytes += tensor.bytes;
+                loaded_tensor_count += 1;
+                let target = if is_routed_expert {
+                    &mut host_experts
+                } else {
+                    &mut host_vstack
+                };
+                ensure!(
+                    target.insert(spec.name.clone(), tensor).is_none(),
+                    "duplicate Kimi host-staged tensor {} in rank {} sliced load plan",
+                    spec.name,
+                    load_plan.rank
+                );
+            } else {
+                let data = if spec.slice == KimiTensorLoadSlice::Full {
+                    ctx.stream().clone_htod(view.data()).with_context(|| {
+                        format!("failed to copy Kimi tensor {} to GPU", spec.name)
+                    })?
+                } else {
+                    let sliced =
+                        sliced_tensor_bytes(view.data(), view.shape(), view.dtype(), &spec.slice)
+                            .with_context(|| format!("failed to slice Kimi tensor {}", spec.name))?;
+                    ctx.stream()
+                        .clone_htod(sliced.as_slice())
+                        .with_context(|| {
+                            format!("failed to copy Kimi tensor {} to GPU", spec.name)
+                        })?
+                };
+                let tensor = KimiGpuRawTensor {
+                    name: spec.name.clone(),
+                    dtype: view.dtype(),
+                    shape,
+                    bytes,
+                    data,
+                };
+                weights.total_bytes += tensor.bytes;
+                loaded_total_bytes += tensor.bytes;
+                loaded_tensor_count += 1;
+                ensure!(
+                    weights.tensors.insert(spec.name.clone(), tensor).is_none(),
+                    "duplicate Kimi tensor {} in rank {} sliced load plan",
+                    spec.name,
+                    load_plan.rank
+                );
+            }
         }
-        weights.pack_loaded_expert_marlin_layers(
+        pack_loaded_expert_marlin_layers(
             ctx,
             names,
+            &mut host_experts,
+            &mut pack_scratch,
             &mut packed_moe_layers,
             &mut expert_layers,
         )?;
@@ -147,6 +214,64 @@ pub(crate) fn load_rank_sliced_weights_to_gpu(
             _ => slowest_shard = Some((shard.shard.clone(), shard_secs)),
         }
     }
+    ensure!(
+        host_experts.is_empty(),
+        "Kimi rank {} has {} unpackaged routed expert raw tensors remaining",
+        load_plan.rank,
+        host_experts.len()
+    );
+    ctx.sync().with_context(|| {
+        format!(
+            "failed to finish Kimi rank {} expert Marlin packaging before dropping scratch",
+            load_plan.rank
+        )
+    })?;
+    drop(pack_scratch);
+    let _ = ctx.trim_mem_pool()?;
+    for layer in &names.layers {
+        upload_fused_bf16_vstack_pair(
+            ctx,
+            &mut weights,
+            &mut host_vstack,
+            &layer.attention.q_a_proj,
+            &layer.attention.kv_a_proj_with_mqa,
+            Some([KIMI_K2_Q_LORA_RANK, KIMI_K2_HIDDEN]),
+            Some([KIMI_K2_MLA_KV_A_OUT, KIMI_K2_HIDDEN]),
+            "fused_qkv_a_proj",
+        )?;
+        match &layer.kind {
+            KimiLayerWeightKindNames::Dense(mlp) => {
+                upload_fused_bf16_vstack_pair(
+                    ctx,
+                    &mut weights,
+                    &mut host_vstack,
+                    &mlp.gate_proj,
+                    &mlp.up_proj,
+                    None,
+                    None,
+                    "dense_gate_up_proj",
+                )?;
+            }
+            KimiLayerWeightKindNames::Moe(moe) => {
+                upload_fused_bf16_vstack_pair(
+                    ctx,
+                    &mut weights,
+                    &mut host_vstack,
+                    &moe.shared_experts.gate_proj,
+                    &moe.shared_experts.up_proj,
+                    None,
+                    None,
+                    "shared_gate_up_proj",
+                )?;
+            }
+        }
+    }
+    ensure!(
+        host_vstack.is_empty(),
+        "Kimi rank {} has {} unfused host vstack tensors remaining",
+        load_plan.rank,
+        host_vstack.len()
+    );
     ensure!(
         expert_layers.len() == KIMI_K2_MOE_LAYERS,
         "Kimi rank {} expected {KIMI_K2_MOE_LAYERS} streamed MoE Marlin weight layers, got {}",

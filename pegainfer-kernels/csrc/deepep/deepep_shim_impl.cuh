@@ -485,8 +485,17 @@ int DEEPEP_SHIM_FN(ctx_create)(const uint8_t unique_id[128], int32_t num_ranks,
     check_cuda(cudaGetDevice(&device_idx), "cudaGetDevice");
     cudaDeviceProp prop = {};
     check_cuda(cudaGetDeviceProperties(&prop, device_idx), "cudaGetDeviceProperties");
-    require(prop.multiProcessorCount >= cfg::kDeviceSms,
-            "ctx_create: device has fewer SMs than the baked kDeviceSms");
+    if (prop.multiProcessorCount < cfg::kDeviceSms) {
+        std::string msg = "deepep shim: ctx_create: device has " +
+                          std::to_string(prop.multiProcessorCount) +
+                          " SMs, fewer than baked kDeviceSms=" +
+                          std::to_string(cfg::kDeviceSms);
+#ifdef PEGAINFER_DEEPEP_DEVICE_SMS
+        msg += " (rebuild with PEGAINFER_DEEPEP_DEVICE_SMS=" +
+               std::to_string(prop.multiProcessorCount) + ")";
+#endif
+        throw std::runtime_error(msg);
+    }
     require(static_cast<int>(prop.sharedMemPerBlockOptin) >= cfg::kSmemBytes,
             "ctx_create: device smem-per-block below the baked kSmemBytes");
 

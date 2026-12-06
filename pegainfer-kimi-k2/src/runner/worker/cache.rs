@@ -6,7 +6,7 @@ use crate::weights::KimiRankGpuWeights;
 impl KimiOneTokenForwardCache {
     pub(super) fn from_gpu_weights(
         ctx: &KimiRankGpuContext,
-        weights: &KimiRankGpuWeights,
+        mut weights: KimiRankGpuWeights,
         names: &KimiRankWeightNames,
     ) -> Result<Self> {
         ensure!(
@@ -24,22 +24,19 @@ impl KimiOneTokenForwardCache {
 
         let vocab_rows = names.plan.vocab_range.len();
         let token_embedding = GpuTensor::from_device_matrix_rows(
-            raw_tensor(weights, &names.top.token_embedding)?.copy_bf16_matrix(
-                ctx,
-                vocab_rows,
-                KIMI_K2_HIDDEN,
-                "token_embedding",
-            )?,
+            weights
+                .take_tensor(&names.top.token_embedding)?
+                .into_bf16_matrix(ctx, vocab_rows, KIMI_K2_HIDDEN, "token_embedding")?,
         )?;
         let final_norm = NormWeight::from_device_vec(
-            raw_tensor(weights, &names.top.final_norm)?.copy_bf16_vec(
+            weights.take_tensor(&names.top.final_norm)?.into_bf16_vec(
                 ctx,
                 KIMI_K2_HIDDEN,
                 "final_norm",
             )?,
         )?;
         let lm_head = GpuTensor::from_device_matrix_rows(
-            raw_tensor(weights, &names.top.lm_head)?.copy_bf16_matrix(
+            weights.take_tensor(&names.top.lm_head)?.into_bf16_matrix(
                 ctx,
                 vocab_rows,
                 KIMI_K2_HIDDEN,
@@ -49,8 +46,13 @@ impl KimiOneTokenForwardCache {
         let layers = names
             .layers
             .iter()
-            .map(|layer| load_layer_forward_cache(ctx, weights, layer))
+            .map(|layer| load_layer_forward_cache(ctx, &mut weights, layer))
             .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            weights.tensors.is_empty(),
+            "Kimi forward cache left {} unconsumed raw GPU tensors",
+            weights.tensors.len()
+        );
 
         Ok(Self {
             vocab_start: names.plan.vocab_range.start,

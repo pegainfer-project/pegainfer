@@ -4,7 +4,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 pub(in crate::runner) mod dp;
-mod lifecycle;
+pub(in crate::runner) mod lifecycle;
 
 use anyhow::Context;
 use anyhow::Result;

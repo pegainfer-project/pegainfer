@@ -2541,6 +2541,24 @@ fn main() {
                 ]
                 .map(str::to_string),
             );
+            if stem == "deepep_shim" {
+                println!("cargo:rerun-if-env-changed=PEGAINFER_DEEPEP_DEVICE_SMS");
+                if let Ok(raw) = std::env::var("PEGAINFER_DEEPEP_DEVICE_SMS") {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        let sms: u32 = trimmed.parse().unwrap_or_else(|_| {
+                            panic!(
+                                "PEGAINFER_DEEPEP_DEVICE_SMS={trimmed:?} must be a positive integer"
+                            )
+                        });
+                        assert!(
+                            sms >= 64,
+                            "PEGAINFER_DEEPEP_DEVICE_SMS={sms} must be >= 64 (DeepEP prefill SM count)"
+                        );
+                        nvcc_args.push(format!("-DPEGAINFER_DEEPEP_DEVICE_SMS={sms}"));
+                    }
+                }
+            }
             nvcc_args.extend([
                 "-I".to_string(),
                 root.join("third_party/DeepEP/deep_ep/include")
