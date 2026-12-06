@@ -8,6 +8,7 @@
 
 mod batch_decode;
 pub(crate) mod batch_decode_graph;
+pub mod capacity;
 pub(crate) mod config;
 mod decode_buffers;
 mod executor;
@@ -36,6 +37,7 @@ use std::path::Path;
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
+pub use capacity::ServingCapacity;
 pub(crate) use config::probe_config_json;
 use log::info;
 use log::warn;
@@ -48,8 +50,11 @@ pub use scheduler::DEFAULT_MAX_PREFILL_TOKENS;
 pub use scheduler::plan::StepCostModel;
 pub use scheduler::plan::StepPolicy;
 
-/// Maximum supported Qwen3.5 decode scheduler slots.
-const MAX_DECODE_BATCH: usize = batch_decode_graph::MAX_BATCH;
+/// Default per-step decode width limit (64).
+pub const DEFAULT_DECODE_WIDTH: usize = capacity::DEFAULT_DECODE_WIDTH;
+
+/// Default single-GPU max resident requests (2 x 64 = 128).
+pub const DEFAULT_SINGLE_GPU_MAX_RESIDENT: usize = capacity::DEFAULT_SINGLE_GPU_MAX_RESIDENT;
 
 /// Current safe Qwen3.5 Shared-SM overlap admission cap.
 ///
@@ -124,13 +129,15 @@ impl std::fmt::Display for Qwen35GdnBackend {
 pub fn start_engine(
     model_path: &Path,
     options: EngineLoadOptions,
-    max_batch: usize,
+    decode_width: usize,
+    max_resident: usize,
     max_prefill_tokens: usize,
 ) -> Result<Engine> {
     start_engine_with_capacity_and_overlap(
         model_path,
         options,
-        max_batch,
+        decode_width,
+        max_resident,
         max_prefill_tokens,
         Qwen35DecodeOverlap::Off,
         0,
@@ -148,7 +155,14 @@ pub struct Qwen35LaunchOptions {
     /// TP decode captures CUDA Graphs when the rank-local decode GQA group has
     /// a compiled kernel; uncompiled groups stay on the eager path.
     cuda_graph: bool,
-    max_batch: usize,
+    /// Per-step decode width (1..=64, default 64).
+    decode_width: usize,
+    /// Max resident requests per instance (single-GPU default 128, TP default 64).
+    max_resident: usize,
+    /// Serving context ceiling in tokens; `None` keeps the checkpoint's
+    /// `max_position_embeddings`. The ceiling sizes the minimum KV reservation,
+    /// the executable context limit, and the advertised `max_model_len`.
+    max_model_len: Option<usize>,
     max_prefill_tokens: usize,
     gdn_backend: Qwen35GdnBackend,
     prefix_cache_mib: usize,
@@ -161,7 +175,8 @@ impl Qwen35LaunchOptions {
         device_ordinal: usize,
         tp_size: usize,
         cuda_graph: bool,
-        max_batch: usize,
+        decode_width: usize,
+        max_resident: usize,
         max_prefill_tokens: usize,
         prefix_cache_mib: usize,
     ) -> Self {
@@ -170,12 +185,23 @@ impl Qwen35LaunchOptions {
             tp_size,
             dp_size: 1,
             cuda_graph,
-            max_batch,
+            decode_width,
+            max_resident,
+            max_model_len: None,
             max_prefill_tokens,
             prefix_cache_mib,
             gdn_backend: Qwen35GdnBackend::Triton,
             step_policy: StepPolicy::Fixed,
         }
+    }
+
+    /// Cap the served context below the checkpoint's `max_position_embeddings`
+    /// so a short-context deployment keeps its KV reservation small. The value
+    /// must be positive and no larger than the checkpoint ceiling.
+    #[must_use]
+    pub fn with_max_model_len(mut self, max_model_len: usize) -> Self {
+        self.max_model_len = Some(max_model_len);
+        self
     }
 
     #[must_use]
@@ -281,6 +307,7 @@ fn merge_engine_infos(infos: &[EngineInfo]) -> Result<EngineInfo> {
         .ok_or_else(|| anyhow!("Qwen3.5 multi-replica launch produced no engine info"))?;
     let mut servable_len = first.servable_len;
     let mut kv_capacity = first.kv_capacity;
+    let mut max_num_seqs = first.max_num_seqs;
     for (dp_rank, info) in infos.iter().enumerate().skip(1) {
         servable_len = match (servable_len, info.servable_len) {
             (Some(cur), Some(next)) => Some(cur.min(next)),
@@ -301,10 +328,15 @@ fn merge_engine_infos(infos: &[EngineInfo]) -> Result<EngineInfo> {
             }
             (None, _) | (_, None) => None,
         };
+        max_num_seqs = match (max_num_seqs, info.max_num_seqs) {
+            (Some(cur), Some(next)) => Some(cur.min(next)),
+            (None, _) | (_, None) => None,
+        };
     }
     Ok(EngineInfo {
         servable_len,
         kv_capacity,
+        max_num_seqs,
     })
 }
 
@@ -328,10 +360,13 @@ fn merge_replica_engines(replicas: Vec<Engine>) -> Result<Engine> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_replica_launch(
-    max_batch: usize,
+    decode_width: usize,
+    max_resident: usize,
+    max_model_len: Option<usize>,
     max_prefill_tokens: usize,
-    tensor_parallel: bool,
+    tp_world_size: usize,
     enable_cuda_graph: bool,
     decode_overlap: Qwen35DecodeOverlap,
     gdn_backend: Qwen35GdnBackend,
@@ -339,16 +374,18 @@ fn validate_replica_launch(
     step_policy: StepPolicy,
 ) -> Result<usize> {
     check_launch(
-        max_batch,
+        decode_width,
+        max_resident,
+        max_model_len,
         max_prefill_tokens,
-        tensor_parallel,
+        tp_world_size,
         decode_overlap,
         step_policy,
     )?;
     let prefix_snapshot_bytes = prefix_cache_mib
         .checked_mul(1024 * 1024)
         .ok_or_else(|| anyhow!("Qwen3.5 prefix-cache MiB budget overflows usize"))?;
-    if tensor_parallel {
+    if tp_world_size > 1 {
         anyhow::ensure!(
             gdn_backend == Qwen35GdnBackend::Triton,
             "Qwen3.5 flashinfer-candidate requires TP world_size=1"
@@ -370,9 +407,11 @@ pub fn launch_with_options(
 ) -> Result<Engine> {
     let replica_ordinals = options.replica_device_ordinals()?;
     validate_replica_launch(
-        options.max_batch,
+        options.decode_width,
+        options.max_resident,
+        options.max_model_len,
         options.max_prefill_tokens,
-        options.tp_size > 1,
+        options.tp_size,
         options.cuda_graph,
         decode_overlap,
         options.gdn_backend,
@@ -395,7 +434,9 @@ pub fn launch_with_options(
                 ep_backend: EpBackend::Nccl,
                 seed: 42,
             },
-            options.max_batch,
+            options.decode_width,
+            options.max_resident,
+            options.max_model_len,
             options.max_prefill_tokens,
             decode_overlap,
             options.gdn_backend,
@@ -421,7 +462,9 @@ pub fn launch_with_options(
                 ep_backend: EpBackend::Nccl,
                 seed: 42,
             },
-            options.max_batch,
+            options.decode_width,
+            options.max_resident,
+            options.max_model_len,
             options.max_prefill_tokens,
             decode_overlap,
             options.gdn_backend,
@@ -446,16 +489,21 @@ pub fn launch_with_options(
 /// Launch rules every caller meets. The CLI checks them before anything loads,
 /// and the launch checks them again for callers that skip the CLI.
 pub(crate) fn check_launch(
-    max_batch: usize,
+    decode_width: usize,
+    max_resident: usize,
+    max_model_len: Option<usize>,
     max_prefill_tokens: usize,
-    tensor_parallel: bool,
+    tp_world_size: usize,
     decode_overlap: Qwen35DecodeOverlap,
     step_policy: StepPolicy,
 ) -> Result<()> {
-    anyhow::ensure!(
-        (1..=MAX_DECODE_BATCH).contains(&max_batch),
-        "Qwen3.5 --max-batch must be in 1..={MAX_DECODE_BATCH}, got {max_batch}"
-    );
+    ServingCapacity::validate_request(decode_width, max_resident, tp_world_size)?;
+    if let Some(max_model_len) = max_model_len {
+        anyhow::ensure!(
+            max_model_len > 0,
+            "Qwen3.5 --max-model-len must be at least 1, got {max_model_len}"
+        );
+    }
     anyhow::ensure!(
         max_prefill_tokens > 0,
         "Qwen3.5 --max-prefill-tokens must be at least 1, got {max_prefill_tokens}"
@@ -486,11 +534,11 @@ pub(crate) fn check_launch(
     }
     if decode_overlap == Qwen35DecodeOverlap::SharedSm {
         anyhow::ensure!(
-            max_batch <= MAX_SHARED_SM_DECODE_BATCH,
-            "Qwen3.5 --decode-overlap=stream requires --max-batch <= {MAX_SHARED_SM_DECODE_BATCH}, got {max_batch}; larger decode buckets still fall back to the prefill GEMM handle"
+            decode_width <= MAX_SHARED_SM_DECODE_BATCH,
+            "Qwen3.5 --decode-overlap=stream requires --decode-width <= {MAX_SHARED_SM_DECODE_BATCH}, got {decode_width}; larger decode buckets still fall back to the prefill GEMM handle"
         );
     }
-    if tensor_parallel {
+    if tp_world_size > 1 {
         anyhow::ensure!(
             decode_overlap == Qwen35DecodeOverlap::Off,
             "Qwen3.5 --decode-overlap is single-GPU only; tensor parallelism has no prefill/decode overlap"
@@ -502,7 +550,8 @@ pub(crate) fn check_launch(
 pub fn start_engine_with_capacity_and_overlap(
     model_path: &Path,
     options: EngineLoadOptions,
-    max_batch: usize,
+    decode_width: usize,
+    max_resident: usize,
     max_prefill_tokens: usize,
     decode_overlap: Qwen35DecodeOverlap,
     prefix_cache_mib: usize,
@@ -510,7 +559,9 @@ pub fn start_engine_with_capacity_and_overlap(
     start_engine_with_backend(
         model_path,
         options,
-        max_batch,
+        decode_width,
+        max_resident,
+        None,
         max_prefill_tokens,
         decode_overlap,
         Qwen35GdnBackend::Triton,
@@ -520,10 +571,13 @@ pub fn start_engine_with_capacity_and_overlap(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_engine_with_backend(
     model_path: &Path,
     options: EngineLoadOptions,
-    max_batch: usize,
+    decode_width: usize,
+    max_resident: usize,
+    max_model_len: Option<usize>,
     max_prefill_tokens: usize,
     decode_overlap: Qwen35DecodeOverlap,
     gdn_backend: Qwen35GdnBackend,
@@ -537,18 +591,20 @@ fn start_engine_with_backend(
         seed,
         ..
     } = options;
-    let tensor_parallel = device_ordinals.len() > 1;
+    let tp_world_size = device_ordinals.len().max(1);
     let prefix_snapshot_bytes = validate_replica_launch(
-        max_batch,
+        decode_width,
+        max_resident,
+        max_model_len,
         max_prefill_tokens,
-        tensor_parallel,
+        tp_world_size,
         enable_cuda_graph,
         decode_overlap,
         gdn_backend,
         prefix_cache_mib,
         step_policy,
     )?;
-    if tensor_parallel {
+    if tp_world_size > 1 {
         let model_path = model_path
             .to_str()
             .ok_or_else(|| anyhow!("model path must be valid UTF-8"))?;
@@ -556,7 +612,9 @@ fn start_engine_with_backend(
             model_path,
             seed,
             &device_ordinals,
-            max_batch,
+            decode_width,
+            max_resident,
+            max_model_len,
             max_prefill_tokens,
             enable_cuda_graph,
             prefix_snapshot_bytes,
@@ -587,12 +645,13 @@ fn start_engine_with_backend(
             tensor_parallel: None,
             prefix_snapshot_bytes,
         },
-        max_batch,
+        decode_width,
+        max_resident,
+        max_model_len,
     )?;
     scheduler::start_with_capacity_and_overlap(
         model,
         seed,
-        max_batch,
         max_prefill_tokens,
         decode_overlap,
         step_policy,
@@ -634,6 +693,8 @@ mod tests {
                 seed: 42,
             },
             max_batch,
+            max_batch,
+            None,
             1_024,
             decode_overlap,
             Qwen35GdnBackend::Triton,
@@ -650,7 +711,9 @@ mod tests {
             tp_size: 0,
             dp_size: 1,
             cuda_graph: false,
-            max_batch: 1,
+            decode_width: 1,
+            max_resident: 1,
+            max_model_len: None,
             max_prefill_tokens: 1,
             gdn_backend: Qwen35GdnBackend::Triton,
             prefix_cache_mib: 0,
@@ -663,24 +726,24 @@ mod tests {
 
     #[test]
     fn launch_options_reject_zero_dp_size() {
-        let options = Qwen35LaunchOptions::new(0, 1, true, 4, 1_024, 0).with_dp_size(0);
+        let options = Qwen35LaunchOptions::new(0, 1, true, 4, 4, 1_024, 0).with_dp_size(0);
         let err = options.replica_device_ordinals().unwrap_err().to_string();
         assert!(err.contains("dp_size must be >= 1"), "{err}");
     }
 
     #[test]
     fn launch_options_reject_nonzero_device_ordinal_with_dp() {
-        let options = Qwen35LaunchOptions::new(3, 1, true, 4, 1_024, 0).with_dp_size(2);
+        let options = Qwen35LaunchOptions::new(3, 1, true, 4, 4, 1_024, 0).with_dp_size(2);
         let err = options.replica_device_ordinals().unwrap_err().to_string();
         assert!(err.contains("--device-ordinal"), "{err}");
     }
 
     #[test]
     fn launch_options_partition_tp_x_dp_devices() {
-        let single = Qwen35LaunchOptions::new(3, 1, true, 4, 1_024, 0);
+        let single = Qwen35LaunchOptions::new(3, 1, true, 4, 4, 1_024, 0);
         assert_eq!(single.replica_device_ordinals().unwrap(), vec![vec![3]]);
 
-        let dp8 = Qwen35LaunchOptions::new(0, 1, true, 4, 1_024, 0).with_dp_size(8);
+        let dp8 = Qwen35LaunchOptions::new(0, 1, true, 4, 4, 1_024, 0).with_dp_size(8);
         assert_eq!(
             dp8.replica_device_ordinals().unwrap(),
             vec![
@@ -695,7 +758,7 @@ mod tests {
             ]
         );
 
-        let tp2_dp4 = Qwen35LaunchOptions::new(0, 2, true, 4, 1_024, 0).with_dp_size(4);
+        let tp2_dp4 = Qwen35LaunchOptions::new(0, 2, true, 4, 4, 1_024, 0).with_dp_size(4);
         assert_eq!(
             tp2_dp4.replica_device_ordinals().unwrap(),
             vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7]]
@@ -704,11 +767,11 @@ mod tests {
 
     #[test]
     fn launch_options_reject_devices_past_triton_aot_table() {
-        let too_many = Qwen35LaunchOptions::new(0, 4, true, 4, 1_024, 0).with_dp_size(5);
+        let too_many = Qwen35LaunchOptions::new(0, 4, true, 4, 4, 1_024, 0).with_dp_size(5);
         let err = too_many.replica_device_ordinals().unwrap_err().to_string();
         assert!(err.contains("Triton AOT device table bound"), "{err}");
 
-        let single_oob = Qwen35LaunchOptions::new(16, 1, true, 4, 1_024, 0);
+        let single_oob = Qwen35LaunchOptions::new(16, 1, true, 4, 4, 1_024, 0);
         let err = single_oob
             .replica_device_ordinals()
             .unwrap_err()
@@ -725,6 +788,7 @@ mod tests {
                     total_blocks: 2048,
                     block_size: 16,
                 }),
+                max_num_seqs: Some(128),
             },
             EngineInfo {
                 servable_len: Some(16_384),
@@ -732,6 +796,7 @@ mod tests {
                     total_blocks: 1024,
                     block_size: 16,
                 }),
+                max_num_seqs: Some(64),
             },
         ])
         .expect("matching block sizes should merge");
@@ -739,6 +804,7 @@ mod tests {
         let kv = merged.kv_capacity.expect("merged kv capacity");
         assert_eq!(kv.total_blocks, 1024);
         assert_eq!(kv.block_size, 16);
+        assert_eq!(merged.max_num_seqs, Some(64));
 
         let err = merge_engine_infos(&[
             EngineInfo {
@@ -747,6 +813,7 @@ mod tests {
                     total_blocks: 1024,
                     block_size: 16,
                 }),
+                max_num_seqs: Some(64),
             },
             EngineInfo {
                 servable_len: Some(16_384),
@@ -754,6 +821,7 @@ mod tests {
                     total_blocks: 1024,
                     block_size: 32,
                 }),
+                max_num_seqs: Some(64),
             },
         ])
         .unwrap_err()
@@ -763,10 +831,10 @@ mod tests {
 
     #[test]
     fn launch_options_default_step_policy_is_fixed() {
-        let options = Qwen35LaunchOptions::new(0, 1, true, 4, 1_024, 0);
+        let options = Qwen35LaunchOptions::new(0, 1, true, 4, 4, 1_024, 0);
         assert_eq!(options.step_policy, StepPolicy::Fixed);
 
-        let tp_options = Qwen35LaunchOptions::new(0, 2, false, 4, 1_024, 0);
+        let tp_options = Qwen35LaunchOptions::new(0, 2, false, 4, 4, 1_024, 0);
         assert_eq!(tp_options.step_policy, StepPolicy::Fixed);
 
         let options = options.with_step_policy(StepPolicy::stall_bounded_ms(60));
@@ -784,6 +852,7 @@ mod tests {
                 ep_backend: EpBackend::Nccl,
                 seed: 42,
             },
+            1,
             1,
             1,
             Qwen35DecodeOverlap::SharedSm,
@@ -807,6 +876,7 @@ mod tests {
                 ep_backend: EpBackend::Nccl,
                 seed: 42,
             },
+            1,
             1,
             0,
             Qwen35DecodeOverlap::Off,
@@ -860,8 +930,10 @@ mod tests {
         for stall_ms in [12, 60] {
             check_launch(
                 1,
+                1,
+                None,
                 1_024,
-                false,
+                1,
                 Qwen35DecodeOverlap::Off,
                 StepPolicy::stall_bounded_ms(stall_ms),
             )

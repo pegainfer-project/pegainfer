@@ -100,7 +100,8 @@ async fn spawn_ready_server(
     dp_size: usize,
 ) -> Result<Qwen35DpServer> {
     let engine = tokio::task::spawn_blocking(move || {
-        let options = Qwen35LaunchOptions::new(0, tp_size, true, 8, 1_024, 0).with_dp_size(dp_size);
+        let options =
+            Qwen35LaunchOptions::new(0, tp_size, true, 8, 8, 1_024, 0).with_dp_size(dp_size);
         pegainfer_qwen35::launch_with_options(&engine_model_path, options, Qwen35DecodeOverlap::Off)
     })
     .await

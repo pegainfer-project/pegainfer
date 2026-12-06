@@ -1,3 +1,71 @@
+/// Decode cohort identifier: single-GPU dual-cohort alternates A/B; TP and single-cohort use A only.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(super) enum CohortId {
+    A = 0,
+    B = 1,
+}
+
+impl CohortId {
+    pub(super) const fn index(self) -> usize {
+        self as usize
+    }
+
+    pub(super) const fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+}
+
+/// Selects the target cohort on admission: fills A first so `c <= decode_width` stays on A only,
+/// spilling into B only once A is full.
+pub(super) fn assign_cohort(cohort_free: [usize; 2]) -> Option<CohortId> {
+    if cohort_free[CohortId::A.index()] > 0 {
+        Some(CohortId::A)
+    } else if cohort_free[CohortId::B.index()] > 0 {
+        Some(CohortId::B)
+    } else {
+        None
+    }
+}
+
+/// Selects which cohort decodes on this step and the next turn cursor:
+/// - Only A active: run A (`c <= 64` behavior unchanged);
+/// - Only B active: run B;
+/// - Both A and B active: strictly alternate (A -> B -> A -> B).
+pub(super) fn next_decode_cohort(
+    active_counts: [usize; 2],
+    next_turn: CohortId,
+) -> Option<(CohortId, CohortId)> {
+    let a = active_counts[CohortId::A.index()] > 0;
+    let b = active_counts[CohortId::B.index()] > 0;
+    match (a, b) {
+        (false, false) => None,
+        (true, false) => Some((CohortId::A, CohortId::A)),
+        (false, true) => Some((CohortId::B, CohortId::B)),
+        (true, true) => Some((next_turn, next_turn.other())),
+    }
+}
+
+/// Reports whether both cohorts' survivors can move into and decode together in A.
+///
+/// A pair split across A and B decodes one row per step, because the turn cursor
+/// alternates cohorts; packing the survivors into A lets one step advance both.
+/// Requiring a survivor in each cohort keeps this from firing on the ordinary
+/// single-cohort shape. Moving a B survivor needs a free A slot, and unfinished
+/// prefills already own their slots: the row count alone is not enough, because
+/// a drained decoder's slot can belong to a prompt that is still prefilling.
+pub(super) fn survivors_fit_one_cohort(
+    active_counts: [usize; 2],
+    cohort_free: [usize; 2],
+    decode_width: usize,
+) -> bool {
+    let a = active_counts[CohortId::A.index()];
+    let b = active_counts[CohortId::B.index()];
+    a > 0 && b > 0 && a + b <= decode_width && cohort_free[CohortId::A.index()] >= b
+}
+
 pub(super) struct AdmissionOutcome<T> {
     pub(super) pending: Vec<T>,
     pub(super) deferred: Vec<T>,
@@ -332,11 +400,14 @@ fn pack_fifo(prefilling: &[PrefillQueueState], budget: usize) -> Vec<usize> {
     prefill
 }
 
-/// Pack FIFO prompt slices into `budget`; decode rows do not consume it.
-/// A prompt crossing the budget resumes at the queue front on the next step.
+/// Pack FIFO prompt slices into `budget` and at most `max_prefill_reqs` prompts
+/// (bounded by the decode `SampleScratch` width); decode rows do not consume
+/// `budget`. A prompt crossing the budget resumes at the queue front, and a
+/// prompt beyond the count cap waits in the same place for the next step.
 pub(super) fn plan_step(
     active_decodes: usize,
     budget: usize,
+    max_prefill_reqs: usize,
     prefilling: &[PrefillQueueState],
     policy: StepPolicy,
 ) -> StepPlan {
@@ -344,7 +415,12 @@ pub(super) fn plan_step(
         budget > 0,
         "Qwen3.5 scheduler requires a positive prefill budget"
     );
-    let prefill = plan_prefill_rows(active_decodes, prefilling, budget, policy);
+    assert!(
+        max_prefill_reqs > 0,
+        "Qwen3.5 scheduler requires a positive prompt slot count"
+    );
+    let mut prefill = plan_prefill_rows(active_decodes, prefilling, budget, policy);
+    prefill.truncate(max_prefill_reqs);
     StepPlan {
         decode: active_decodes > 0,
         prefill,
@@ -584,6 +660,7 @@ mod tests {
         let plan = plan_step(
             1,
             crate::DEFAULT_MAX_PREFILL_TOKENS,
+            64,
             &four_standard_prompts(),
             StepPolicy::Fixed,
         );
@@ -598,6 +675,7 @@ mod tests {
         let plan = plan_step(
             1,
             PACK_BUDGET,
+            64,
             &prompts(&[300, 700, 900, 1500]),
             StepPolicy::Fixed,
         );
@@ -607,7 +685,7 @@ mod tests {
 
     #[test]
     fn plan_slices_the_prompt_that_crosses_the_budget() {
-        let plan = plan_step(1, PACK_BUDGET, &prompts(&[6000]), StepPolicy::Fixed);
+        let plan = plan_step(1, PACK_BUDGET, 64, &prompts(&[6000]), StepPolicy::Fixed);
         assert_eq!(plan.prefill, vec![PACK_BUDGET]);
     }
 
@@ -616,6 +694,7 @@ mod tests {
         let plan = plan_step(
             1,
             PACK_BUDGET,
+            64,
             &prompts(&[2000, 3000, 1]),
             StepPolicy::Fixed,
         );
@@ -626,7 +705,13 @@ mod tests {
     fn plan_resumes_the_sliced_tail_before_the_next_prompt() {
         // The 6000-token prompt was sliced at 4096; its tail is now the front
         // of the queue and must be finished before the next prompt moves.
-        let plan = plan_step(1, PACK_BUDGET, &prompts(&[1904, 1024]), StepPolicy::Fixed);
+        let plan = plan_step(
+            1,
+            PACK_BUDGET,
+            64,
+            &prompts(&[1904, 1024]),
+            StepPolicy::Fixed,
+        );
         assert_eq!(plan.prefill, vec![1904, 1024]);
     }
 
@@ -635,6 +720,7 @@ mod tests {
         let plan = plan_step(
             1,
             usize::MAX,
+            64,
             &prompts(&[STANDARD_PROMPT_CHUNK, STANDARD_PROMPT_CHUNK, 7]),
             StepPolicy::Fixed,
         );
@@ -645,10 +731,18 @@ mod tests {
     }
 
     #[test]
+    fn plan_caps_prompt_count_to_decode_width() {
+        let queue = prompts(&vec![1; 128]);
+        let plan = plan_step(1, 1024, 64, &queue, StepPolicy::Fixed);
+        assert_eq!(plan.prefill.len(), 64);
+    }
+
+    #[test]
     fn plan_never_widens_a_smaller_budget() {
         let plan = plan_step(
             1,
             512,
+            64,
             &prompts(&[STANDARD_PROMPT_CHUNK; 4]),
             StepPolicy::Fixed,
         );
@@ -660,6 +754,7 @@ mod tests {
         let plan = plan_step(
             1,
             crate::DEFAULT_MAX_PREFILL_TOKENS,
+            64,
             &prompts(&[0, STANDARD_PROMPT_CHUNK]),
             StepPolicy::Fixed,
         );
@@ -673,6 +768,7 @@ mod tests {
         let plan = plan_step(
             0,
             crate::DEFAULT_MAX_PREFILL_TOKENS,
+            64,
             &prompts(&[700]),
             StepPolicy::Fixed,
         );
@@ -683,7 +779,13 @@ mod tests {
 
     #[test]
     fn plan_is_decode_only_without_prompt_work() {
-        let plan = plan_step(1, crate::DEFAULT_MAX_PREFILL_TOKENS, &[], StepPolicy::Fixed);
+        let plan = plan_step(
+            1,
+            crate::DEFAULT_MAX_PREFILL_TOKENS,
+            64,
+            &[],
+            StepPolicy::Fixed,
+        );
         assert!(plan.decode);
         assert!(plan.prefill.is_empty());
         assert!(!plan.is_empty());
@@ -691,14 +793,20 @@ mod tests {
 
     #[test]
     fn plan_is_empty_without_prompt_or_decode_work() {
-        let plan = plan_step(0, crate::DEFAULT_MAX_PREFILL_TOKENS, &[], StepPolicy::Fixed);
+        let plan = plan_step(
+            0,
+            crate::DEFAULT_MAX_PREFILL_TOKENS,
+            64,
+            &[],
+            StepPolicy::Fixed,
+        );
         assert!(plan.is_empty());
     }
 
     #[test]
     #[should_panic(expected = "positive prefill budget")]
     fn plan_rejects_a_zero_budget() {
-        plan_step(1, 0, &[], StepPolicy::Fixed);
+        plan_step(1, 0, 64, &[], StepPolicy::Fixed);
     }
 
     #[test]
@@ -804,21 +912,21 @@ mod tests {
         assert!(plan_prefill_rows(0, &prompts(&[1_024]), 0, policy).is_empty());
         assert!(plan_prefill_rows(3, &prompts(&[1_024]), 0, policy).is_empty());
         assert!(plan_prefill_rows(0, &prompts(&[1_024]), 0, StepPolicy::Fixed).is_empty());
-        assert!(plan_step(0, 1_024, &[], policy).is_empty());
+        assert!(plan_step(0, 1_024, 64, &[], policy).is_empty());
     }
 
     #[test]
     fn stall_bounded_plan_step_sets_decode_and_prefill_flags() {
         let policy = StepPolicy::stall_bounded_ms(60);
-        let pure = plan_step(0, 2_048, &prompts(&[3_000]), policy);
+        let pure = plan_step(0, 2_048, 64, &prompts(&[3_000]), policy);
         assert!(!pure.decode);
         assert_eq!(pure.prefill, vec![2_048]);
 
-        let mixed = plan_step(2, 4_096, &prompts(&[1_024]), policy);
+        let mixed = plan_step(2, 4_096, 64, &prompts(&[1_024]), policy);
         assert!(mixed.decode);
         assert_eq!(mixed.prefill, vec![512]);
 
-        let decode_only = plan_step(4, 1_024, &[], policy);
+        let decode_only = plan_step(4, 1_024, 64, &[], policy);
         assert!(decode_only.decode);
         assert!(decode_only.prefill.is_empty());
     }
@@ -826,7 +934,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "positive prefill budget")]
     fn stall_bounded_plan_step_rejects_a_zero_budget() {
-        plan_step(1, 0, &prompts(&[1_024]), StepPolicy::stall_bounded_ms(60));
+        plan_step(
+            1,
+            0,
+            64,
+            &prompts(&[1_024]),
+            StepPolicy::stall_bounded_ms(60),
+        );
     }
 
     #[test]
@@ -977,7 +1091,7 @@ mod tests {
     fn short_prompt_burst_packs_within_per_prompt_stall_budget() {
         let model = StepCostModel::H20_QWEN35_4B;
         let queue = prompts(&[16; 31]);
-        let plan = plan_step(1, 4_096, &queue, StepPolicy::stall_bounded_ms(50));
+        let plan = plan_step(1, 4_096, 64, &queue, StepPolicy::stall_bounded_ms(50));
         assert_eq!(
             plan.prefill.len(),
             7,
@@ -1107,6 +1221,81 @@ mod tests {
         };
         let rows = plan_prefill_rows(64, &prompts(&[1_024]), 4_096, policy);
         assert_eq!(rows, vec![1]);
+    }
+
+    #[test]
+    fn cohort_assignment_fills_a_before_spilling_to_b() {
+        assert_eq!(assign_cohort([64, 64]), Some(CohortId::A));
+        assert_eq!(assign_cohort([1, 64]), Some(CohortId::A));
+        assert_eq!(assign_cohort([0, 64]), Some(CohortId::B));
+        assert_eq!(assign_cohort([0, 1]), Some(CohortId::B));
+        assert_eq!(assign_cohort([0, 0]), None);
+    }
+
+    #[test]
+    fn decode_cohort_selection_stays_on_a_under_64_and_alternates_above_64() {
+        assert_eq!(next_decode_cohort([0, 0], CohortId::A), None);
+        assert_eq!(
+            next_decode_cohort([64, 0], CohortId::A),
+            Some((CohortId::A, CohortId::A))
+        );
+        assert_eq!(
+            next_decode_cohort([32, 0], CohortId::B),
+            Some((CohortId::A, CohortId::A))
+        );
+        assert_eq!(
+            next_decode_cohort([0, 12], CohortId::A),
+            Some((CohortId::B, CohortId::B))
+        );
+        let (first, turn1) = next_decode_cohort([64, 32], CohortId::A).unwrap();
+        let (second, turn2) = next_decode_cohort([64, 32], turn1).unwrap();
+        let (third, turn3) = next_decode_cohort([64, 32], turn2).unwrap();
+        assert_eq!(
+            (first, second, third),
+            (CohortId::A, CohortId::B, CohortId::A)
+        );
+        assert_eq!(turn3, CohortId::B);
+    }
+
+    #[test]
+    fn survivors_pack_into_one_cohort_only_when_both_hold_rows_and_they_fit() {
+        assert!(survivors_fit_one_cohort([1, 1], [63, 63], 64));
+        assert!(survivors_fit_one_cohort([32, 32], [63, 63], 64));
+        assert!(survivors_fit_one_cohort([63, 1], [63, 63], 64));
+        assert!(!survivors_fit_one_cohort([33, 32], [63, 63], 64));
+        assert!(!survivors_fit_one_cohort([2, 0], [63, 63], 64));
+        assert!(!survivors_fit_one_cohort([0, 2], [63, 63], 64));
+        assert!(!survivors_fit_one_cohort([0, 0], [63, 63], 64));
+    }
+
+    #[test]
+    fn survivors_do_not_pack_into_slots_held_by_unfinished_prefills() {
+        // Width 2, one decoder in each cohort: the row count fits, but A's
+        // second slot belongs to a replacement prompt still prefilling.
+        assert!(!survivors_fit_one_cohort([1, 1], [0, 1], 2));
+        assert!(survivors_fit_one_cohort([1, 1], [1, 1], 2));
+        // A prefill in B does not block moving B's survivor into A.
+        assert!(survivors_fit_one_cohort([1, 1], [1, 0], 2));
+    }
+
+    #[test]
+    fn admission_admits_128_resident_requests_and_defers_129th() {
+        let pending: Vec<Pending> = (0..129).map(|i| pending_with_max(i, 16, 16)).collect();
+        let outcome = admit_pending_requests(
+            pending,
+            &[],
+            128,
+            16,
+            10_000,
+            10_000,
+            262_144,
+            |req| req.prompt_len,
+            |req| req.max_tokens,
+            |_| 0,
+        );
+        assert_eq!(outcome.pending.len(), 128);
+        assert_eq!(ids(&outcome.deferred), vec![128]);
+        assert!(outcome.rejected.is_empty());
     }
 
     #[test]
@@ -1347,7 +1536,13 @@ mod tests {
         assert!(outcome.pending.is_empty());
         assert_eq!(ids(&outcome.deferred), vec![1]);
         assert!(outcome.rejected.is_empty());
-        let plan = plan_step(1, crate::DEFAULT_MAX_PREFILL_TOKENS, &[], StepPolicy::Fixed);
+        let plan = plan_step(
+            1,
+            crate::DEFAULT_MAX_PREFILL_TOKENS,
+            64,
+            &[],
+            StepPolicy::Fixed,
+        );
         assert!(
             plan.decode && plan.prefill.is_empty(),
             "active requests keep decoding when pending requests are all deferred"
