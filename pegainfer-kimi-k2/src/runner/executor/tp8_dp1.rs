@@ -206,7 +206,7 @@ impl Drop for Tp8Dp1ForwardExecutor {
 
 /// Why the TP8 path cannot serve `row`, if it cannot. Each rank holds a vocab shard, so it can
 /// neither sample the global distribution nor compute a global logprob.
-pub(in crate::runner) fn tp8_row_refusal(row: &KimiRowOptions) -> Option<&'static str> {
+fn tp8_row_refusal(row: &KimiRowOptions) -> Option<&'static str> {
     if !row.sampling.is_greedy() {
         Some("Kimi TP8 path does not support sampling yet; use TP1/DP8 or temperature=0")
     } else if row.logprobs.is_some() {

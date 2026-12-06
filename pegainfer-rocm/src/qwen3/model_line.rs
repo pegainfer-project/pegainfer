@@ -6,6 +6,7 @@ use pegainfer_frontend::engine::Engine;
 use pegainfer_frontend::engine::EngineInfo;
 use pegainfer_frontend::engine::KvCapacity;
 use pegainfer_frontend::engine::LaunchedEngine;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::spawn_scheduler;
 use pegainfer_frontend::model_line::CliError;
 use pegainfer_frontend::model_line::LaunchContext;
@@ -40,15 +41,6 @@ impl ModelLine for RocmQwen3Line {
     }
     fn consumed_shared_args(&self) -> &'static [&'static str] {
         &["device_ordinal", "tp_size", "cuda_graph", "no_prefix_cache"]
-    }
-    fn serve_plan(
-        &self,
-        _ctx: &LaunchContext<'_>,
-    ) -> Result<pegainfer_frontend::model_line::ServePlan, CliError> {
-        Ok(pegainfer_frontend::model_line::ServePlan {
-            extend_router: Some(pegainfer_frontend::vllm::greedy_text_routes),
-            ..Default::default()
-        })
     }
     fn validate(
         &self,
@@ -94,6 +86,10 @@ impl ModelLine for RocmQwen3Line {
                     block_size: 1,
                 }),
                 servable_len: Some(o.max_context as u32),
+                features: RequestFeatures {
+                    request_stop_ids: true,
+                    ..RequestFeatures::default()
+                },
             },
             lora: None,
         }

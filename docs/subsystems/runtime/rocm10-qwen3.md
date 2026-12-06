@@ -19,7 +19,7 @@ Last touched: 2026-11-19
 | Other targets | gfx1100 cross-compiles but lacks hardware qualification; gfx1101/1102/1200 are accepted compiler targets without project qualification |
 | Unsupported | HIP Graph, TP/RCCL, random sampling, logprobs/prompt scoring, prefix cache, paged KV, offload/P-D, LoRA, speculative decoding, quantization, and other model families |
 
-This backend always runs eager. If the shared `cuda_graph=true` default is present, startup explicitly logs that it is ignored; explicitly requesting `--cuda-graph=true` rejects startup. Prefix caching is always disabled, and supplying `--no-prefix-cache` logs that the flag is redundant. Unsupported HTTP sampling, scoring, and transfer parameters receive an explanatory 400 before an SSE stream opens. The scheduler separately validates requests submitted outside HTTP.
+This backend always runs eager. If the shared `cuda_graph=true` default is present, startup explicitly logs that it is ignored; explicitly requesting `--cuda-graph=true` rejects startup. Prefix caching is always disabled, and supplying `--no-prefix-cache` logs that the flag is redundant. Unsupported sampling, logprobs, and KV transfer requests are refused at the frontend bridge via `EngineInfo.features` with an explanatory 400. The scheduler separately validates LoRA, empty prompt / `max_tokens=0`, out-of-vocab tokens, and context length.
 
 ## Public SDK and build entry point
 
@@ -78,7 +78,7 @@ The CPU checks need the SDK but no GPU, and should be run for any change to the 
 PEGAINFER_ROCM_ARCH=gfx1201 bash scripts/amd/check_ci.sh
 ```
 
-This builds the server and all relevant test targets, runs CPU tests, and explicitly lints the ROCm packages and test targets. CPU coverage includes the HTTP contract's parameter types, greedy epsilon/top-k boundaries, body forwarding and fallback routes; scheduler admission, chunk budgets, slot reuse, cancellation before/during forward, and fatal errors; and ABI shape overflow checks. Scheduler tests drive the production scheduler and ledger through a test executor to inject deterministic failures. They do not establish GPU numerical correctness.
+This builds the server and all relevant test targets, runs CPU tests, and explicitly lints the ROCm packages and test targets. CPU coverage includes scheduler admission, chunk budgets, slot reuse, cancellation before/during forward, and fatal errors; ABI shape overflow checks; and the frontend bridge feature-enforcement suite (greedy epsilon/top-k boundaries, logprobs, and KV transfer). Scheduler tests drive the production scheduler and ledger through a test executor to inject deterministic failures. They do not establish GPU numerical correctness.
 
 The GPU gates are manual, using an already selected GPU, the server built above, and the model snapshots:
 

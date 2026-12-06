@@ -18,6 +18,7 @@ use pegainfer_frontend::engine::FinishReason;
 use pegainfer_frontend::engine::LiveScheduler;
 use pegainfer_frontend::engine::PrefixCacheCounters;
 use pegainfer_frontend::engine::QueuedRequest;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::RequestId;
 use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
@@ -1515,6 +1516,7 @@ async fn serve_schedulers_as(
         info: EngineInfo {
             kv_capacity: None,
             servable_len: None,
+            features: RequestFeatures::ALL,
         },
         lora: None,
     };
@@ -2014,6 +2016,8 @@ async fn simulated_frontend_metadata_contract_is_executable() -> Result<()> {
     Ok(())
 }
 
+#[path = "frontend_e2e/features.rs"]
+mod features;
 #[path = "frontend_e2e/logprobs.rs"]
 mod logprobs;
 

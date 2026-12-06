@@ -55,6 +55,7 @@ use crate::engine::FinishReason;
 use crate::engine::KvCapacity;
 use crate::engine::Request;
 use crate::engine::RequestControl;
+use crate::engine::RequestFeatures;
 use crate::engine::RequestId;
 use crate::engine::RequestUpdate;
 use crate::engine::RetireGuard;
@@ -65,6 +66,7 @@ use crate::engine::Terminal;
 use crate::vllm::admission::Admission;
 use crate::vllm::history::GENERATION_PROMPT_TOKENS;
 use crate::vllm::history::HISTORY_MARKS;
+use crate::vllm::wire::ModelEosInfo;
 use crate::vllm::wire::convert_finish_reason;
 use crate::vllm::wire::convert_sampling;
 use crate::vllm::wire::convert_stop_policy;
@@ -73,6 +75,7 @@ use crate::vllm::wire::requested_logprobs;
 use crate::vllm::wire::requested_prompt_logprobs;
 use crate::vllm::wire::to_wire_position_logprobs;
 use crate::vllm::wire::to_wire_prompt_logprobs;
+use crate::vllm::wire::unsupported_engine_features;
 
 const OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -81,6 +84,8 @@ pub(crate) struct SteppedEngineBridge {
     pub(crate) output_address: String,
     pub(crate) scheduler: SchedulerHandle,
     pub(crate) kv_capacity: Option<KvCapacity>,
+    pub(crate) features: RequestFeatures,
+    pub(crate) model_eos: Option<Arc<ModelEosInfo>>,
     pub(crate) max_model_len: u32,
     pub(crate) engine_index: u32,
     pub(crate) data_parallel_size: u32,
@@ -369,6 +374,21 @@ impl SteppedEngineBridge {
             );
         }
 
+        if let Some(unsupported) = unsupported_engine_features(
+            &sampling_params,
+            &params,
+            self.features,
+            self.model_eos.as_deref(),
+        ) {
+            warn!("request {request_id} rejected: {unsupported}");
+            return send_refusal(
+                self.engine_index,
+                output_tx,
+                request_id,
+                Some(rejection(unsupported)),
+            );
+        }
+
         let lora_adapter = match lora_adapter_from_sampling_params(&sampling_params) {
             Ok(adapter) => adapter,
             Err(error) => {
@@ -388,7 +408,9 @@ impl SteppedEngineBridge {
                 .as_ref()
                 .and_then(|args| args.get(key))
         };
-        let kv_transfer_params = extra_arg("kv_transfer_params").cloned();
+        let kv_transfer_params = extra_arg("kv_transfer_params")
+            .filter(|value| !value.is_null())
+            .cloned();
         // The chat layer measured the generation prompt's token count at the
         // tail of a prompt only it saw as text; a count the prompt cannot hold
         // is no boundary.
@@ -764,6 +786,8 @@ mod tests {
             output_address: String::new(),
             scheduler,
             kv_capacity: None,
+            features: RequestFeatures::ALL,
+            model_eos: Some(Arc::new(ModelEosInfo::default())),
             max_model_len: 128,
             engine_index: 0,
             data_parallel_size: 1,
