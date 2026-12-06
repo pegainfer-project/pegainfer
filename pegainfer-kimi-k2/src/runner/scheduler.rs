@@ -1257,4 +1257,134 @@ mod tests {
         assert!(occupied.kv_used_blocks > baseline);
         assert!(occupied.kv_used_blocks <= occupied.kv_total_blocks);
     }
+
+    #[test]
+    fn oversized_requests_and_page_boundaries_are_rejected_before_forward() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        // 4 pages total: 1 padding block leaves 3 usable blocks (48 lifetime tokens).
+        let executor = TestExecutor::new(Arc::clone(&calls));
+        let scheduler = test_scheduler(executor, BlockPool::new(16, 4).expect("tiny pool"), vec![]);
+        let mut harness = Harness::spawn(scheduler);
+
+        // Per-request context ceiling: prompt (2) + max_tokens (8192) - 1 = 8193 > 8192.
+        let (_c1, over_ctx) = harness.submit(request(
+            vec![11, 22],
+            crate::runner::worker::KIMI_MAX_REQUEST_TOKENS,
+            StopPolicy::default(),
+        ));
+        let over_ctx = harness.collect(over_ctx);
+        assert!(over_ctx.tokens.is_empty());
+        assert!(matches!(
+            over_ctx.terminal,
+            Terminal::Rejected {
+                reason: RejectReason::ContextLength { .. },
+                ..
+            }
+        ));
+
+        // Page boundary: 48-token prompt + 1 output = 49 lifetime tokens = ceil(49/16) = 4 > 3 blocks.
+        let (_c2, over_pool) = harness.submit(request((0..48).collect(), 1, StopPolicy::default()));
+        let over_pool = harness.collect(over_pool);
+        assert!(over_pool.tokens.is_empty());
+        assert!(matches!(
+            over_pool.terminal,
+            Terminal::Rejected {
+                reason: RejectReason::KvBudget {
+                    prompt_tokens: 48,
+                    worst_case_tokens: 48,
+                },
+                ..
+            }
+        ));
+        assert!(
+            calls.lock().expect("calls").is_empty(),
+            "rejected oversized requests must not reach the executor"
+        );
+
+        // One token shorter fits exactly: 47-token prompt + 1 output = 48 tokens = 3 blocks.
+        let (_c3, exact_fit) = harness.submit(request((0..47).collect(), 1, StopPolicy::default()));
+        let exact_fit = harness.collect(exact_fit);
+        assert_eq!(exact_fit.tokens, vec![1]);
+        assert!(matches!(
+            exact_fit.terminal,
+            Terminal::Finished {
+                reason: FinishReason::Length,
+                completion_tokens: 1,
+                ..
+            }
+        ));
+        harness.shutdown();
+    }
+
+    #[test]
+    fn full_pool_defers_until_active_request_finishes_and_releases_budget() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(DecodeGate::default());
+        let executor = TestExecutor::new(Arc::clone(&calls))
+            .with_gate(Arc::clone(&gate))
+            .with_prefill_next(7)
+            .with_decode_next(8);
+        // 5 pages total: 1 padding block leaves 4 usable blocks.
+        let pool = BlockPool::new(16, 5).expect("tiny pool");
+        let baseline = (pool.total_blocks() - pool.available_blocks()) as u64;
+        let scheduler = test_scheduler(executor, pool, vec![]);
+        let mut harness = Harness::spawn(scheduler);
+
+        // Request A: 33 prompt + 4 output = 37 lifetime tokens -> ceil(37/16) = 3 blocks.
+        let (_a_control, a) =
+            harness.submit(request((100..133).collect(), 4, StopPolicy::default()));
+        wait_until(|| decode_call_count(&calls) >= 1);
+
+        // Request B: 17 prompt + 1 output = 18 lifetime tokens -> ceil(18/16) = 2 blocks.
+        // Only 1 budget block remains while A is active, so B must wait rather than
+        // being rejected or over-admitted. Advance two decode steps so step 1 drains
+        // B into `pending`, defers it, and publishes `num_waiting_reqs == 1` while A
+        // still holds its lifetime reservation on step 2.
+        let (_b_control, b) =
+            harness.submit(request((200..217).collect(), 1, StopPolicy::default()));
+        gate.allow(2);
+        wait_until(|| {
+            decode_call_count(&calls) >= 3 && harness.live.handle.metrics().num_waiting_reqs == 1
+        });
+        assert!(
+            !calls
+                .lock()
+                .expect("calls")
+                .iter()
+                .any(|call| matches!(call, ForwardCall::Prefill { input_ids, .. } if input_ids.first() == Some(&200))),
+            "B must stay deferred while A holds its lifetime KV budget"
+        );
+
+        // Letting A finish releases its KV reservation so B is admitted and completes.
+        gate.release();
+        let a = harness.collect(a);
+        assert_eq!(a.tokens, vec![7, 8, 8, 8]);
+        assert!(matches!(
+            a.terminal,
+            Terminal::Finished {
+                reason: FinishReason::Length,
+                completion_tokens: 4,
+                ..
+            }
+        ));
+
+        let b = harness.collect(b);
+        assert_eq!(b.tokens, vec![7]);
+        assert!(matches!(
+            b.terminal,
+            Terminal::Finished {
+                reason: FinishReason::Length,
+                completion_tokens: 1,
+                ..
+            }
+        ));
+
+        wait_until(|| {
+            let metrics = harness.live.handle.metrics();
+            metrics.num_running_reqs == 0
+                && metrics.num_waiting_reqs == 0
+                && metrics.kv_used_blocks == baseline
+        });
+        harness.shutdown();
+    }
 }

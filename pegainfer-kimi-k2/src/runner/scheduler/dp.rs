@@ -1180,6 +1180,7 @@ mod tests {
     use anyhow::anyhow;
     use pegainfer_frontend::engine::EnginePhase;
     use pegainfer_frontend::engine::LiveScheduler;
+    use pegainfer_frontend::engine::RejectReason;
     use pegainfer_frontend::engine::RequestControl;
     use pegainfer_frontend::engine::RequestUpdate;
     use pegainfer_frontend::engine::StepReceiver;
@@ -1630,8 +1631,12 @@ mod tests {
     #[test]
     fn poisoned_rank_fails_the_open_request_without_hanging() {
         let calls = Arc::new(Mutex::new(Vec::new()));
+        // Keep rank 0 blocked inside forward_decode_batch while rank 1 returns
+        // an error immediately. If recv_all_results waited in rank order, this
+        // test would deadlock before Terminal::Failed or driver exit.
+        let rank0_block = Arc::new(DecodeGate::default());
         let executors: Vec<Box<dyn ForwardExecutor + Send>> = vec![
-            Box::new(TestExecutor::new(0, Arc::clone(&calls))),
+            Box::new(TestExecutor::new(0, Arc::clone(&calls)).with_gate(Arc::clone(&rank0_block))),
             Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_decode_failure()),
         ];
         let pools = vec![test_pool(), test_pool()];
@@ -1643,12 +1648,163 @@ mod tests {
         let (_, terminal) = harness.collect(pending);
         match terminal {
             Terminal::Failed { message, .. } => assert!(
-                message.contains("injected decode failure"),
+                message.contains("injected decode failure on rank 1"),
                 "the write-off must carry the rank error: {message}"
             ),
             other => panic!("a poisoned rank must fail open requests, got {other:?}"),
         }
         assert_eq!(harness.live.health.phase(), EnginePhase::Failed);
+        // Driver thread must exit cleanly before rank 0 is ever unblocked.
+        harness.shutdown();
+        rank0_block.release();
+    }
+
+    #[test]
+    fn rank_kv_budget_reserves_remaining_lifetime_of_active_requests() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let executors: Vec<Box<dyn ForwardExecutor + Send>> =
+            vec![Box::new(TestExecutor::new(0, Arc::clone(&calls)))];
+        let pools = vec![test_pool()];
+        let mut coordinator =
+            DpCoordinator::new(executors, Vec::new(), 17, pools, DpLoadBalancer::new(1));
+        let baseline_available = coordinator.pools[0].available_blocks();
+        let baseline_budget = coordinator.rank_kv_budget(0);
+        assert_eq!(baseline_budget, baseline_available);
+
+        // prompt 16, max_tokens 100: peak lifetime draw is ceil(116/16) = 8 blocks.
+        let lifetime = (16usize + 100).div_ceil(16);
+        for completion in [1usize, 10, 16, 17, 99] {
+            let mut state = dummy_state(
+                &coordinator.pools[0],
+                16,
+                completion,
+                100,
+                completion as u32,
+            );
+            state.max_tokens = 100;
+            coordinator.ranks[0].slots[0] = Some(state);
+
+            let reserved = baseline_budget - coordinator.rank_kv_budget(0);
+            let held = baseline_available - coordinator.pools[0].available_blocks();
+            assert!(
+                reserved >= lifetime,
+                "completion={completion}: held {held} + future only covers \
+                 {reserved} of the {lifetime}-block lifetime"
+            );
+            assert!(
+                reserved <= lifetime + 2,
+                "completion={completion}: reserving {reserved} blocks for a \
+                 {lifetime}-block lifetime wastes the pool"
+            );
+            coordinator.ranks[0].slots[0] = None;
+        }
+        assert_eq!(coordinator.rank_kv_budget(0), baseline_budget);
+    }
+
+    #[test]
+    fn dp_rejects_oversized_and_defers_until_budget_releases() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(DecodeGate::default());
+        let executors: Vec<Box<dyn ForwardExecutor + Send>> = vec![Box::new(
+            TestExecutor::new(0, Arc::clone(&calls)).with_gate(Arc::clone(&gate)),
+        )];
+        // 5 pages total: 1 padding block leaves 4 usable blocks (64 lifetime tokens).
+        let pool = BlockPool::new(16, 5).expect("tiny dp pool");
+        let baseline = (pool.total_blocks() - pool.available_blocks()) as u64;
+        let coordinator = DpCoordinator::new(
+            executors,
+            Vec::new(),
+            19,
+            vec![pool],
+            DpLoadBalancer::new(1),
+        );
+        let mut harness = Harness::spawn(coordinator);
+
+        // Prompt-cap boundary: prompt > DEEPEP_MAX_DISPATCH_TOKENS (2048) rejected before forward.
+        let (_c_cap, over_cap) = harness.submit(request(
+            (0..=DEEPEP_MAX_DISPATCH_TOKENS).map(|i| i as u32).collect(),
+            1,
+        ));
+        let (cap_tokens, cap_term) = harness.collect(over_cap);
+        assert!(cap_tokens.is_empty());
+        assert!(matches!(
+            cap_term,
+            Terminal::Rejected {
+                reason: RejectReason::PrefillStepBudget {
+                    prompt_tokens: 2049,
+                    limit: DEEPEP_MAX_DISPATCH_TOKENS,
+                },
+                ..
+            }
+        ));
+
+        // Page boundary: 64-token prompt + 1 output = 65 tokens -> ceil(65/16) = 5 > 4 blocks.
+        let (_c_over, over) = harness.submit(request((0..64).collect(), 1));
+        let (tokens, terminal) = harness.collect(over);
+        assert!(tokens.is_empty());
+        assert!(matches!(
+            terminal,
+            Terminal::Rejected {
+                reason: RejectReason::KvBudget {
+                    prompt_tokens: 64,
+                    worst_case_tokens: 64,
+                },
+                ..
+            }
+        ));
+        assert!(
+            calls.lock().expect("calls").is_empty(),
+            "rejected DP request must not reach forward"
+        );
+
+        // Request A: 33 prompt + 4 output = 37 tokens -> ceil(37/16) = 3 of 4 blocks.
+        let (_a_control, a) = harness.submit(request((100..133).collect(), 4));
+        wait_until(|| decode_call_count(&calls) >= 1);
+
+        // Request B: 17 prompt + 1 output = 18 tokens -> ceil(18/16) = 2 blocks > 1 left.
+        // Advance two decode steps so step 1 drains B into `pending`, defers it, and
+        // publishes `num_waiting_reqs == 1` while A still holds its lifetime reservation.
+        let (_b_control, b) = harness.submit(request((200..217).collect(), 1));
+        gate.allow(2);
+        wait_until(|| {
+            decode_call_count(&calls) >= 3 && harness.live.handle.metrics().num_waiting_reqs == 1
+        });
+        assert!(
+            !calls
+                .lock()
+                .expect("calls")
+                .iter()
+                .any(|call| matches!(call, ForwardCall::Prefill { input_ids, .. } if input_ids.first() == Some(&200))),
+            "B must wait until A releases its DP lifetime reservation"
+        );
+
+        gate.release();
+        let (a_tokens, a_term) = harness.collect(a);
+        assert_eq!(a_tokens, vec![1, 2, 2, 2]);
+        assert!(matches!(
+            a_term,
+            Terminal::Finished {
+                reason: FinishReason::Length,
+                completion_tokens: 4,
+                ..
+            }
+        ));
+        let (b_tokens, b_term) = harness.collect(b);
+        assert_eq!(b_tokens, vec![1]);
+        assert!(matches!(
+            b_term,
+            Terminal::Finished {
+                reason: FinishReason::Length,
+                completion_tokens: 1,
+                ..
+            }
+        ));
+        wait_until(|| {
+            let metrics = harness.live.handle.metrics();
+            metrics.num_running_reqs == 0
+                && metrics.num_waiting_reqs == 0
+                && metrics.kv_used_blocks == baseline
+        });
         harness.shutdown();
     }
 

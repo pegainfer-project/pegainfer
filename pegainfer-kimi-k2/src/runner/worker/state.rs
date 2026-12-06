@@ -46,21 +46,30 @@ impl KimiRankThreadState {
         let device_ctx = self.ctx.as_device_context();
         let comm = Comm::from_rank(Arc::clone(&device_ctx.stream), rank, world_size, id)
             .map_err(|err| anyhow::anyhow!("Kimi rank {rank} NCCL init failed: {err:?}"))?;
-        // NCCL allocates its lazy ring/channel buffers on the first collective,
-        // not at communicator creation. Warm one element before the bring-up
-        // probes free VRAM, or the probe reports memory the first forward step
-        // would then claim.
-        let mut probe = device_ctx
-            .stream
-            .alloc_zeros::<half::bf16>(1)
-            .with_context(|| format!("Kimi rank {rank} allocate NCCL warm-up probe"))?;
-        comm.all_reduce_in_place(&mut probe, &ReduceOp::Sum)
-            .map_err(|err| {
-                anyhow::anyhow!("Kimi rank {rank} NCCL warm-up all-reduce failed: {err:?}")
-            })?;
-        device_ctx
-            .sync()
-            .with_context(|| format!("Kimi rank {rank} sync after NCCL warm-up"))?;
+        if self.enable_cuda_graph {
+            // Warm every TP8 decode bucket's all_reduce and reduce_scatter before
+            // the bring-up free-VRAM probe and before any CUDA Graph capture:
+            // NCCL >= 2.22 allocates ring buffers and connects P2P channels lazily
+            // per collective/size-selected algorithm.
+            warmup_tp_nccl_collectives(&device_ctx, &comm, world_size)
+                .with_context(|| format!("Kimi rank {rank} TP NCCL graph warmup"))?;
+        } else {
+            // NCCL allocates its lazy ring/channel buffers on the first collective,
+            // not at communicator creation. Warm one element before the bring-up
+            // probes free VRAM, or the probe reports memory the first forward step
+            // would then claim.
+            let mut probe = device_ctx
+                .stream
+                .alloc_zeros::<half::bf16>(1)
+                .with_context(|| format!("Kimi rank {rank} allocate NCCL warm-up probe"))?;
+            comm.all_reduce_in_place(&mut probe, &ReduceOp::Sum)
+                .map_err(|err| {
+                    anyhow::anyhow!("Kimi rank {rank} NCCL warm-up all-reduce failed: {err:?}")
+                })?;
+            device_ctx
+                .sync()
+                .with_context(|| format!("Kimi rank {rank} sync after NCCL warm-up"))?;
+        }
         self.tp_comm = Some(OwnedRankComm(comm));
         Ok(())
     }
@@ -304,20 +313,16 @@ impl KimiRankThreadState {
 
         let local_heads = self.local_dims.local_heads;
         let deepep = self.deepep.as_mut();
-        let full_occupancy = decode_arena_is_full(active_len, decode_arena.batch_size);
-        let forward_result = if self.enable_cuda_graph && deepep.is_some() {
-            if full_occupancy {
-                // Full arena occupancy: the captured shape matches exactly, so
-                // replay is safe. No cross-rank barrier — DeepEP decode has no
-                // host-side collectives, and DP ranks reach full occupancy on
-                // different steps (a shared barrier would deadlock). During one
-                // rank's capture the others' device-side spins resolve as soon
-                // as its first graph launch executes the captured step. The
-                // safety margin for that pause is the DeepEP device timeout
-                // (`kTimeoutCycles` ≈ 100 s): a peer already spinning in
-                // dispatch traps on the PEER rank if our capture+instantiate
-                // ever exceeds it. Today the window is tens of ms — keep it
-                // far below that ceiling.
+        let forward_result = match select_decode_execution_mode(
+            self.enable_cuda_graph,
+            deepep.is_some(),
+            active_len,
+            decode_arena.batch_size,
+        ) {
+            DecodeExecutionMode::GraphUnsynchronized => {
+                // Full arena occupancy on DeepEP: no cross-rank host barrier —
+                // DP ranks reach full occupancy on different steps, and peer
+                // device-side spins resolve once our first graph launch runs.
                 let mut graph = std::mem::take(&mut decode_arena.graph);
                 let result = graph.run_or_capture(&device_ctx, || {
                     forward_decode_batch_next_token_kernels(
@@ -337,54 +342,36 @@ impl KimiRankThreadState {
                 });
                 decode_arena.graph = graph;
                 result
-            } else {
-                // Partial bucket: run eager — a graph captured at this
-                // active_len would bake the row count and silently compute
-                // the wrong rows on replay.
-                forward_decode_batch_next_token_kernels(
-                    &device_ctx,
-                    &decode_aux_ctx,
-                    tp_comm_ref,
-                    cache,
-                    expert_kernels,
-                    kv_pool,
-                    decode_arena,
-                    active_len,
-                    local_heads,
-                    rope_cos,
-                    rope_sin,
-                    deepep,
-                )
             }
-        } else if self.enable_cuda_graph && full_occupancy {
-            let mut graph = std::mem::take(&mut decode_arena.graph);
-            let graph_barrier = Arc::clone(&self.collective_barrier);
-            let result = graph.run_or_capture_synchronized(
-                &device_ctx,
-                |_| {
-                    graph_barrier.wait();
-                },
-                || {
-                    forward_decode_batch_next_token_kernels(
-                        &device_ctx,
-                        &decode_aux_ctx,
-                        tp_comm_ref,
-                        cache,
-                        expert_kernels,
-                        kv_pool,
-                        decode_arena,
-                        active_len,
-                        local_heads,
-                        rope_cos,
-                        rope_sin,
-                        None,
-                    )
-                },
-            );
-            decode_arena.graph = graph;
-            result
-        } else {
-            forward_decode_batch_next_token_kernels(
+            DecodeExecutionMode::GraphSynchronized => {
+                let mut graph = std::mem::take(&mut decode_arena.graph);
+                let graph_barrier = Arc::clone(&self.collective_barrier);
+                let result = graph.run_or_capture_synchronized(
+                    &device_ctx,
+                    |_| {
+                        graph_barrier.wait();
+                    },
+                    || {
+                        forward_decode_batch_next_token_kernels(
+                            &device_ctx,
+                            &decode_aux_ctx,
+                            tp_comm_ref,
+                            cache,
+                            expert_kernels,
+                            kv_pool,
+                            decode_arena,
+                            active_len,
+                            local_heads,
+                            rope_cos,
+                            rope_sin,
+                            None,
+                        )
+                    },
+                );
+                decode_arena.graph = graph;
+                result
+            }
+            DecodeExecutionMode::Eager => forward_decode_batch_next_token_kernels(
                 &device_ctx,
                 &decode_aux_ctx,
                 tp_comm_ref,
@@ -397,7 +384,7 @@ impl KimiRankThreadState {
                 rope_cos,
                 rope_sin,
                 deepep,
-            )
+            ),
         };
         forward_result?;
 
@@ -1008,11 +995,74 @@ impl KimiRankThreadState {
     }
 }
 
-/// A CUDA graph replay is valid only at the bucket's full arena occupancy.
-/// A partial bucket must run eager: a graph captured at a smaller row count
-/// would bake that count into a larger bucket and silently compute wrong rows.
-fn decode_arena_is_full(active_len: usize, arena_batch_size: usize) -> bool {
-    active_len == arena_batch_size
+/// Force NCCL peer transport connect for every TP8 decode bucket before any
+/// CUDA Graph capture records a collective (NCCL >= 2.22 connects lazily per
+/// collective/size-selected algorithm, and `p2pMap` fails with CUDA error 900
+/// inside `cuStreamBeginCapture`).
+fn warmup_tp_nccl_collectives(
+    device_ctx: &DeviceContext,
+    comm: &Comm,
+    world_size: usize,
+) -> Result<()> {
+    let max_bucket = *KIMI_DECODE_BATCH_BUCKETS
+        .last()
+        .expect("decode batch buckets must be non-empty");
+    let send = device_ctx
+        .stream
+        .alloc_zeros::<f32>(max_bucket * world_size * KIMI_K2_HIDDEN)?;
+    let mut recv = device_ctx
+        .stream
+        .alloc_zeros::<f32>(max_bucket * KIMI_K2_HIDDEN)?;
+    for &bucket in &KIMI_DECODE_BATCH_BUCKETS {
+        let mut ar_view = recv.slice_mut(0..bucket * KIMI_K2_HIDDEN);
+        comm.all_reduce_in_place(&mut ar_view, &ReduceOp::Sum)
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "Kimi TP NCCL warmup all_reduce bs{bucket} failed: status={:?}",
+                    err.0
+                )
+            })?;
+        reduce_scatter_f32_hidden_into(
+            &send,
+            bucket * world_size,
+            KIMI_K2_HIDDEN,
+            &mut recv,
+            bucket,
+            world_size,
+            comm,
+        )
+        .with_context(|| format!("Kimi TP NCCL warmup reduce_scatter bs{bucket}"))?;
+    }
+    device_ctx.stream.synchronize()?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DecodeExecutionMode {
+    Eager,
+    GraphUnsynchronized,
+    GraphSynchronized,
+}
+
+/// Select eager vs. CUDA-graph execution for one decode step.
+///
+/// A graph replay is valid only at the bucket's full arena occupancy; a partial
+/// bucket must run eager because capturing at a smaller `active_len` would bake
+/// that row count into a larger bucket and compute wrong rows on replay.
+fn select_decode_execution_mode(
+    enable_cuda_graph: bool,
+    is_deepep: bool,
+    active_len: usize,
+    arena_batch_size: usize,
+) -> DecodeExecutionMode {
+    if !enable_cuda_graph || active_len != arena_batch_size {
+        return DecodeExecutionMode::Eager;
+    }
+    if is_deepep {
+        DecodeExecutionMode::GraphUnsynchronized
+    } else {
+        DecodeExecutionMode::GraphSynchronized
+    }
 }
 
 #[cfg(test)]
@@ -1020,14 +1070,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn partial_bucket_never_replays_a_full_bucket_graph() {
-        let (_, arena) = super::super::decode_batch_bucket(33).expect("bs33 bucket");
-        assert_eq!(arena, 64);
-        assert!(!decode_arena_is_full(33, arena));
-        assert!(decode_arena_is_full(64, arena));
-
-        let (_, arena) = super::super::decode_batch_bucket(1).expect("bs1 bucket");
-        assert_eq!(arena, 1);
-        assert!(decode_arena_is_full(1, arena));
+    fn partial_bucket_selects_eager_and_full_bucket_selects_graph() {
+        let (_, arena) = super::super::decode_batch_bucket(3).expect("bs3 bucket");
+        assert_eq!(arena, 4);
+        assert_eq!(
+            select_decode_execution_mode(true, false, 3, arena),
+            DecodeExecutionMode::Eager
+        );
+        assert_eq!(
+            select_decode_execution_mode(true, false, 4, arena),
+            DecodeExecutionMode::GraphSynchronized
+        );
+        assert_eq!(
+            select_decode_execution_mode(true, true, 3, arena),
+            DecodeExecutionMode::Eager
+        );
+        assert_eq!(
+            select_decode_execution_mode(true, true, 4, arena),
+            DecodeExecutionMode::GraphUnsynchronized
+        );
+        assert_eq!(
+            select_decode_execution_mode(false, false, 4, arena),
+            DecodeExecutionMode::Eager
+        );
     }
 }
