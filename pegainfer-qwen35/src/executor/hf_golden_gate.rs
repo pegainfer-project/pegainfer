@@ -702,6 +702,7 @@ fn build_executor(model: crate::weights::Qwen35Model) -> Qwen35Executor {
         model,
         kv_cache,
         graph_state,
+        prefill_workspace: None,
         active: Vec::new(),
     }
 }

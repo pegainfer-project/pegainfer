@@ -593,7 +593,17 @@ impl Qwen35Model {
 
     fn all_reduce_hidden_untraced(&self, hidden: &mut HiddenStates) -> Result<()> {
         if let Some(comm) = &self.tp_comm {
-            comm.all_reduce_in_place(&mut hidden.data, &ReduceOp::Sum)
+            let elems = hidden
+                .hidden_dim
+                .checked_mul(hidden.seq_len)
+                .ok_or_else(|| anyhow::anyhow!("Qwen3.5 all-reduce element count overflow"))?;
+            anyhow::ensure!(
+                elems <= hidden.data.len(),
+                "Qwen3.5 all-reduce extent {elems} exceeds backing buffer {}",
+                hidden.data.len()
+            );
+            let mut view = hidden.data.slice_mut(0..elems);
+            comm.all_reduce_in_place(&mut view, &ReduceOp::Sum)
                 .map_err(|e| anyhow::anyhow!("Qwen3.5 NCCL all-reduce failed: {e:?}"))?;
         }
         Ok(())
