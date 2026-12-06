@@ -303,10 +303,14 @@ where
     // alive until the drain finishes so the listener keeps answering /ready
     // 503 and refuses new work while in-flight requests complete.
     let server_shutdown = CancellationToken::new();
-    // The bridge must outlive the drain: requests still travel through it.
-    // It goes away with the server once the drain has finished.
-    let bridge_shutdown = server_shutdown.child_token();
+    // Keep the bridge token independent of `server_shutdown`: disconnecting the
+    // bridge's ZMQ sockets while `vllm_server` is still finishing its own
+    // shutdown causes `vllm_server` to report a spurious engine-death error.
+    // The bridge is cancelled after `vllm_server` returns (or immediately on an
+    // engine-side failure).
+    let bridge_shutdown = CancellationToken::new();
     let engine_task = tokio::spawn({
+        let shutdown = shutdown.clone();
         let server_shutdown = server_shutdown.clone();
         let bridge_shutdown = bridge_shutdown.clone();
         let input_address = input_address.clone();
@@ -391,6 +395,17 @@ where
             while let Some(joined) = bridges.join_next().await {
                 match joined {
                     Ok((_, Ok(()))) if bridge_shutdown.is_cancelled() => {}
+                    // Once graceful shutdown has finished draining and cancelled
+                    // `server_shutdown`, `vllm_server` is tearing down its ZMQ
+                    // listeners; a transport error in that window before
+                    // `bridge_shutdown` cancels is expected teardown.
+                    Ok((engine_index, Err(error)))
+                        if shutdown.is_cancelled() && server_shutdown.is_cancelled() =>
+                    {
+                        warn!(
+                            "local vLLM engine {engine_index} bridge exited during server teardown: {error:#}"
+                        );
+                    }
                     Ok((engine_index, Ok(()))) => {
                         bridge_error = Some(anyhow::anyhow!(
                             "local vLLM engine {engine_index} bridge exited unexpectedly"
