@@ -2,7 +2,6 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::Barrier;
-use std::thread;
 use std::time::Instant;
 
 use anyhow::Context;
@@ -10,20 +9,19 @@ use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
 use bytesize::ByteSize;
-use crossbeam_channel::bounded;
 use log::debug;
 use log::info;
-use pegainfer_frontend::engine::EngineHandle;
+use pegainfer_frontend::engine::Engine;
+use pegainfer_frontend::engine::EngineInfo;
 use pegainfer_frontend::engine::EngineLoadOptions;
 use pegainfer_frontend::engine::EpBackend;
-use pegainfer_frontend::engine::SubmittedRequest;
+use pegainfer_frontend::engine::KvCapacity;
+use pegainfer_frontend::engine::spawn_scheduler;
 use pegainfer_frontend::parallel::ParallelConfig;
 use pegainfer_kv_cache::BlockPool;
-use tokio::sync::mpsc;
 
 use crate::config::KIMI_K2_VOCAB;
 use crate::config::KimiK2ParallelShape;
-use crate::runner::affinity::pin_scheduler_thread;
 use crate::runner::config::KimiK2RunnerConfig;
 use crate::runner::executor::ForwardExecutor;
 use crate::runner::executor::Tp1Dp8ForwardExecutor;
@@ -32,6 +30,7 @@ use crate::runner::load_balancer::DpLoadBalancer;
 use crate::runner::scheduler::KimiK2Scheduler;
 use crate::runner::scheduler::dp::DpCoordinator;
 use crate::runner::worker::KIMI_KV_PAGE_SIZE;
+use crate::runner::worker::KIMI_MAX_REQUEST_TOKENS;
 use crate::runner::worker::KimiRankWeightLoadReport;
 use crate::runner::worker::KimiRankWorker;
 use crate::runner::worker::build_placements;
@@ -48,7 +47,7 @@ const KIMI_TP8_KV_POOL_PAGES: usize = 8192;
 /// 1024 pages ≈ 1.15 GiB per rank (the old per-rank arena footprint).
 const KIMI_DP_KV_POOL_PAGES_PER_RANK: usize = 1024;
 
-pub(crate) fn start_engine(model_path: &Path, options: &EngineLoadOptions) -> Result<EngineHandle> {
+pub(crate) fn start_engine(model_path: &Path, options: &EngineLoadOptions) -> Result<Engine> {
     let parallel = resolve_parallel_config(options);
     info!(
         "resolving engine startup: model_path={}, tp_size={}, dp_size={}, ep_size={}, ep_backend={:?}, devices={:?}",
@@ -136,7 +135,7 @@ fn start_engine_tp8_dp1(
     model_path: &Path,
     options: &EngineLoadOptions,
     parallel: ParallelConfig,
-) -> Result<EngineHandle> {
+) -> Result<Engine> {
     info!("starting TP8/DP1 engine");
     ensure!(
         options.ep_backend == EpBackend::Nccl,
@@ -154,38 +153,32 @@ fn start_engine_tp8_dp1(
     info!("stop tokens: {stop_token_ids:?}");
     let executor = build_tp8_dp1_executor(&config)?;
     let pool = BlockPool::new(KIMI_KV_PAGE_SIZE, config.kv_pool_pages)?;
+    let total_blocks = pool.total_blocks();
+    let scheduler = KimiK2Scheduler::new(
+        executor,
+        stop_token_ids,
+        pool,
+        Some(config.thread_placement),
+    )?;
 
-    let (submit_tx, submit_rx) = mpsc::unbounded_channel::<SubmittedRequest>();
-    let (init_tx, init_rx) = bounded::<Result<()>>(1);
-    let scheduler_handle = thread::Builder::new()
-        .name("kimi-k2-scheduler".into())
-        .spawn(move || {
-            pin_scheduler_thread(&config.thread_placement);
-            let mut scheduler = match KimiK2Scheduler::new(executor, stop_token_ids, pool) {
-                Ok(scheduler) => scheduler,
-                Err(err) => {
-                    let _ = init_tx.send(Err(err));
-                    return;
-                }
-            };
-            let _ = init_tx.send(Ok(()));
-            scheduler.run(submit_rx);
-        })
-        .map_err(|err| anyhow::anyhow!("failed to spawn Kimi-K2 scheduler thread: {err}"))?;
-    init_rx
-        .recv()
-        .map_err(|err| anyhow::anyhow!("Kimi-K2 scheduler init channel closed: {err}"))??;
-    Ok(EngineHandle::new_with_join_handle(
-        submit_tx,
-        scheduler_handle,
-    ))
+    Ok(Engine {
+        schedulers: vec![spawn_scheduler("kimi-k2-scheduler", scheduler)],
+        info: EngineInfo {
+            kv_capacity: Some(KvCapacity {
+                total_blocks,
+                block_size: KIMI_KV_PAGE_SIZE,
+            }),
+            servable_len: Some(KIMI_MAX_REQUEST_TOKENS as u32),
+        },
+        lora: None,
+    })
 }
 
 fn start_engine_tp1_dp8(
     model_path: &Path,
     options: &EngineLoadOptions,
     parallel: ParallelConfig,
-) -> Result<EngineHandle> {
+) -> Result<Engine> {
     info!("starting TP1/DP8 engine");
     ensure!(
         options.ep_backend == EpBackend::DeepEp,
@@ -205,24 +198,29 @@ fn start_engine_tp1_dp8(
     let pools = (0..dp_world)
         .map(|_| BlockPool::new(KIMI_KV_PAGE_SIZE, config.kv_pool_pages))
         .collect::<Result<Vec<_>>>()?;
-    let coordinator = DpCoordinator::new(executors, stop_token_ids, options.seed, pools);
-    let lb = DpLoadBalancer::new(dp_world);
-
-    let (submit_tx, submit_rx) = mpsc::unbounded_channel::<SubmittedRequest>();
-    let (init_tx, init_rx) = bounded::<Result<()>>(1);
-    let coord_handle = thread::Builder::new()
-        .name("kimi-k2-dp-coord".into())
-        .spawn(move || {
-            let _ = init_tx.send(Ok(()));
-            coordinator.run(submit_rx, lb);
-        })
-        .map_err(|err| anyhow::anyhow!("failed to spawn Kimi-K2 DP coordinator: {err}"))?;
-    init_rx
-        .recv()
-        .map_err(|err| anyhow::anyhow!("Kimi-K2 DP coordinator init failed: {err}"))??;
+    // Aggregate capacity across ranks: requests are routed to one rank, so a
+    // single request stays bounded by that rank's `max_request_blocks`.
+    let total_blocks = dp_world * pools[0].total_blocks();
+    let coordinator = DpCoordinator::new(
+        executors,
+        stop_token_ids,
+        options.seed,
+        pools,
+        DpLoadBalancer::new(dp_world),
+    );
 
     info!("TP1 DP{dp_world} coordinated engine started");
-    Ok(EngineHandle::new_with_join_handle(submit_tx, coord_handle))
+    Ok(Engine {
+        schedulers: vec![spawn_scheduler("kimi-k2-dp-coord", coordinator)],
+        info: EngineInfo {
+            kv_capacity: Some(KvCapacity {
+                total_blocks,
+                block_size: KIMI_KV_PAGE_SIZE,
+            }),
+            servable_len: Some(KIMI_MAX_REQUEST_TOKENS as u32),
+        },
+        lora: None,
+    })
 }
 
 fn build_tp8_dp1_executor(config: &KimiK2RunnerConfig) -> Result<Box<dyn ForwardExecutor + Send>> {

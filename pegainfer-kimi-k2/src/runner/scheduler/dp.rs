@@ -1,21 +1,33 @@
+use std::collections::VecDeque;
+use std::thread::JoinHandle;
+
 use anyhow::Result;
+use anyhow::anyhow;
+use anyhow::ensure;
 use crossbeam_channel::Receiver;
+use crossbeam_channel::Select;
 use crossbeam_channel::Sender;
 use crossbeam_channel::bounded;
 use log::error;
 use pegainfer_frontend::engine::FinishReason;
-use pegainfer_frontend::engine::GenerateRequest;
-use pegainfer_frontend::engine::SubmittedRequest;
-use pegainfer_frontend::engine::TokenEvent;
-use pegainfer_frontend::engine::TokenSink;
+use pegainfer_frontend::engine::PrefixCacheCounters;
+use pegainfer_frontend::engine::QueuedRequest;
+use pegainfer_frontend::engine::Request;
+use pegainfer_frontend::engine::RequestId;
+use pegainfer_frontend::engine::RequestLedger;
+use pegainfer_frontend::engine::Scheduler;
+use pegainfer_frontend::engine::SchedulerMetrics;
+use pegainfer_frontend::engine::StopPolicy;
 use pegainfer_kv_cache::BlockPool;
 use pegainfer_kv_cache::RequestKv;
 use rand::rngs::StdRng;
-use tokio::sync::mpsc;
 
-use super::lifecycle::preflight_prefill_candidate;
+use super::lifecycle::PreflightVerdict;
+use super::lifecycle::emit_generated_token;
+use super::lifecycle::fail_or_retire;
+use super::lifecycle::finish_or_retire;
+use super::lifecycle::preflight_request;
 use super::lifecycle::request_lifetime_blocks;
-use super::lifecycle::send_scheduled;
 use super::lifecycle::validate_kv_capacity;
 use super::row_options;
 use crate::runner::executor::DP_MAX_BATCH_PER_RANK;
@@ -33,8 +45,8 @@ const MAX_BATCH_PER_DP: usize = DP_MAX_BATCH_PER_RANK;
 /// Coordinated DP engine: one coordinator thread drives all DP ranks in
 /// lock-step. Every decode step, ALL ranks execute forward simultaneously
 /// (active ranks with real tokens, idle ranks with padding). This satisfies
-/// the DeepEP contract that requires all ranks to participate in every
-/// MoE layer's dispatch/combine collective.
+/// the DeepEP contract that requires all ranks to participate in every MoE
+/// layer's dispatch/combine collective.
 pub(in crate::runner) struct DpCoordinator {
     dp_world: usize,
     ranks: Vec<DpRankState>,
@@ -44,7 +56,19 @@ pub(in crate::runner) struct DpCoordinator {
     executors: Vec<Box<dyn ForwardExecutor + Send>>,
     step_txs: Vec<Sender<StepCommand>>,
     result_rxs: Vec<Receiver<StepResult>>,
+    /// Rank forward threads, spawned by [`DpCoordinator::new`] when executors
+    /// are present. Dummy coordinators in tests leave both this and
+    /// `executors` empty.
+    handles: Vec<JoinHandle<()>>,
     stop_token_ids: Vec<u32>,
+    /// Requests waiting for a slot, in submit order.
+    pending: VecDeque<QueuedRequest>,
+    lb: DpLoadBalancer,
+    prefix_cache: PrefixCacheCounters,
+    /// A rank failed mid lock-step. No recovery exists — the other ranks are
+    /// inside device collectives — so teardown must leak the rank threads
+    /// instead of joining them.
+    poisoned: bool,
     /// Drives non-greedy sampling: every step command carries a fresh philox
     /// seed per rank (rows within a rank decorrelate through the philox
     /// subsequence; ranks must not share a seed or same-index rows across
@@ -57,11 +81,12 @@ pub(in crate::runner) struct DpRankState {
 }
 
 struct RequestState {
-    token_tx: TokenSink,
+    id: RequestId,
     prompt_len: usize,
     completion_tokens: usize,
     max_tokens: usize,
     last_token: u32,
+    stop_policy: StopPolicy,
     options: KimiRowOptions,
     /// Pool pages backing this request's KV; dropping the state (retire,
     /// disconnect, failure) releases them back to the rank's pool.
@@ -70,12 +95,9 @@ struct RequestState {
 
 impl RequestState {
     /// Blocks this request may still pull from the pool: peak lifetime draw
-    /// (`request_lifetime_blocks`: prompt + max_tokens, because kvbm
-    /// provisions the final dangling token's block even though its KV is
-    /// never written) minus a lower bound on blocks already drawn
-    /// (`ceil((prompt + completion − 1)/bs)` — the KV written so far; kvbm
-    /// always holds at least that). Computed from request fields, not kvbm
-    /// block state — the qwen3 #85 pattern.
+    /// (`prompt + max_tokens`, because kvbm provisions the final dangling
+    /// token's block even though its KV is never written) minus a lower bound
+    /// on blocks already drawn (`ceil((prompt + completion - 1)/bs)`).
     fn future_blocks(&self, block_size: usize) -> usize {
         let lifetime_tokens = self.prompt_len + self.max_tokens;
         let current_tokens = self.prompt_len + self.completion_tokens.saturating_sub(1);
@@ -87,9 +109,14 @@ impl RequestState {
 
 struct DecodeAdmission {
     slot: usize,
-    req: GenerateRequest,
+    id: RequestId,
+    token_id: u32,
+    prompt_len: usize,
+    max_tokens: usize,
+    stop_policy: StopPolicy,
+    options: KimiRowOptions,
     /// Created at admission with the single prompt-token page already
-    /// scheduled; applied once the admission decode step reports back.
+    /// scheduled; applied once the fused decode step reports back.
     kv: RequestKv,
 }
 
@@ -113,7 +140,7 @@ impl DecodeBatchRow {
     fn token_id(&self) -> u32 {
         match self {
             Self::Active(input) => input.token_id,
-            Self::Admission(admission) => admission.req.prompt_tokens[0],
+            Self::Admission(admission) => admission.token_id,
         }
     }
 
@@ -127,7 +154,7 @@ impl DecodeBatchRow {
     fn options(&self) -> KimiRowOptions {
         match self {
             Self::Active(input) => input.options,
-            Self::Admission(admission) => row_options(&admission.req),
+            Self::Admission(admission) => admission.options,
         }
     }
 
@@ -172,12 +199,12 @@ impl DpCoordinator {
         stop_token_ids: Vec<u32>,
         seed: u64,
         pools: Vec<BlockPool>,
+        lb: DpLoadBalancer,
     ) -> Self {
-        let dp_world = executors.len();
-        assert_eq!(
-            pools.len(),
-            dp_world,
-            "Kimi-K2 DP coordinator needs one KV pool per rank"
+        let dp_world = pools.len();
+        assert!(
+            executors.is_empty() || executors.len() == dp_world,
+            "Kimi-K2 DP coordinator needs one executor per KV pool"
         );
         let mut ranks = Vec::with_capacity(dp_world);
         for _ in 0..dp_world {
@@ -186,22 +213,63 @@ impl DpCoordinator {
             });
         }
 
-        Self {
+        let mut coordinator = Self {
             dp_world,
             ranks,
             pools,
             executors,
             step_txs: Vec::new(),
             result_rxs: Vec::new(),
+            handles: Vec::new(),
             stop_token_ids,
+            pending: VecDeque::new(),
+            lb,
+            prefix_cache: PrefixCacheCounters::default(),
+            poisoned: false,
             rng: rand::SeedableRng::seed_from_u64(seed),
+        };
+        coordinator.spawn_forward_threads();
+        coordinator
+    }
+
+    fn spawn_forward_threads(&mut self) {
+        if self.executors.is_empty() {
+            return;
         }
+        let mut step_txs = Vec::with_capacity(self.dp_world);
+        let mut result_rxs = Vec::with_capacity(self.dp_world);
+        let mut handles = Vec::with_capacity(self.dp_world);
+
+        for (dp_rank, executor) in std::mem::take(&mut self.executors).into_iter().enumerate() {
+            let (cmd_tx, cmd_rx) = bounded::<StepCommand>(1);
+            let (res_tx, res_rx) = bounded::<StepResult>(1);
+            step_txs.push(cmd_tx);
+            result_rxs.push(res_rx);
+
+            let handle = std::thread::Builder::new()
+                .name(format!("kimi-k2-dp-fwd-{dp_rank}"))
+                .spawn(move || rank_forward_loop(executor, cmd_rx, res_tx))
+                .expect("failed to spawn DP rank forward thread");
+            handles.push(handle);
+        }
+
+        self.step_txs = step_txs;
+        self.result_rxs = result_rxs;
+        self.handles = handles;
+    }
+
+    fn next_step_seed(&mut self) -> u64 {
+        rand::RngExt::random(&mut self.rng)
+    }
+
+    fn global_active_count(&self) -> usize {
+        self.ranks.iter().map(DpRankState::active_count).sum()
     }
 
     /// Blocks the rank's pool can still promise to new requests: free blocks
     /// minus what active requests may still allocate over their lifetimes
-    /// (full-lifetime reservation, the qwen3 #85 pattern — admitted requests
-    /// can never run out of pages mid-decode).
+    /// (full-lifetime reservation — admitted requests can never run out of
+    /// pages mid-decode).
     fn rank_kv_budget(&self, dp_rank: usize) -> usize {
         let block_size = self.pools[dp_rank].block_size();
         let future: usize = self.ranks[dp_rank]
@@ -215,346 +283,338 @@ impl DpCoordinator {
             .saturating_sub(future)
     }
 
-    fn next_step_seed(&mut self) -> u64 {
-        rand::RngExt::random(&mut self.rng)
-    }
-
-    /// Spawn per-rank forward threads and run the coordinated decode loop.
-    /// This consumes self and blocks until shutdown.
-    pub(in crate::runner) fn run(
-        mut self,
-        mut submit_rx: mpsc::UnboundedReceiver<SubmittedRequest>,
-        lb: DpLoadBalancer,
-    ) {
-        let mut step_txs = Vec::with_capacity(self.dp_world);
-        let mut result_rxs = Vec::with_capacity(self.dp_world);
-        let mut handles = Vec::with_capacity(self.dp_world);
-
-        for (dp_rank, executor) in self.executors.drain(..).enumerate() {
-            let (cmd_tx, cmd_rx) = bounded::<StepCommand>(1);
-            let (res_tx, res_rx) = bounded::<StepResult>(1);
-            step_txs.push(cmd_tx);
-            result_rxs.push(res_rx);
-
-            let handle = std::thread::Builder::new()
-                .name(format!("kimi-k2-dp-fwd-{dp_rank}"))
-                .spawn(move || {
-                    rank_forward_loop(executor, cmd_rx, res_tx);
-                })
-                .expect("failed to spawn DP rank forward thread");
-            handles.push(handle);
-        }
-
-        self.step_txs = step_txs;
-        self.result_rxs = result_rxs;
-
-        let mut pending_reqs: Vec<GenerateRequest> = Vec::new();
-
-        loop {
-            // 1. Drain new requests from submit channel
-            if self.global_active_count() == 0 && pending_reqs.is_empty() {
-                match submit_rx.blocking_recv() {
-                    Some((req, _kv_prefix)) => pending_reqs.push(req),
-                    None => break,
+    fn prune_aborted_slots(&mut self, ledger: &mut RequestLedger) {
+        for rank in 0..self.dp_world {
+            for slot in 0..self.ranks[rank].slots.len() {
+                let Some(state) = self.ranks[rank].slots[slot].as_ref() else {
+                    continue;
+                };
+                if ledger.is_aborted(state.id) {
+                    let id = state.id;
+                    self.ranks[rank].slots[slot] = None;
+                    ledger.retire(id);
                 }
             }
-            while let Ok((req, _kv_prefix)) = submit_rx.try_recv() {
-                pending_reqs.push(req);
-            }
-
-            // 2. Admit pending requests to DP ranks via load balancer
-            self.admit_pending_requests(&mut pending_reqs, lb);
-
-            // 3. Run one synchronized step across ALL ranks
-            if self.global_active_count() > 0 {
-                self.synchronized_decode_step();
-            }
-        }
-
-        // Shutdown all forward threads
-        for tx in &self.step_txs {
-            let _ = tx.send(StepCommand::Shutdown);
-        }
-        for handle in handles {
-            let _ = handle.join();
         }
     }
 
-    fn global_active_count(&self) -> usize {
-        self.ranks.iter().map(DpRankState::active_count).sum()
-    }
-
-    fn admit_pending_requests(
-        &mut self,
-        pending_reqs: &mut Vec<GenerateRequest>,
-        lb: DpLoadBalancer,
-    ) {
-        let mut still_pending = Vec::new();
-        let mut decode_admissions = self.empty_decode_admissions();
-        let mut reserved_free_slots = self.free_slot_lists();
-        // Future blocks promised to this round's queued (not yet installed)
-        // decode admissions, per rank.
-        let mut round_reserved = vec![0usize; self.dp_world];
-
-        for req in pending_reqs.drain(..) {
-            let Some(req) = preflight_prefill_candidate(req) else {
+    /// One pass over the queue: retire aborted requests, answer requests that
+    /// need no forward work, and reject requests this path can never serve.
+    /// Everything else keeps its submit order.
+    fn sanitize_pending(&mut self, ledger: &mut RequestLedger) {
+        let mut sanitized = VecDeque::with_capacity(self.pending.len());
+        while let Some(queued) = self.pending.pop_front() {
+            let id = queued.id;
+            if ledger.is_aborted(id) {
+                ledger.retire(id);
                 continue;
-            };
+            }
 
-            // Honor-or-reject (#239): requests that can never fit are
-            // rejected here; requests that merely don't fit *now* wait.
-            if let Err(message) = validate_kv_capacity(
-                &req,
+            match preflight_request(&queued.request) {
+                Some(PreflightVerdict::EmptyCompletion) => {
+                    ledger.admit(id);
+                    ledger.set_cached_tokens(id, 0);
+                    finish_or_retire(id, FinishReason::Length, None, ledger);
+                    continue;
+                }
+                Some(PreflightVerdict::Reject(reason)) => {
+                    ledger.reject(id, reason);
+                    continue;
+                }
+                None => {}
+            }
+
+            if let Err(reason) = validate_kv_capacity(
+                &queued.request,
                 self.pools[0].block_size(),
                 self.pools[0].max_request_blocks(),
                 Some(DEEPEP_MAX_DISPATCH_TOKENS),
             ) {
-                send_scheduled(&req);
-                let _ = req.token_tx.send(TokenEvent::Rejected {
-                    message,
-                    prompt_tokens: req.prompt_tokens.len(),
-                    completion_tokens: 0,
-                });
-                continue;
-            }
-            let blocks_needed = request_lifetime_blocks(&req, self.pools[0].block_size());
-
-            if req.prompt_tokens.len() == 1 {
-                let rank = reserved_free_slots
-                    .iter()
-                    .enumerate()
-                    .filter(|(rank, slots)| {
-                        !slots.is_empty()
-                            && self
-                                .rank_kv_budget(*rank)
-                                .saturating_sub(round_reserved[*rank])
-                                >= blocks_needed
-                    })
-                    .max_by_key(|(_, slots)| slots.len())
-                    .map(|(rank, _)| rank);
-                let Some(rank) = rank else {
-                    still_pending.push(req);
-                    continue;
-                };
-                let slot = reserved_free_slots[rank].remove(0);
-                let mut kv =
-                    self.pools[rank].new_request(req.prompt_tokens.clone(), req.max_tokens, None);
-                if let Err(err) = kv.schedule_prefill(1, &self.pools[rank]) {
-                    let message = format!(
-                        "Kimi-K2 admission KV block accounting violated full-lifetime reservation: {err}"
-                    );
-                    error!("{message}");
-                    send_scheduled(&req);
-                    let _ = req.token_tx.send(TokenEvent::Error {
-                        message,
-                        prompt_tokens: req.prompt_tokens.len(),
-                        completion_tokens: 0,
-                    });
-                    continue;
-                }
-                round_reserved[rank] += blocks_needed.saturating_sub(1);
-                send_scheduled(&req);
-                decode_admissions[rank].push(DecodeAdmission { slot, req, kv });
+                ledger.reject(id, reason);
                 continue;
             }
 
-            self.flush_decode_admissions(&mut decode_admissions);
-            reserved_free_slots = self.free_slot_lists();
-            round_reserved = vec![0usize; self.dp_world];
-
-            let dp_rank = lb.pick_rank(&self.ranks);
-            match dp_rank {
-                Some(rank) => {
-                    if self.rank_kv_budget(rank) < blocks_needed {
-                        still_pending.push(req);
-                        continue;
-                    }
-                    let Some(slot) = self.ranks[rank].find_free_slot() else {
-                        still_pending.push(req);
-                        continue;
-                    };
-                    let Some(prefill_slots) = self.prefill_slots_for(rank, slot) else {
-                        still_pending.push(req);
-                        continue;
-                    };
-                    self.admit_request(rank, slot, &prefill_slots, req);
-                    reserved_free_slots = self.free_slot_lists();
-                }
-                None => still_pending.push(req),
-            }
+            sanitized.push_back(queued);
         }
-
-        self.flush_decode_admissions(&mut decode_admissions);
-        *pending_reqs = still_pending;
+        self.pending = sanitized;
     }
 
-    fn empty_decode_admissions(&self) -> Vec<Vec<DecodeAdmission>> {
-        (0..self.dp_world).map(|_| Vec::new()).collect()
+    /// Collect consecutive 1-token requests that fit a rank's remaining slots
+    /// and KV budget, then run one fused decode step that also advances every
+    /// active request. Returns whether any admission was executed.
+    fn admit_decode_admissions(&mut self, ledger: &mut RequestLedger) -> Result<bool> {
+        let Some(head) = self.pending.front() else {
+            return Ok(false);
+        };
+        if head.request.prompt_tokens.len() != 1 {
+            return Ok(false);
+        }
+
+        let block_size = self.pools[0].block_size();
+        let mut free_slots = self.free_slot_lists();
+        let kv_budgets = (0..self.dp_world)
+            .map(|rank| self.rank_kv_budget(rank))
+            .collect::<Vec<_>>();
+        let mut round_reserved = vec![0usize; self.dp_world];
+        let mut admissions: Vec<Vec<DecodeAdmission>> =
+            (0..self.dp_world).map(|_| Vec::new()).collect();
+
+        while let Some(front) = self.pending.front() {
+            if front.request.prompt_tokens.len() != 1 {
+                break;
+            }
+            let blocks_needed = request_lifetime_blocks(&front.request, block_size);
+            let Some(rank) =
+                pick_decode_rank(&free_slots, &kv_budgets, &round_reserved, blocks_needed)
+            else {
+                break;
+            };
+            let slot = free_slots[rank].remove(0);
+            let queued = self
+                .pending
+                .pop_front()
+                .expect("front request checked before pop");
+            let id = queued.id;
+            let req = queued.request;
+
+            ledger.admit(id);
+            ledger.set_cached_tokens(id, 0);
+            self.prefix_cache.queries += 1;
+            let mut kv =
+                self.pools[rank].new_request(req.prompt_tokens.clone(), req.max_tokens, None);
+            if let Err(err) = kv.schedule_prefill(1, &self.pools[rank]) {
+                fail_or_retire(
+                    id,
+                    format!(
+                        "Kimi-K2 admission KV block accounting violated full-lifetime reservation: {err}"
+                    ),
+                    ledger,
+                );
+                continue;
+            }
+
+            round_reserved[rank] += blocks_needed;
+            let options = row_options(&req);
+            admissions[rank].push(DecodeAdmission {
+                slot,
+                id,
+                token_id: req.prompt_tokens[0],
+                prompt_len: req.prompt_tokens.len(),
+                max_tokens: req.max_tokens,
+                stop_policy: req.stop_policy,
+                options,
+                kv,
+            });
+        }
+
+        if admissions.iter().all(Vec::is_empty) {
+            return Ok(false);
+        }
+        self.synchronized_decode_admissions(admissions, ledger)?;
+        Ok(true)
+    }
+
+    /// Admit at most one multi-token prefill per step, so a burst of arrivals
+    /// cannot starve active decode's inter-token latency or trip the driver's
+    /// watchdog.
+    fn admit_prefill_head(&mut self, ledger: &mut RequestLedger) -> Result<()> {
+        let Some(head) = self.pending.front() else {
+            return Ok(());
+        };
+        if head.request.prompt_tokens.len() == 1 {
+            return Ok(());
+        }
+        let block_size = self.pools[0].block_size();
+        let blocks_needed = request_lifetime_blocks(&head.request, block_size);
+        let kv_budgets = (0..self.dp_world)
+            .map(|rank| self.rank_kv_budget(rank))
+            .collect::<Vec<_>>();
+        let Some(rank) = self.lb.pick_rank(&self.ranks, &kv_budgets, blocks_needed) else {
+            return Ok(());
+        };
+        let Some(slot) = self.ranks[rank].find_free_slot() else {
+            return Ok(());
+        };
+        let queued = self
+            .pending
+            .pop_front()
+            .expect("front request checked before pop");
+        self.admit_request(rank, slot, queued, ledger)
     }
 
     fn free_slot_lists(&self) -> Vec<Vec<usize>> {
         self.ranks.iter().map(DpRankState::free_slots).collect()
     }
 
-    fn prefill_slots_for(&self, owning_rank: usize, owning_slot: usize) -> Option<Vec<usize>> {
-        let mut slots = Vec::with_capacity(self.dp_world);
-        for dp_rank in 0..self.dp_world {
-            if dp_rank == owning_rank {
-                slots.push(owning_slot);
-            } else {
-                slots.push(self.ranks[dp_rank].find_free_slot()?);
-            }
-        }
-        Some(slots)
-    }
-
-    fn flush_decode_admissions(&mut self, batch: &mut Vec<Vec<DecodeAdmission>>) {
-        if batch.iter().all(Vec::is_empty) {
-            return;
-        }
-        let ready = std::mem::replace(batch, self.empty_decode_admissions());
-        self.synchronized_decode_admissions(ready);
-    }
-
     fn admit_request(
         &mut self,
         dp_rank: usize,
         slot: usize,
-        prefill_slots: &[usize],
-        req: GenerateRequest,
-    ) {
-        send_scheduled(&req);
+        queued: QueuedRequest,
+        ledger: &mut RequestLedger,
+    ) -> Result<()> {
+        let id = queued.id;
+        let req = queued.request;
+        ledger.admit(id);
 
+        let prompt_len = req.prompt_tokens.len();
         let mut kv =
             self.pools[dp_rank].new_request(req.prompt_tokens.clone(), req.max_tokens, None);
         let cached_tokens = match kv.match_and_add_prefix(&self.pools[dp_rank]) {
             Ok(cached) => cached,
             Err(err) => {
-                let message = format!("Kimi-K2 prefix cache matching failed: {err:#}");
-                error!("{message}");
-                let _ = req.token_tx.send(TokenEvent::Error {
-                    message,
-                    prompt_tokens: req.prompt_tokens.len(),
-                    completion_tokens: 0,
-                });
-                return;
+                fail_or_retire(
+                    id,
+                    format!("Kimi-K2 prefix cache matching failed: {err:#}"),
+                    ledger,
+                );
+                return Ok(());
             }
         };
-        let suffix_len = req.prompt_tokens.len() - cached_tokens;
+        self.prefix_cache.queries += prompt_len as u64;
+        self.prefix_cache.hits += cached_tokens as u64;
+        ledger.set_cached_tokens(id, cached_tokens);
+
+        let suffix_len = prompt_len - cached_tokens;
         if let Err(err) = kv.schedule_prefill(suffix_len, &self.pools[dp_rank]) {
-            let message = format!(
-                "Kimi-K2 prefill KV block accounting violated full-lifetime reservation: {err}"
+            fail_or_retire(
+                id,
+                format!(
+                    "Kimi-K2 prefill KV block accounting violated full-lifetime reservation: {err}"
+                ),
+                ledger,
             );
-            error!("{message}");
-            let _ = req.token_tx.send(TokenEvent::Error {
-                message,
-                prompt_tokens: req.prompt_tokens.len(),
-                completion_tokens: 0,
-            });
-            return;
+            return Ok(());
         }
         let kv_pages = KimiKvStepPages::single(
             kv.step_page_indices(suffix_len),
             self.pools[dp_rank].padding_block_id(),
         );
 
-        // Prefill: all ranks run prefill in lock-step so DeepEP collectives
-        // align. Owning rank processes the uncached suffix; padding ranks
-        // process a single dummy token into a free slot (output discarded).
-        self.synchronized_prefill(dp_rank, prefill_slots, &req, cached_tokens, &kv_pages);
+        self.synchronized_prefill(dp_rank, slot, &req, cached_tokens, &kv_pages)?;
+        let results = self.recv_all_results("prefill")?;
 
-        let prompt_len = req.prompt_tokens.len();
-
-        // Owner first: it processes the real tokens, so it is the realistic
-        // fast-fail (padding ranks run a fixed dummy input). Any rank error
-        // poisons the lock-step — see abort_poisoned_step.
-        let owner_report = match self.result_rxs[dp_rank].recv() {
-            Ok(StepResult::Prefill(Ok(report))) => report,
-            Ok(StepResult::Prefill(Err(err))) => {
-                abort_poisoned_step(dp_rank, "prefill", &format!("{err:#}"))
-            }
-            Ok(StepResult::Decode(_)) => {
-                abort_poisoned_step(dp_rank, "prefill", "returned decode result during prefill")
-            }
-            Err(_) => abort_dropped_result_channel(dp_rank, "prefill"),
-        };
-        for r in 0..self.dp_world {
-            if r == dp_rank {
-                continue;
-            }
-            match self.result_rxs[r].recv() {
-                Ok(StepResult::Prefill(Ok(_))) => {}
-                Ok(StepResult::Prefill(Err(err))) => {
-                    abort_poisoned_step(r, "padding prefill", &format!("{err:#}"))
+        let mut owner_report = None;
+        for (rank, result) in results.into_iter().enumerate() {
+            match result {
+                StepResult::Prefill(Ok(report)) => {
+                    if rank == dp_rank {
+                        owner_report = Some(report);
+                    }
                 }
-                Ok(StepResult::Decode(_)) => abort_poisoned_step(
-                    r,
-                    "padding prefill",
-                    "returned decode result during prefill",
-                ),
-                Err(_) => abort_dropped_result_channel(r, "prefill"),
+                StepResult::Prefill(Err(err)) => {
+                    self.poisoned = true;
+                    return Err(anyhow!(
+                        "Kimi-K2 DP rank {rank} poisoned the prefill step: {err:#}"
+                    ));
+                }
+                StepResult::Decode(_) => {
+                    self.poisoned = true;
+                    return Err(anyhow!(
+                        "Kimi-K2 DP rank {rank} returned a decode result during prefill"
+                    ));
+                }
             }
         }
+        let report = owner_report.ok_or_else(|| {
+            self.poisoned = true;
+            anyhow!("Kimi-K2 DP rank {dp_rank} returned no prefill report")
+        })?;
 
-        let last_token = owner_report.local_next_token_global_id;
-        if let Err(err) = kv.apply_prefill(last_token, &self.pools[dp_rank]) {
-            let message = format!("Kimi-K2 prefill KV bookkeeping failed: {err:#}");
-            error!("{message}");
-            let _ = req.token_tx.send(TokenEvent::Error {
-                message,
-                prompt_tokens: prompt_len,
-                completion_tokens: 0,
-            });
-            return;
+        let token_id = report.local_next_token_global_id;
+        if let Err(err) = kv.apply_prefill(token_id, &self.pools[dp_rank]) {
+            fail_or_retire(
+                id,
+                format!("Kimi-K2 prefill KV bookkeeping failed: {err:#}"),
+                ledger,
+            );
+            return Ok(());
         }
-        if !req.params.ignore_eos && self.stop_token_ids.contains(&last_token) {
-            let _ = req.token_tx.send(TokenEvent::Finished {
-                finish_reason: FinishReason::Stop,
-                prompt_tokens: prompt_len,
-                completion_tokens: 0,
-            });
-            return;
-        }
-        if req
-            .token_tx
-            .send(TokenEvent::Token {
-                id: last_token,
-                logprob: owner_report.logprob,
-            })
-            .is_err()
-        {
-            return;
-        }
-
-        let completion_tokens = 1;
-        if completion_tokens >= req.max_tokens {
-            let _ = req.token_tx.send(TokenEvent::Finished {
-                finish_reason: FinishReason::Length,
-                prompt_tokens: prompt_len,
-                completion_tokens,
-            });
-            return;
+        if emit_generated_token(
+            id,
+            token_id,
+            report.logprob,
+            &req.stop_policy,
+            &self.stop_token_ids,
+            req.max_tokens,
+            ledger,
+        ) {
+            return Ok(());
         }
 
         let options = row_options(&req);
         self.ranks[dp_rank].slots[slot] = Some(RequestState {
-            token_tx: req.token_tx,
+            id,
             prompt_len,
-            completion_tokens,
+            completion_tokens: ledger.completion_tokens(id),
             max_tokens: req.max_tokens,
-            last_token,
+            last_token: token_id,
+            stop_policy: req.stop_policy,
             options,
             kv,
         });
+        Ok(())
     }
 
-    fn synchronized_decode_admissions(&mut self, batch: Vec<Vec<DecodeAdmission>>) {
+    /// Run the lock-step prefill. The owning rank processes the uncached
+    /// suffix; every padding rank forwards one dummy token into the padding
+    /// page with `slot = 0`, so a full rank never blocks another rank's
+    /// prefill.
+    fn synchronized_prefill(
+        &mut self,
+        owning_rank: usize,
+        owning_slot: usize,
+        req: &Request,
+        cached_tokens: usize,
+        kv_pages: &KimiKvStepPages,
+    ) -> Result<()> {
+        let suffix = &req.prompt_tokens[cached_tokens..];
+        let ep_max_seq_len = suffix.len();
+        for dp_rank in 0..self.dp_world {
+            let seed = self.next_step_seed();
+            let cmd = if dp_rank == owning_rank {
+                StepCommand::Prefill {
+                    input_ids: suffix.to_vec(),
+                    slot: owning_slot,
+                    decode_batch_size: MAX_BATCH_PER_DP,
+                    cached_tokens,
+                    ep_max_seq_len,
+                    kv_pages: kv_pages.clone(),
+                    row: row_options(req),
+                    seed,
+                }
+            } else {
+                // All ranks run prefill so they traverse layers at the same
+                // pace, making exactly one DeepEP dispatch/combine per MoE
+                // layer. The dummy token's KV write lands on the padding page.
+                let padding_page = self.pools[dp_rank].padding_block_id();
+                StepCommand::Prefill {
+                    input_ids: vec![0],
+                    slot: 0,
+                    decode_batch_size: MAX_BATCH_PER_DP,
+                    cached_tokens: 0,
+                    ep_max_seq_len,
+                    kv_pages: KimiKvStepPages::single(vec![padding_page], padding_page),
+                    row: KimiRowOptions::default(),
+                    seed,
+                }
+            };
+            self.send_step_command(dp_rank, "prefill", cmd)?;
+        }
+        Ok(())
+    }
+
+    fn synchronized_decode_admissions(
+        &mut self,
+        batch: Vec<Vec<DecodeAdmission>>,
+        ledger: &mut RequestLedger,
+    ) -> Result<()> {
         let mut rows_by_rank = Vec::with_capacity(self.dp_world);
-        for (dp_rank, rank_batch) in batch.into_iter().enumerate() {
+        for (dp_rank, rank_batch) in batch.into_iter().enumerate().take(self.dp_world) {
             let seed = self.next_step_seed();
             let padding_page = self.pools[dp_rank].padding_block_id();
-            let mut rows = self.ranks[dp_rank]
-                .schedule_active_decode_inputs(&self.pools[dp_rank])
+            let mut rows = self
+                .schedule_active_decode_inputs(dp_rank, ledger)
                 .into_iter()
                 .map(DecodeBatchRow::Active)
                 .collect::<Vec<_>>();
@@ -567,13 +627,12 @@ impl DpCoordinator {
                 let message = format!(
                     "Kimi-K2 DP rank {dp_rank} decode rows exceed arena capacity {MAX_BATCH_PER_DP}"
                 );
-                self.fail_decode_rows(dp_rank, rows, &message);
-                send_step_command(
-                    &self.step_txs[dp_rank],
+                self.fail_decode_rows(dp_rank, rows, &message, ledger);
+                self.send_step_command(
                     dp_rank,
                     "decode admission overflow padding",
                     build_padding_decode_command(seed, padding_page),
-                );
+                )?;
                 rows_by_rank.push(Vec::new());
                 continue;
             }
@@ -583,45 +642,49 @@ impl DpCoordinator {
             } else {
                 build_decode_command_from_rows(&rows, seed, padding_page)
             };
-            send_step_command(&self.step_txs[dp_rank], dp_rank, "decode admission", cmd);
+            self.send_step_command(dp_rank, "decode admission", cmd)?;
             rows_by_rank.push(rows);
         }
 
-        for (dp_rank, rows) in rows_by_rank.into_iter().enumerate() {
-            let reports = match self.result_rxs[dp_rank].recv() {
-                Ok(StepResult::Decode(Ok(reports))) => reports,
-                Ok(StepResult::Decode(Err(err))) => {
-                    abort_poisoned_step(dp_rank, "decode admission", &format!("{err:#}"))
+        let results = self.recv_all_results("decode admission")?;
+        for (dp_rank, result) in results.into_iter().enumerate() {
+            let reports = match result {
+                StepResult::Decode(Ok(reports)) => reports,
+                StepResult::Decode(Err(err)) => {
+                    self.poisoned = true;
+                    return Err(anyhow!(
+                        "Kimi-K2 DP rank {dp_rank} poisoned the decode admission step: {err:#}"
+                    ));
                 }
-                Ok(StepResult::Prefill(_)) => abort_poisoned_step(
-                    dp_rank,
-                    "decode admission",
-                    "returned prefill result during decode admission",
-                ),
-                Err(_) => abort_dropped_result_channel(dp_rank, "decode admission"),
+                StepResult::Prefill(_) => {
+                    self.poisoned = true;
+                    return Err(anyhow!(
+                        "Kimi-K2 DP rank {dp_rank} returned a prefill result during decode admission"
+                    ));
+                }
             };
-
+            let rows = std::mem::take(&mut rows_by_rank[dp_rank]);
             if rows.is_empty() {
                 continue;
             }
-
+            ensure!(
+                reports.len() == rows.len(),
+                "Kimi-K2 DP rank {dp_rank} returned {} decode reports for {} rows",
+                reports.len(),
+                rows.len()
+            );
             for (row, report) in rows.into_iter().zip(reports) {
                 match row {
                     DecodeBatchRow::Active(input) => {
-                        let pool = &self.pools[dp_rank];
-                        self.ranks[dp_rank].process_decode_report(
-                            input.slot,
-                            &report,
-                            &self.stop_token_ids,
-                            pool,
-                        );
+                        self.process_decode_report(dp_rank, input.slot, &report, ledger);
                     }
                     DecodeBatchRow::Admission(admission) => {
-                        self.install_decode_admission_result(dp_rank, *admission, &report);
+                        self.install_decode_admission_result(dp_rank, *admission, &report, ledger);
                     }
                 }
             }
         }
+        Ok(())
     }
 
     fn install_decode_admission_result(
@@ -629,171 +692,337 @@ impl DpCoordinator {
         dp_rank: usize,
         admission: DecodeAdmission,
         report: &KimiOneTokenForwardReport,
+        ledger: &mut RequestLedger,
     ) {
-        let DecodeAdmission { slot, req, mut kv } = admission;
+        let DecodeAdmission {
+            slot,
+            id,
+            prompt_len,
+            max_tokens,
+            stop_policy,
+            options,
+            mut kv,
+            ..
+        } = admission;
         let token_id = report.local_next_token_global_id;
         if let Err(err) = kv.apply_prefill(token_id, &self.pools[dp_rank]) {
-            let message = format!("Kimi-K2 admission KV bookkeeping failed: {err:#}");
-            error!("{message}");
-            let _ = req.token_tx.send(TokenEvent::Error {
-                message,
-                prompt_tokens: req.prompt_tokens.len(),
-                completion_tokens: 0,
-            });
+            fail_or_retire(
+                id,
+                format!("Kimi-K2 admission KV bookkeeping failed: {err:#}"),
+                ledger,
+            );
             return;
         }
-        if !req.params.ignore_eos && self.stop_token_ids.contains(&token_id) {
-            let _ = req.token_tx.send(TokenEvent::Finished {
-                finish_reason: FinishReason::Stop,
-                prompt_tokens: req.prompt_tokens.len(),
-                completion_tokens: 0,
-            });
+        if emit_generated_token(
+            id,
+            token_id,
+            report.logprob.clone(),
+            &stop_policy,
+            &self.stop_token_ids,
+            max_tokens,
+            ledger,
+        ) {
             return;
         }
-        if req
-            .token_tx
-            .send(TokenEvent::Token {
-                id: token_id,
-                logprob: report.logprob.clone(),
-            })
-            .is_err()
-        {
-            return;
-        }
-
-        let completion_tokens = 1;
-        if completion_tokens >= req.max_tokens {
-            let _ = req.token_tx.send(TokenEvent::Finished {
-                finish_reason: FinishReason::Length,
-                prompt_tokens: req.prompt_tokens.len(),
-                completion_tokens,
-            });
-            return;
-        }
-
-        let options = row_options(&req);
         self.ranks[dp_rank].slots[slot] = Some(RequestState {
-            token_tx: req.token_tx,
-            prompt_len: req.prompt_tokens.len(),
-            completion_tokens,
-            max_tokens: req.max_tokens,
+            id,
+            prompt_len,
+            completion_tokens: ledger.completion_tokens(id),
+            max_tokens,
             last_token: token_id,
+            stop_policy,
             options,
             kv,
         });
     }
 
-    fn fail_decode_rows(&mut self, dp_rank: usize, rows: Vec<DecodeBatchRow>, message: &str) {
-        if rows
-            .iter()
-            .any(|row| matches!(row, DecodeBatchRow::Active(_)))
-        {
-            let err = anyhow::anyhow!(message.to_string());
-            self.ranks[dp_rank].fail_all_active(&err);
+    fn fail_decode_rows(
+        &mut self,
+        dp_rank: usize,
+        rows: Vec<DecodeBatchRow>,
+        message: &str,
+        ledger: &mut RequestLedger,
+    ) {
+        for row in rows {
+            match row {
+                DecodeBatchRow::Active(input) => {
+                    let state = self.ranks[dp_rank].slots[input.slot].take();
+                    if let Some(state) = state {
+                        fail_or_retire(state.id, message.to_string(), ledger);
+                    }
+                }
+                DecodeBatchRow::Admission(admission) => {
+                    fail_or_retire(admission.id, message.to_string(), ledger);
+                }
+            }
+        }
+    }
+
+    fn synchronized_decode_step(&mut self, ledger: &mut RequestLedger) -> Result<()> {
+        for dp_rank in 0..self.dp_world {
+            let seed = self.next_step_seed();
+            let cmd = self.build_decode_command(dp_rank, seed, ledger);
+            self.send_step_command(dp_rank, "decode", cmd)?;
         }
 
-        for row in rows {
-            let DecodeBatchRow::Admission(admission) = row else {
+        let results = self.recv_all_results("decode")?;
+        for (dp_rank, result) in results.into_iter().enumerate() {
+            let reports = match result {
+                StepResult::Decode(Ok(reports)) => reports,
+                StepResult::Decode(Err(err)) => {
+                    self.poisoned = true;
+                    return Err(anyhow!(
+                        "Kimi-K2 DP rank {dp_rank} poisoned the decode step: {err:#}"
+                    ));
+                }
+                StepResult::Prefill(_) => {
+                    self.poisoned = true;
+                    return Err(anyhow!(
+                        "Kimi-K2 DP rank {dp_rank} returned a prefill result during decode"
+                    ));
+                }
+            };
+
+            let active_slots = self.ranks[dp_rank]
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, state)| state.as_ref().map(|_| slot))
+                .collect::<Vec<_>>();
+            if active_slots.is_empty() {
+                continue;
+            }
+            ensure!(
+                reports.len() == active_slots.len(),
+                "Kimi-K2 DP rank {dp_rank} returned {} decode reports for {} active slots",
+                reports.len(),
+                active_slots.len()
+            );
+            for (slot, report) in active_slots.into_iter().zip(reports) {
+                self.process_decode_report(dp_rank, slot, &report, ledger);
+            }
+        }
+        Ok(())
+    }
+
+    fn build_decode_command(
+        &mut self,
+        dp_rank: usize,
+        seed: u64,
+        ledger: &mut RequestLedger,
+    ) -> StepCommand {
+        let inputs = self.schedule_active_decode_inputs(dp_rank, ledger);
+        if inputs.is_empty() {
+            return build_padding_decode_command(seed, self.pools[dp_rank].padding_block_id());
+        }
+        build_decode_command_from_inputs(inputs, seed, self.pools[dp_rank].padding_block_id())
+    }
+
+    /// Allocate this step's KV pages for every active request on a rank and
+    /// collect decode inputs. A failed allocation is failed in the ledger and
+    /// dropped from the slot immediately, keeping the command's rows aligned
+    /// with the slots a result will be paired with.
+    fn schedule_active_decode_inputs(
+        &mut self,
+        dp_rank: usize,
+        ledger: &mut RequestLedger,
+    ) -> Vec<DecodeInput> {
+        let mut inputs = Vec::new();
+        for slot in 0..self.ranks[dp_rank].slots.len() {
+            let Some(state) = self.ranks[dp_rank].slots[slot].as_mut() else {
                 continue;
             };
-            let _ = admission.req.token_tx.send(TokenEvent::Error {
-                message: message.to_string(),
-                prompt_tokens: admission.req.prompt_tokens.len(),
-                completion_tokens: 0,
-            });
+            match state.kv.schedule_decode(&self.pools[dp_rank]) {
+                Ok(()) => inputs.push(DecodeInput {
+                    slot,
+                    token_id: state.last_token,
+                    append_position: state.prompt_len + state.completion_tokens - 1,
+                    options: state.options,
+                    pages: state.kv.step_page_indices(1),
+                }),
+                Err(err) => {
+                    let id = state.id;
+                    let message = format!(
+                        "Kimi-K2 decode KV block accounting violated full-lifetime reservation: {err}"
+                    );
+                    self.ranks[dp_rank].slots[slot] = None;
+                    fail_or_retire(id, message, ledger);
+                }
+            }
         }
+        inputs
     }
 
-    /// `cached_tokens` is the request's prefix-cache hit length: the owning
-    /// rank forwards only the uncached suffix, so EP scratch and padding
-    /// ranks size against the suffix, not the full prompt.
-    fn synchronized_prefill(
+    fn process_decode_report(
         &mut self,
-        owning_rank: usize,
-        prefill_slots: &[usize],
-        req: &GenerateRequest,
-        cached_tokens: usize,
-        kv_pages: &KimiKvStepPages,
+        dp_rank: usize,
+        slot: usize,
+        report: &KimiOneTokenForwardReport,
+        ledger: &mut RequestLedger,
     ) {
-        let suffix = &req.prompt_tokens[cached_tokens..];
-        let ep_max_seq_len = suffix.len();
-        debug_assert_eq!(prefill_slots.len(), self.dp_world);
-        for (dp_rank, slot) in prefill_slots
-            .iter()
-            .copied()
-            .enumerate()
-            .take(self.dp_world)
-        {
-            let seed = self.next_step_seed();
-            let cmd = if dp_rank == owning_rank {
-                StepCommand::Prefill {
-                    input_ids: suffix.to_vec(),
-                    slot,
-                    decode_batch_size: MAX_BATCH_PER_DP,
-                    cached_tokens,
-                    ep_max_seq_len,
-                    kv_pages: kv_pages.clone(),
-                    row: row_options(req),
-                    seed,
-                }
-            } else {
-                // All ranks run prefill so they traverse layers at the same
-                // pace, making exactly 1 DeepEP dispatch/combine per MoE layer.
-                // The dummy token's KV write lands on the rank's padding page.
-                let padding_page = self.pools[dp_rank].padding_block_id();
-                StepCommand::Prefill {
-                    input_ids: vec![0],
-                    slot,
-                    decode_batch_size: MAX_BATCH_PER_DP,
-                    cached_tokens: 0,
-                    ep_max_seq_len,
-                    kv_pages: KimiKvStepPages::single(vec![padding_page], padding_page),
-                    row: KimiRowOptions::default(),
-                    seed,
-                }
-            };
-            send_step_command(&self.step_txs[dp_rank], dp_rank, "prefill", cmd);
+        let Some(state) = self.ranks[dp_rank].slots[slot].as_mut() else {
+            return;
+        };
+        let token_id = report.local_next_token_global_id;
+        if let Err(err) = state.kv.apply_decode(token_id, &self.pools[dp_rank]) {
+            let id = state.id;
+            let message = format!("Kimi-K2 decode KV bookkeeping failed: {err:#}");
+            self.ranks[dp_rank].slots[slot] = None;
+            fail_or_retire(id, message, ledger);
+            return;
+        }
+
+        let finished = emit_generated_token(
+            state.id,
+            token_id,
+            report.logprob.clone(),
+            &state.stop_policy,
+            &self.stop_token_ids,
+            state.max_tokens,
+            ledger,
+        );
+        if finished {
+            self.ranks[dp_rank].slots[slot] = None;
+        } else {
+            state.completion_tokens = ledger.completion_tokens(state.id);
+            state.last_token = token_id;
         }
     }
 
-    fn synchronized_decode_step(&mut self) {
-        // Build per-rank decode commands
-        for dp_rank in 0..self.dp_world {
-            let seed = self.next_step_seed();
-            let cmd = self.ranks[dp_rank].build_decode_command(&self.pools[dp_rank], seed);
-            send_step_command(&self.step_txs[dp_rank], dp_rank, "decode", cmd);
+    fn send_step_command(
+        &mut self,
+        dp_rank: usize,
+        phase: &str,
+        command: StepCommand,
+    ) -> Result<()> {
+        if self.step_txs[dp_rank].send(command).is_err() {
+            self.poisoned = true;
+            return Err(anyhow!(
+                "Kimi-K2 DP rank {dp_rank} forward thread dropped before {phase}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Collect exactly one result per rank, indexed by rank, and fail fast on
+    /// the first rank error. A failed rank may still be inside a device
+    /// collective its peers need; blocking on those peers would hang, so the
+    /// coordinator poisons itself and returns instead.
+    fn recv_all_results(&mut self, phase: &str) -> Result<Vec<StepResult>> {
+        let mut collected: Vec<Option<StepResult>> = (0..self.dp_world).map(|_| None).collect();
+        let mut remaining = (0..self.dp_world).collect::<Vec<_>>();
+
+        while !remaining.is_empty() {
+            let (rank, result) = {
+                let mut select = Select::new();
+                for &rank in &remaining {
+                    select.recv(&self.result_rxs[rank]);
+                }
+                let operation = select.select();
+                let rank = remaining[operation.index()];
+                (rank, operation.recv(&self.result_rxs[rank]))
+            };
+            remaining.retain(|&candidate| candidate != rank);
+
+            match result {
+                Ok(StepResult::Decode(Err(err)) | StepResult::Prefill(Err(err))) => {
+                    self.poisoned = true;
+                    return Err(anyhow!(
+                        "Kimi-K2 DP rank {rank} poisoned the {phase} step: {err:#}"
+                    ));
+                }
+                Ok(result) => {
+                    collected[rank] = Some(result);
+                }
+                Err(err) => {
+                    self.poisoned = true;
+                    return Err(anyhow!(
+                        "Kimi-K2 DP rank {rank} dropped its {phase} result: {err}"
+                    ));
+                }
+            }
         }
 
-        // Collect results from all ranks. A rank-level error means that rank
-        // bailed without completing the step's EP collectives while the other
-        // ranks are parked inside them — there is no recovery, only a silent
-        // engine-wide hang. Crash loudly instead (#239 verification found
-        // exactly this deadlock).
-        for dp_rank in 0..self.dp_world {
-            let result = match self.result_rxs[dp_rank].recv() {
-                Ok(StepResult::Decode(Ok(reports))) => reports,
-                Ok(StepResult::Decode(Err(err))) => {
-                    abort_poisoned_step(dp_rank, "decode", &format!("{err:#}"))
-                }
-                Ok(StepResult::Prefill(_)) => {
-                    abort_poisoned_step(dp_rank, "decode", "returned prefill result during decode")
-                }
-                Err(_) => abort_dropped_result_channel(dp_rank, "decode"),
-            };
+        Ok(collected
+            .into_iter()
+            .map(|result| result.expect("every DP rank produced one result"))
+            .collect())
+    }
+}
 
-            let pool = &self.pools[dp_rank];
-            self.ranks[dp_rank].process_decode_results(result, &self.stop_token_ids, pool);
+impl Drop for DpCoordinator {
+    fn drop(&mut self) {
+        if self.poisoned {
+            error!(
+                "Kimi-K2 DP coordinator poisoned: leaking rank threads rather than \
+                 tearing down a DeepEP symmetric window under its peers"
+            );
+            std::mem::forget(std::mem::take(&mut self.step_txs));
+            std::mem::forget(std::mem::take(&mut self.result_rxs));
+            std::mem::forget(std::mem::take(&mut self.executors));
+            std::mem::forget(std::mem::take(&mut self.handles));
+            return;
+        }
+
+        for tx in &self.step_txs {
+            let _ = tx.send(StepCommand::Shutdown);
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Scheduler for DpCoordinator {
+    fn submit(&mut self, request: QueuedRequest) {
+        self.pending.push_back(request);
+    }
+
+    fn step(&mut self, ledger: &mut RequestLedger) -> Result<()> {
+        self.prune_aborted_slots(ledger);
+        self.sanitize_pending(ledger);
+
+        if self.admit_decode_admissions(ledger)? {
+            return Ok(());
+        }
+        self.admit_prefill_head(ledger)?;
+
+        self.prune_aborted_slots(ledger);
+        if self.global_active_count() > 0 {
+            self.synchronized_decode_step(ledger)?;
+        }
+        Ok(())
+    }
+
+    fn metrics(&self) -> SchedulerMetrics {
+        let kv_total_blocks = self
+            .pools
+            .iter()
+            .map(|pool| pool.total_blocks() as u64)
+            .sum();
+        let kv_used_blocks = self
+            .pools
+            .iter()
+            .map(|pool| pool.total_blocks().saturating_sub(pool.available_blocks()) as u64)
+            .sum();
+        SchedulerMetrics {
+            kv_total_blocks,
+            kv_used_blocks,
+            num_running_reqs: self.global_active_count() as u64,
+            num_waiting_reqs: self.pending.len() as u64,
+            spec_decode: None,
+            prefix_cache: Some(self.prefix_cache),
         }
     }
 }
 
 impl DpRankState {
     fn active_count(&self) -> usize {
-        self.slots.iter().filter(|s| s.is_some()).count()
+        self.slots.iter().filter(|slot| slot.is_some()).count()
     }
 
     pub(in crate::runner) fn free_slot_count(&self) -> usize {
-        self.slots.iter().filter(|s| s.is_none()).count()
+        self.slots.iter().filter(|slot| slot.is_none()).count()
     }
 
     pub(in crate::runner) fn has_free_slot(&self) -> bool {
@@ -808,154 +1037,33 @@ impl DpRankState {
         self.slots
             .iter()
             .enumerate()
-            .filter_map(|(idx, slot)| slot.is_none().then_some(idx))
+            .filter_map(|(slot, state)| state.is_none().then_some(slot))
             .collect()
-    }
-
-    fn build_decode_command(&mut self, pool: &BlockPool, seed: u64) -> StepCommand {
-        let inputs = self.schedule_active_decode_inputs(pool);
-        if inputs.is_empty() {
-            return build_padding_decode_command(seed, pool.padding_block_id());
-        }
-
-        build_decode_command_from_inputs(inputs, seed, pool.padding_block_id())
-    }
-
-    /// Allocate this step's KV pages for every active request and collect
-    /// decode inputs. Full-lifetime reservation makes allocation failure an
-    /// accounting bug — such a request is failed and dropped, keeping the
-    /// command's rows aligned with the slots a result will be paired with.
-    fn schedule_active_decode_inputs(&mut self, pool: &BlockPool) -> Vec<DecodeInput> {
-        let mut inputs = Vec::new();
-        for slot in 0..self.slots.len() {
-            let Some(state) = self.slots[slot].as_mut() else {
-                continue;
-            };
-            if let Err(err) = state.kv.schedule_decode(pool) {
-                let message = format!(
-                    "Kimi-K2 decode KV block accounting violated full-lifetime reservation: {err}"
-                );
-                error!("{message}");
-                let _ = state.token_tx.send(TokenEvent::Error {
-                    message,
-                    prompt_tokens: state.prompt_len,
-                    completion_tokens: state.completion_tokens,
-                });
-                self.slots[slot] = None;
-                continue;
-            }
-            inputs.push(DecodeInput {
-                slot,
-                token_id: state.last_token,
-                append_position: state.prompt_len + state.completion_tokens - 1,
-                options: state.options,
-                pages: state.kv.step_page_indices(1),
-            });
-        }
-        inputs
-    }
-
-    fn process_decode_results(
-        &mut self,
-        reports: Vec<KimiOneTokenForwardReport>,
-        stop_token_ids: &[u32],
-        pool: &BlockPool,
-    ) {
-        let active_slots: Vec<usize> = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| s.as_ref().map(|_| i))
-            .collect();
-
-        if active_slots.is_empty() {
-            return;
-        }
-
-        for (slot_idx, report) in active_slots.into_iter().zip(reports) {
-            self.process_decode_report(slot_idx, &report, stop_token_ids, pool);
-        }
-    }
-
-    fn process_decode_report(
-        &mut self,
-        slot_idx: usize,
-        report: &KimiOneTokenForwardReport,
-        stop_token_ids: &[u32],
-        pool: &BlockPool,
-    ) {
-        let Some(req) = self.slots[slot_idx].as_mut() else {
-            return;
-        };
-
-        let token_id = report.local_next_token_global_id;
-        req.completion_tokens += 1;
-
-        if let Err(err) = req.kv.apply_decode(token_id, pool) {
-            let message = format!("Kimi-K2 decode KV bookkeeping failed: {err:#}");
-            error!("{message}");
-            let _ = req.token_tx.send(TokenEvent::Error {
-                message,
-                prompt_tokens: req.prompt_len,
-                completion_tokens: req.completion_tokens,
-            });
-            self.slots[slot_idx] = None;
-            return;
-        }
-
-        // EOS outranks the length limit; the stop token itself is not emitted
-        // (same contract as the Qwen schedulers).
-        if !req.options.sampling.ignore_eos && stop_token_ids.contains(&token_id) {
-            let _ = req.token_tx.send(TokenEvent::Finished {
-                finish_reason: FinishReason::Stop,
-                prompt_tokens: req.prompt_len,
-                completion_tokens: req.completion_tokens,
-            });
-            self.slots[slot_idx] = None;
-            return;
-        }
-
-        if req
-            .token_tx
-            .send(TokenEvent::Token {
-                id: token_id,
-                logprob: report.logprob.clone(),
-            })
-            .is_err()
-        {
-            self.slots[slot_idx] = None;
-            return;
-        }
-
-        if req.completion_tokens >= req.max_tokens {
-            let _ = req.token_tx.send(TokenEvent::Finished {
-                finish_reason: FinishReason::Length,
-                prompt_tokens: req.prompt_len,
-                completion_tokens: req.completion_tokens,
-            });
-            self.slots[slot_idx] = None;
-        } else {
-            req.last_token = token_id;
-        }
-    }
-
-    fn fail_all_active(&mut self, err: &anyhow::Error) {
-        let message = format!("{err:#}");
-        for slot in &mut self.slots {
-            if let Some(req) = slot.take() {
-                let _ = req.token_tx.send(TokenEvent::Error {
-                    message: message.clone(),
-                    prompt_tokens: req.prompt_len,
-                    completion_tokens: req.completion_tokens,
-                });
-            }
-        }
     }
 }
 
-/// Padding command for idle ranks: 1 dummy token so the rank participates
-/// in EP collectives without producing real output. The dummy KV write
-/// lands on the rank's padding page.
+fn pick_decode_rank(
+    free_slots: &[Vec<usize>],
+    kv_budgets: &[usize],
+    round_reserved: &[usize],
+    blocks_needed: usize,
+) -> Option<usize> {
+    (0..free_slots.len())
+        .filter(|&rank| {
+            !free_slots[rank].is_empty()
+                && kv_budgets[rank].saturating_sub(round_reserved[rank]) >= blocks_needed
+        })
+        .max_by_key(|&rank| {
+            (
+                free_slots[rank].len(),
+                kv_budgets[rank].saturating_sub(round_reserved[rank]),
+            )
+        })
+}
+
+/// Padding command for idle ranks: one dummy token so the rank participates
+/// in EP collectives without producing real output. The dummy KV write lands
+/// on the rank's padding page.
 fn build_padding_decode_command(seed: u64, padding_page: i32) -> StepCommand {
     StepCommand::Decode {
         token_ids: vec![0],
@@ -1001,31 +1109,6 @@ fn build_decode_command_from_inputs(
         ),
         seed,
     }
-}
-
-fn send_step_command(tx: &Sender<StepCommand>, dp_rank: usize, phase: &str, command: StepCommand) {
-    if tx.send(command).is_err() {
-        error!("fatal: DP rank {dp_rank} forward thread dropped before {phase}");
-        std::process::abort();
-    }
-}
-
-fn abort_dropped_result_channel(dp_rank: usize, phase: &str) -> ! {
-    error!("fatal: DP rank {dp_rank} forward thread dropped during {phase}");
-    std::process::abort();
-}
-
-/// A rank failed (or broke protocol) mid lock-step: it never completed the
-/// step's EP collectives, so the remaining ranks are parked inside them.
-/// There is no recovery path — only a silent engine-wide hang (#239's H200
-/// verification hit exactly this). Crash loudly instead. The message also
-/// goes to stderr directly so it survives processes without a tracing
-/// subscriber (tests).
-fn abort_poisoned_step(dp_rank: usize, phase: &str, detail: &str) -> ! {
-    let message = format!("kimi-k2: fatal: DP rank {dp_rank} poisoned the {phase} step: {detail}");
-    error!("{message}");
-    eprintln!("{message}");
-    std::process::abort();
 }
 
 fn rank_forward_loop(
@@ -1085,35 +1168,184 @@ fn rank_forward_loop(
 
 #[cfg(test)]
 mod tests {
-    use pegainfer_frontend::sampler::SamplingParams;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::sync::Condvar;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    use anyhow::anyhow;
+    use pegainfer_frontend::engine::EnginePhase;
+    use pegainfer_frontend::engine::LiveScheduler;
+    use pegainfer_frontend::engine::RequestControl;
+    use pegainfer_frontend::engine::RequestUpdate;
+    use pegainfer_frontend::engine::StepReceiver;
+    use pegainfer_frontend::engine::Terminal;
+    use pegainfer_frontend::engine::spawn_scheduler;
 
     use super::*;
+    use crate::runner::load_balancer::DpLoadBalancer;
 
-    fn dummy_request(prompt_tokens: Vec<u32>, max_tokens: usize) -> GenerateRequest {
-        let (token_tx, _token_rx) = TokenSink::standalone();
-        GenerateRequest {
-            trace_parent: None,
-            request_id: None,
-            queued_at_unix_s: None,
-            data_parallel_rank: None,
-            prompt_tokens,
-            params: SamplingParams::default(),
-            max_tokens,
-            lora_adapter: None,
-            kv_transfer_params: None,
-            token_tx,
-            logprobs: None,
-            prompt_logprobs: None,
+    const WAIT: Duration = Duration::from_secs(5);
+
+    #[derive(Clone, Debug, Eq, PartialEq)]
+    enum ForwardCall {
+        Prefill {
+            rank: usize,
+            input_ids: Vec<u32>,
+            slot: usize,
+            cached_tokens: usize,
+            pages: Vec<i32>,
+        },
+        Decode {
+            rank: usize,
+            token_ids: Vec<u32>,
+        },
+    }
+
+    #[derive(Default)]
+    struct DecodeGate {
+        state: Mutex<(bool, usize)>,
+        cv: Condvar,
+    }
+
+    impl DecodeGate {
+        fn wait(&self) {
+            let mut state = self.state.lock().expect("decode gate");
+            while !state.0 && state.1 == 0 {
+                state = self.cv.wait(state).expect("decode gate wait");
+            }
+            if !state.0 {
+                state.1 -= 1;
+            }
+        }
+
+        fn allow(&self, permits: usize) {
+            self.state.lock().expect("decode gate").1 += permits;
+            self.cv.notify_all();
+        }
+
+        fn release(&self) {
+            self.state.lock().expect("decode gate").0 = true;
+            self.cv.notify_all();
+        }
+    }
+
+    struct TestExecutor {
+        rank: usize,
+        calls: Arc<Mutex<Vec<ForwardCall>>>,
+        decode_fail: AtomicBool,
+        gate: Option<Arc<DecodeGate>>,
+    }
+
+    impl TestExecutor {
+        fn new(rank: usize, calls: Arc<Mutex<Vec<ForwardCall>>>) -> Self {
+            Self {
+                rank,
+                calls,
+                decode_fail: AtomicBool::new(false),
+                gate: None,
+            }
+        }
+
+        fn with_gate(mut self, gate: Arc<DecodeGate>) -> Self {
+            self.gate = Some(gate);
+            self
+        }
+
+        fn with_decode_failure(self) -> Self {
+            self.decode_fail.store(true, Ordering::SeqCst);
+            self
+        }
+    }
+
+    impl ForwardExecutor for TestExecutor {
+        fn ensure_decode_batch(&self, _decode_batch_size: usize) -> Result<()> {
+            Ok(())
+        }
+
+        fn forward_prefill(
+            &self,
+            input_ids: &[u32],
+            slot: usize,
+            _decode_batch_size: usize,
+            cached_tokens: usize,
+            _ep_max_seq_len: usize,
+            kv_pages: &KimiKvStepPages,
+            _row: KimiRowOptions,
+            _seed: u64,
+        ) -> Result<KimiOneTokenForwardReport> {
+            self.calls
+                .lock()
+                .expect("calls")
+                .push(ForwardCall::Prefill {
+                    rank: self.rank,
+                    input_ids: input_ids.to_vec(),
+                    slot,
+                    cached_tokens,
+                    pages: kv_pages.row(0).expect("prefill row").to_vec(),
+                });
+            Ok(report(self.rank, slot, 1))
+        }
+
+        fn forward_decode_batch(
+            &self,
+            token_ids: &[u32],
+            _append_positions: &[usize],
+            _decode_batch_size: usize,
+            _kv_pages: &KimiKvStepPages,
+            _rows: &[KimiRowOptions],
+            _seed: u64,
+        ) -> Result<Vec<KimiOneTokenForwardReport>> {
+            self.calls.lock().expect("calls").push(ForwardCall::Decode {
+                rank: self.rank,
+                token_ids: token_ids.to_vec(),
+            });
+            if let Some(gate) = &self.gate {
+                gate.wait();
+            }
+            if self.decode_fail.swap(false, Ordering::SeqCst) {
+                return Err(anyhow!("injected decode failure on rank {}", self.rank));
+            }
+            Ok(token_ids
+                .iter()
+                .enumerate()
+                .map(|(row, _)| report(self.rank, row, 2))
+                .collect())
+        }
+
+        fn worker_count(&self) -> usize {
+            1
+        }
+
+        fn gpu_weight_ready_count(&self) -> usize {
+            1
+        }
+    }
+
+    fn report(rank: usize, row: usize, token_id: u32) -> KimiOneTokenForwardReport {
+        KimiOneTokenForwardReport {
+            rank,
+            batch_row: row,
+            input_token_id: 0,
+            local_next_token_id: token_id,
+            local_next_token_global_id: token_id,
+            local_top_logit_f32: 0.0,
+            vocab_start: 0,
+            vocab_rows: 1,
+            dense_layers_executed: 0,
+            moe_layers_executed: 0,
+            logprob: None,
         }
     }
 
     fn test_pool() -> BlockPool {
-        BlockPool::new(16, 1024).expect("test pool")
+        BlockPool::new(16, 32).expect("test pool")
     }
 
-    /// Walk a fresh request through the real kvbm lifecycle to the state
-    /// "prompt prefilled, `completion_tokens` generated, last one dangling",
-    /// so page accounting matches what decode scheduling expects.
     fn dummy_kv(
         pool: &BlockPool,
         prompt_len: usize,
@@ -1121,9 +1353,6 @@ mod tests {
         max_tokens: usize,
         last_token: u32,
     ) -> RequestKv {
-        // Prompt content derives from last_token so distinct requests get
-        // distinct block-hash chains (identical chains would pin each
-        // other's registered blocks via the registry).
         let mut kv = pool.new_request(vec![last_token; prompt_len], max_tokens, None);
         kv.schedule_prefill(prompt_len, pool)
             .expect("prefill blocks");
@@ -1142,302 +1371,336 @@ mod tests {
         max_tokens: usize,
         last_token: u32,
     ) -> RequestState {
-        let (token_tx, _token_rx) = TokenSink::standalone();
         RequestState {
-            token_tx,
+            id: RequestId::new(u64::from(last_token)),
             prompt_len,
             completion_tokens,
             max_tokens,
             last_token,
+            stop_policy: StopPolicy::default(),
             options: KimiRowOptions::default(),
             kv: dummy_kv(pool, prompt_len, completion_tokens, max_tokens, last_token),
         }
     }
 
-    fn dummy_report(token_id: u32) -> KimiOneTokenForwardReport {
-        KimiOneTokenForwardReport {
-            rank: 0,
-            batch_row: 0,
-            input_token_id: 0,
-            local_next_token_id: token_id,
-            local_next_token_global_id: token_id,
-            local_top_logit_f32: 0.0,
-            vocab_start: 0,
-            vocab_rows: 0,
-            dense_layers_executed: 0,
-            moe_layers_executed: 0,
-            logprob: None,
+    fn request(prompt_tokens: Vec<u32>, max_tokens: usize) -> Request {
+        Request {
+            prompt_tokens,
+            params: pegainfer_frontend::sampler::SamplingParams::default(),
+            history_tokens: None,
+            history_marks: Vec::new(),
+            stop_policy: StopPolicy::default(),
+            max_tokens,
+            lora_adapter: None,
+            kv_transfer_params: None,
+            logprobs: None,
+            prompt_logprobs: None,
+            trace_parent: None,
+            client_label: None,
         }
     }
 
-    fn test_coordinator(dp_world: usize) -> DpCoordinator {
-        DpCoordinator {
-            dp_world,
-            ranks: (0..dp_world)
-                .map(|_| DpRankState {
-                    slots: (0..MAX_BATCH_PER_DP).map(|_| None).collect(),
-                })
-                .collect(),
-            pools: (0..dp_world).map(|_| test_pool()).collect(),
-            executors: Vec::new(),
-            step_txs: Vec::new(),
-            result_rxs: Vec::new(),
-            stop_token_ids: Vec::new(),
-            rng: rand::SeedableRng::seed_from_u64(0),
+    #[derive(Clone, Copy)]
+    struct Pending {
+        id: RequestId,
+    }
+
+    struct Harness {
+        live: LiveScheduler,
+        steps: StepCollector,
+    }
+
+    impl Harness {
+        fn spawn(coordinator: DpCoordinator) -> Self {
+            let mut live = spawn_scheduler("kimi-k2-dp-test", coordinator);
+            let steps = StepCollector::new(
+                live.handle
+                    .take_steps()
+                    .expect("a fresh scheduler yields its step stream once"),
+            );
+            Self { live, steps }
+        }
+
+        fn submit(&self, request: Request) -> (RequestControl, Pending) {
+            let control = self.live.handle.submit(request);
+            let id = control.id();
+            (control, Pending { id })
+        }
+
+        fn collect(&mut self, pending: Pending) -> (Vec<u32>, Terminal) {
+            self.steps.collect(pending)
+        }
+
+        fn shutdown(self) {
+            let Self { live, steps } = self;
+            let LiveScheduler {
+                handle,
+                join,
+                health: _,
+            } = live;
+            drop(handle);
+            drop(steps);
+            join.join().expect("scheduler driver exits cleanly");
         }
     }
 
-    #[test]
-    fn sparse_decode_slot_keeps_stable_arena_capacity() {
-        let pool = test_pool();
-        let mut rank = DpRankState {
-            slots: (0..MAX_BATCH_PER_DP).map(|_| None).collect(),
-        };
-        rank.slots[MAX_BATCH_PER_DP - 1] = Some(dummy_state(&pool, 4, 3, 16, 123));
+    struct StepCollector {
+        steps: StepReceiver,
+        buffered: std::collections::HashMap<RequestId, VecDeque<RequestUpdate>>,
+    }
 
-        let StepCommand::Decode {
-            token_ids,
-            positions,
-            decode_batch_size,
-            kv_pages,
-            rows,
-            seed,
-        } = rank.build_decode_command(&pool, 7)
-        else {
-            panic!("decode command expected");
-        };
+    impl StepCollector {
+        fn new(steps: StepReceiver) -> Self {
+            Self {
+                steps,
+                buffered: std::collections::HashMap::new(),
+            }
+        }
 
-        assert_eq!(decode_batch_size, MAX_BATCH_PER_DP);
-        assert_eq!(token_ids, vec![123]);
-        assert_eq!(positions, vec![6]);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].logprobs, None);
-        // 6 KV tokens + this step's append fit one 16-token page.
-        assert_eq!(kv_pages.rows(), 1);
-        assert_eq!(kv_pages.row(0).expect("row 0").len(), 1);
-        assert_eq!(seed, 7);
+        fn next_for(&mut self, pending: Pending, deadline: Instant) -> RequestUpdate {
+            loop {
+                if let Some(update) = self
+                    .buffered
+                    .get_mut(&pending.id)
+                    .and_then(VecDeque::pop_front)
+                {
+                    return update;
+                }
+                match self.steps.try_recv() {
+                    Ok(step) => {
+                        for update in step.updates {
+                            self.buffered
+                                .entry(update.id)
+                                .or_default()
+                                .push_back(update);
+                        }
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "no step for {} within {WAIT:?}",
+                            pending.id
+                        );
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        panic!("step stream closed before {} finished", pending.id)
+                    }
+                }
+            }
+        }
+
+        fn collect(&mut self, pending: Pending) -> (Vec<u32>, Terminal) {
+            let deadline = Instant::now() + WAIT;
+            let mut tokens = Vec::new();
+            loop {
+                let update = self.next_for(pending, deadline);
+                tokens.extend(update.tokens);
+                if let Some(terminal) = update.terminal {
+                    return (tokens, terminal);
+                }
+            }
+        }
+    }
+
+    fn wait_until(mut predicate: impl FnMut() -> bool) {
+        let deadline = Instant::now() + WAIT;
+        while Instant::now() < deadline {
+            if predicate() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        panic!("condition not met within {WAIT:?}");
+    }
+
+    fn decode_call_count(calls: &Arc<Mutex<Vec<ForwardCall>>>) -> usize {
+        calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .filter(|call| matches!(call, ForwardCall::Decode { .. }))
+            .count()
     }
 
     #[test]
-    fn decode_rows_merge_active_decode_and_new_admission() {
-        let pool = test_pool();
-        let mut sampling_req = dummy_request(vec![99], 8);
-        sampling_req.params.temperature = 0.8;
-        sampling_req.params.top_p = 0.9;
-        let mut admission_kv = pool.new_request(vec![99], 8, None);
-        admission_kv
-            .schedule_prefill(1, &pool)
-            .expect("admission prefill block");
-        let batch_rows = vec![
-            DecodeBatchRow::Active(DecodeInput {
-                token_id: 11,
-                append_position: 5,
-                slot: 3,
-                options: KimiRowOptions {
-                    logprobs: Some(4),
-                    sampling: SamplingParams::default(),
-                },
-                pages: vec![5],
-            }),
-            DecodeBatchRow::Admission(Box::new(DecodeAdmission {
-                slot: 7,
-                req: sampling_req,
-                kv: admission_kv,
-            })),
+    fn full_rank_does_not_block_prefill_on_another_rank() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let executors: Vec<Box<dyn ForwardExecutor + Send>> = vec![
+            Box::new(TestExecutor::new(0, Arc::clone(&calls))),
+            Box::new(TestExecutor::new(1, Arc::clone(&calls))),
         ];
+        let pools = vec![test_pool(), test_pool()];
+        let mut coordinator =
+            DpCoordinator::new(executors, Vec::new(), 7, pools, DpLoadBalancer::new(2));
 
-        let StepCommand::Decode {
-            token_ids,
-            positions,
-            decode_batch_size,
-            kv_pages,
-            rows,
-            seed,
-        } = build_decode_command_from_rows(&batch_rows, 42, pool.padding_block_id())
-        else {
-            panic!("decode command expected");
-        };
-
-        assert_eq!(decode_batch_size, MAX_BATCH_PER_DP);
-        assert_eq!(token_ids, vec![11, 99]);
-        assert_eq!(positions, vec![5, 0]);
-        assert_eq!(rows[0].logprobs, Some(4));
-        assert!(rows[0].sampling.is_greedy());
-        assert_eq!(rows[1].logprobs, None);
-        assert!(!rows[1].sampling.is_greedy());
-        assert!((rows[1].sampling.temperature - 0.8).abs() < f32::EPSILON);
-        assert_eq!(kv_pages.rows(), 2);
-        assert_eq!(kv_pages.row(0).expect("active row"), &[5]);
-        assert_eq!(kv_pages.row(1).expect("admission row").len(), 1);
-        assert_eq!(seed, 42);
-    }
-
-    #[test]
-    fn padding_decode_uses_stable_arena_capacity() {
-        let StepCommand::Decode {
-            token_ids,
-            positions,
-            decode_batch_size,
-            kv_pages,
-            rows,
-            seed: _,
-        } = build_padding_decode_command(1, 0)
-        else {
-            panic!("decode command expected");
-        };
-
-        assert_eq!(decode_batch_size, MAX_BATCH_PER_DP);
-        assert_eq!(token_ids, vec![0]);
-        assert_eq!(positions, vec![0]);
-        assert_eq!(rows.len(), 1);
-        assert!(rows[0].sampling.is_greedy());
-        // The dummy row's single KV write lands on the padding page.
-        assert_eq!(kv_pages.rows(), 1);
-        assert_eq!(kv_pages.row(0).expect("padding row"), &[0]);
-    }
-
-    #[test]
-    fn decode_report_finishes_with_stop_at_eos() {
-        let pool = test_pool();
-        let mut rank = DpRankState {
-            slots: (0..MAX_BATCH_PER_DP).map(|_| None).collect(),
-        };
-        let (token_tx, mut token_rx) = TokenSink::standalone();
-        let mut kv = dummy_kv(&pool, 4, 1, 16, 7);
-        kv.schedule_decode(&pool).expect("decode block");
-        rank.slots[0] = Some(RequestState {
-            token_tx,
-            prompt_len: 4,
-            completion_tokens: 1,
-            max_tokens: 16,
-            last_token: 7,
-            options: KimiRowOptions::default(),
-            kv,
-        });
-
-        rank.process_decode_report(0, &dummy_report(163_586), &[163_586], &pool);
-
-        assert!(rank.slots[0].is_none());
-        let Ok((
-            _,
-            TokenEvent::Finished {
-                finish_reason,
-                completion_tokens,
-                ..
-            },
-        )) = token_rx.try_recv()
-        else {
-            panic!("expected Finished event");
-        };
-        assert_eq!(finish_reason, FinishReason::Stop);
-        assert_eq!(completion_tokens, 2);
-        // The stop token itself is not emitted.
-        assert!(token_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn decode_report_honors_ignore_eos() {
-        let pool = test_pool();
-        let mut rank = DpRankState {
-            slots: (0..MAX_BATCH_PER_DP).map(|_| None).collect(),
-        };
-        let (token_tx, mut token_rx) = TokenSink::standalone();
-        let mut kv = dummy_kv(&pool, 4, 1, 16, 7);
-        kv.schedule_decode(&pool).expect("decode block");
-        rank.slots[0] = Some(RequestState {
-            token_tx,
-            prompt_len: 4,
-            completion_tokens: 1,
-            max_tokens: 16,
-            last_token: 7,
-            options: KimiRowOptions {
-                logprobs: None,
-                sampling: SamplingParams {
-                    ignore_eos: true,
-                    ..SamplingParams::default()
-                },
-            },
-            kv,
-        });
-
-        rank.process_decode_report(0, &dummy_report(163_586), &[163_586], &pool);
-
-        assert!(rank.slots[0].is_some());
-        let Ok((_, TokenEvent::Token { id, .. })) = token_rx.try_recv() else {
-            panic!("expected Token event");
-        };
-        assert_eq!(id, 163_586);
-    }
-
-    #[test]
-    fn rank_kv_budget_reserves_remaining_lifetime_of_active_requests() {
-        let mut coordinator = test_coordinator(1);
-        let baseline_available = coordinator.pools[0].available_blocks();
-        let baseline_budget = coordinator.rank_kv_budget(0);
-        assert_eq!(baseline_budget, baseline_available);
-
-        // prompt 16, max_tokens 100: peak lifetime draw is
-        // ceil((16 + 100)/16) = 8 blocks (kvbm provisions the final
-        // dangling token's block even though its KV is never written).
-        // At every decode point, held + future must cover that peak —
-        // otherwise concurrent long-output requests are over-admitted and
-        // die mid-decode, the exact failure #239 exists to prevent. The
-        // upper bound caps the waste from the held-blocks lower bound
-        // (kvbm keeps a staged spare beyond ceil(kv_tokens/bs)).
-        let lifetime = (16usize + 100).div_ceil(16);
-        for completion in [1usize, 10, 16, 17, 99] {
-            // Distinct token content per iteration: identical chains would
-            // hash-match earlier iterations' registered blocks and pin them,
-            // skewing the held-block measurement.
-            let mut state = dummy_state(
-                &coordinator.pools[0],
-                16,
-                completion,
-                100,
-                completion as u32,
-            );
-            state.max_tokens = 100;
-            coordinator.ranks[0].slots[0] = Some(state);
-
-            let reserved = baseline_budget - coordinator.rank_kv_budget(0);
-            let held = baseline_available - coordinator.pools[0].available_blocks();
-            assert!(
-                reserved >= lifetime,
-                "completion={completion}: held {held} + future only covers \
-                 {reserved} of the {lifetime}-block lifetime"
-            );
-            assert!(
-                reserved <= lifetime + 2,
-                "completion={completion}: reserving {reserved} blocks for a \
-                 {lifetime}-block lifetime wastes the pool"
-            );
-            coordinator.ranks[0].slots[0] = None;
-        }
-        assert_eq!(coordinator.rank_kv_budget(0), baseline_budget);
-    }
-
-    #[test]
-    fn prefill_padding_slots_avoid_active_requests() {
-        let mut coordinator = test_coordinator(2);
-        let state = dummy_state(&coordinator.pools[0], 4, 1, 16, 10);
-        coordinator.ranks[0].slots[0] = Some(state);
-
-        let slots = coordinator
-            .prefill_slots_for(1, 3)
-            .expect("rank 0 has a free padding slot");
-
-        assert_ne!(slots[0], 0);
-        assert_eq!(slots[1], 3);
-    }
-
-    #[test]
-    fn prefill_waits_when_any_padding_rank_is_full() {
-        let mut coordinator = test_coordinator(2);
-        for slot in 0..MAX_BATCH_PER_DP {
-            let state = dummy_state(&coordinator.pools[0], 4, 1, 16, slot as u32);
+        let padding_page = coordinator.pools[0].padding_block_id();
+        let states = (0..MAX_BATCH_PER_DP)
+            .map(|slot| dummy_state(&coordinator.pools[0], 4, 1, 16, slot as u32))
+            .collect::<Vec<_>>();
+        for (slot, state) in states.into_iter().enumerate() {
             coordinator.ranks[0].slots[slot] = Some(state);
         }
 
-        assert!(coordinator.prefill_slots_for(1, 3).is_none());
+        let req = request(vec![11, 12, 13], 4);
+        let mut kv =
+            coordinator.pools[1].new_request(req.prompt_tokens.clone(), req.max_tokens, None);
+        kv.schedule_prefill(3, &coordinator.pools[1])
+            .expect("owner prefill blocks");
+        let pages = KimiKvStepPages::single(
+            kv.step_page_indices(3),
+            coordinator.pools[1].padding_block_id(),
+        );
+
+        coordinator
+            .synchronized_prefill(1, 3, &req, 0, &pages)
+            .expect("prefill commands");
+        coordinator
+            .recv_all_results("prefill")
+            .expect("prefill results");
+
+        let calls = calls.lock().expect("calls");
+        let rank0 = calls
+            .iter()
+            .find(|call| matches!(call, ForwardCall::Prefill { rank: 0, .. }))
+            .expect("rank 0 padding prefill");
+        assert_eq!(
+            rank0,
+            &ForwardCall::Prefill {
+                rank: 0,
+                input_ids: vec![0],
+                slot: 0,
+                cached_tokens: 0,
+                pages: vec![padding_page],
+            }
+        );
+        let rank1 = calls
+            .iter()
+            .find(|call| matches!(call, ForwardCall::Prefill { rank: 1, .. }))
+            .expect("rank 1 owned prefill");
+        assert_eq!(
+            rank1,
+            &ForwardCall::Prefill {
+                rank: 1,
+                input_ids: vec![11, 12, 13],
+                slot: 3,
+                cached_tokens: 0,
+                pages: vec![1],
+            }
+        );
+
+        drop(calls);
+        drop(coordinator);
+    }
+
+    #[test]
+    fn load_balancer_skips_a_kv_exhausted_rank_with_more_slots() {
+        let pool = test_pool();
+        let mut rank0 = DpRankState {
+            slots: (0..MAX_BATCH_PER_DP).map(|_| None).collect(),
+        };
+        let mut rank1 = DpRankState {
+            slots: (0..MAX_BATCH_PER_DP).map(|_| None).collect(),
+        };
+        for slot in 0..2 {
+            rank0.slots[slot] = Some(dummy_state(&pool, 4, 1, 16, slot as u32));
+        }
+        for slot in 0..6 {
+            rank1.slots[slot] = Some(dummy_state(&pool, 4, 1, 16, 100 + slot as u32));
+        }
+
+        let lb = DpLoadBalancer::new(2);
+        assert_eq!(lb.pick_rank(&[rank0, rank1], &[1, 100], 2), Some(1));
+
+        let mut rank0 = DpRankState {
+            slots: (0..MAX_BATCH_PER_DP).map(|_| None).collect(),
+        };
+        let mut rank1 = DpRankState {
+            slots: (0..MAX_BATCH_PER_DP).map(|_| None).collect(),
+        };
+        for slot in 0..2 {
+            rank0.slots[slot] = Some(dummy_state(&pool, 4, 1, 16, slot as u32));
+        }
+        for slot in 0..6 {
+            rank1.slots[slot] = Some(dummy_state(&pool, 4, 1, 16, 100 + slot as u32));
+        }
+        assert_eq!(lb.pick_rank(&[rank0, rank1], &[100, 100], 2), Some(0));
+    }
+
+    #[test]
+    fn poisoned_rank_fails_the_open_request_without_hanging() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let executors: Vec<Box<dyn ForwardExecutor + Send>> = vec![
+            Box::new(TestExecutor::new(0, Arc::clone(&calls))),
+            Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_decode_failure()),
+        ];
+        let pools = vec![test_pool(), test_pool()];
+        let coordinator =
+            DpCoordinator::new(executors, Vec::new(), 11, pools, DpLoadBalancer::new(2));
+        let mut harness = Harness::spawn(coordinator);
+
+        let (_control, pending) = harness.submit(request(vec![1, 2, 3], 4));
+        let (_, terminal) = harness.collect(pending);
+        match terminal {
+            Terminal::Failed { message, .. } => assert!(
+                message.contains("injected decode failure"),
+                "the write-off must carry the rank error: {message}"
+            ),
+            other => panic!("a poisoned rank must fail open requests, got {other:?}"),
+        }
+        assert_eq!(harness.live.health.phase(), EnginePhase::Failed);
+        harness.shutdown();
+    }
+
+    #[test]
+    fn abort_retires_queued_and_active_requests_and_releases_kv() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(DecodeGate::default());
+        let executors: Vec<Box<dyn ForwardExecutor + Send>> = vec![
+            Box::new(TestExecutor::new(0, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
+            Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
+        ];
+        let pools = vec![
+            BlockPool::new(16, 32).expect("pool 0"),
+            BlockPool::new(16, 32).expect("pool 1"),
+        ];
+        let baseline = pools
+            .iter()
+            .map(|pool| (pool.total_blocks() - pool.available_blocks()) as u64)
+            .sum::<u64>();
+        let coordinator =
+            DpCoordinator::new(executors, Vec::new(), 13, pools, DpLoadBalancer::new(2));
+        let harness = Harness::spawn(coordinator);
+
+        let (a_control, _a) = harness.submit(request(vec![1, 2, 3, 4, 5], 8));
+        wait_until(|| decode_call_count(&calls) >= 2);
+
+        let (b_control, _b) = harness.submit(request(vec![11, 12, 13], 8));
+        b_control.abort();
+        gate.allow(2);
+
+        wait_until(|| {
+            decode_call_count(&calls) >= 4
+                && harness.live.handle.metrics().kv_used_blocks > baseline
+        });
+        let occupied = harness.live.handle.metrics();
+        assert_eq!(occupied.kv_total_blocks, 64);
+        assert!(occupied.kv_used_blocks > baseline);
+        assert!(
+            !calls
+                .lock()
+                .expect("calls")
+                .iter()
+                .any(|call| matches!(call, ForwardCall::Prefill { input_ids, .. } if input_ids.first() == Some(&11))),
+            "an aborted queued request must never reach forward_prefill"
+        );
+
+        a_control.abort();
+        gate.release();
+        wait_until(|| {
+            let metrics = harness.live.handle.metrics();
+            metrics.num_running_reqs == 0 && metrics.kv_used_blocks == baseline
+        });
+        harness.shutdown();
     }
 }

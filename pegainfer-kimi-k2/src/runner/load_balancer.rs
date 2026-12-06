@@ -10,13 +10,22 @@ impl DpLoadBalancer {
         Self { dp_world }
     }
 
-    pub(super) fn pick_rank(self, ranks: &[DpRankState]) -> Option<usize> {
+    /// Pick the rank with both a free slot and enough KV budget, preferring
+    /// the most free slots and breaking ties on the larger KV budget.
+    pub(super) fn pick_rank(
+        self,
+        ranks: &[DpRankState],
+        kv_budgets: &[usize],
+        blocks_needed: usize,
+    ) -> Option<usize> {
         debug_assert_eq!(ranks.len(), self.dp_world);
+        debug_assert_eq!(kv_budgets.len(), ranks.len());
         ranks
             .iter()
+            .zip(kv_budgets)
             .enumerate()
-            .filter(|(_, r)| r.has_free_slot())
-            .max_by_key(|(_, r)| r.free_slot_count())
-            .map(|(i, _)| i)
+            .filter(|(_, (rank, budget))| rank.has_free_slot() && **budget >= blocks_needed)
+            .max_by_key(|(_, (rank, budget))| (rank.free_slot_count(), **budget))
+            .map(|(index, _)| index)
     }
 }

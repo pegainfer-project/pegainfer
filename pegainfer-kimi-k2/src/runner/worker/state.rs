@@ -255,8 +255,9 @@ impl KimiRankThreadState {
 
         let local_heads = self.local_dims.local_heads;
         let deepep = self.deepep.as_mut();
+        let full_occupancy = decode_arena_is_full(active_len, decode_arena.batch_size);
         let forward_result = if self.enable_cuda_graph && deepep.is_some() {
-            if active_len == decode_batch_size {
+            if full_occupancy {
                 // Full arena occupancy: the captured shape matches exactly, so
                 // replay is safe. No cross-rank barrier — DeepEP decode has no
                 // host-side collectives, and DP ranks reach full occupancy on
@@ -306,7 +307,7 @@ impl KimiRankThreadState {
                     deepep,
                 )
             }
-        } else if self.enable_cuda_graph {
+        } else if self.enable_cuda_graph && full_occupancy {
             let mut graph = std::mem::take(&mut decode_arena.graph);
             let graph_barrier = Arc::clone(&self.collective_barrier);
             let result = graph.run_or_capture_synchronized(
@@ -949,5 +950,29 @@ impl KimiRankThreadState {
             shared_out,
             moe_bufs,
         )
+    }
+}
+
+/// A CUDA graph replay is valid only at the bucket's full arena occupancy.
+/// A partial bucket must run eager: a graph captured at a smaller row count
+/// would bake that count into a larger bucket and silently compute wrong rows.
+fn decode_arena_is_full(active_len: usize, arena_batch_size: usize) -> bool {
+    active_len == arena_batch_size
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_bucket_never_replays_a_full_bucket_graph() {
+        let (_, arena) = super::super::decode_batch_bucket(33).expect("bs33 bucket");
+        assert_eq!(arena, 64);
+        assert!(!decode_arena_is_full(33, arena));
+        assert!(decode_arena_is_full(64, arena));
+
+        let (_, arena) = super::super::decode_batch_bucket(1).expect("bs1 bucket");
+        assert_eq!(arena, 1);
+        assert!(decode_arena_is_full(1, arena));
     }
 }
