@@ -752,6 +752,25 @@ impl DFlashConfig {
             "DFlash block_size must be >= 2, got {}",
             self.block_size
         );
+        // A sliding-window drafter trims the paged attention's KV start to
+        // `anchor - W`; FlashInfer derives that start per Q tile, so the draft
+        // is exact only while one request fits one tile.
+        if self.sliding_window.is_some() {
+            anyhow::ensure!(
+                self.num_key_value_heads > 0
+                    && self
+                        .num_attention_heads
+                        .is_multiple_of(self.num_key_value_heads),
+                "sliding-window draft needs a whole GQA group size ({} Q / {} KV heads)",
+                self.num_attention_heads,
+                self.num_key_value_heads
+            );
+            let packed = self.block_size * (self.num_attention_heads / self.num_key_value_heads);
+            anyhow::ensure!(
+                packed <= 128,
+                "sliding-window draft packs {packed} Q rows per request, above the largest Q tile"
+            );
+        }
         anyhow::ensure!(
             self.mask_token_id < target.vocab_size as u32,
             "DFlash mask_token_id {} is outside target vocab_size {}",
