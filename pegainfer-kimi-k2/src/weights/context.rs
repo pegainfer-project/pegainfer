@@ -115,13 +115,20 @@ impl KimiRankGpuContext {
         Ok((reserved as usize, used as usize))
     }
 
+    /// Synchronize the rank stream, trim unused OS segments from the device's
+    /// default CUDA memory pool back to the driver, and read both pool stats
+    /// and device free VRAM in a single pass.
+    pub(crate) fn trim_and_query_vram(&self) -> Result<(usize, usize, usize)> {
+        let (reserved, used) = self.trim_mem_pool()?;
+        let (free, _total) = cudarc::driver::result::mem_get_info()
+            .map_err(|err| anyhow::anyhow!("cuMemGetInfo failed: {err:?}"))?;
+        Ok((free, reserved, used))
+    }
+
     /// This rank's device free VRAM. Re-binds, synchronizes, and trims the
     /// default CUDA memory pool first so stream-ordered `cuMemFreeAsync`
     /// releases are visible to `cuMemGetInfo`.
     pub(crate) fn free_vram_bytes(&self) -> Result<usize> {
-        let _ = self.trim_mem_pool()?;
-        let (free, _total) = cudarc::driver::result::mem_get_info()
-            .map_err(|err| anyhow::anyhow!("cuMemGetInfo failed: {err:?}"))?;
-        Ok(free)
+        Ok(self.trim_and_query_vram()?.0)
     }
 }

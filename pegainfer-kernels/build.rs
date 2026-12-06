@@ -2526,7 +2526,6 @@ fn main() {
         // DeepEP elastic shim: mirrors the upstream JIT compile flags
         // (DeepEP csrc/jit/compiler.hpp) minus the cubin plumbing.
         if is_source_in(&csrc_dir, cu_file, "deepep") {
-            println!("cargo:rerun-if-env-changed=PEGAINFER_DEEPEP_DEVICE_SMS");
             let nccl_root = deepep_nccl
                 .as_ref()
                 .expect("deepep sources are collected only with the moe feature");
@@ -2542,17 +2541,22 @@ fn main() {
                 ]
                 .map(str::to_string),
             );
-            if let Ok(raw) = std::env::var("PEGAINFER_DEEPEP_DEVICE_SMS") {
-                let trimmed = raw.trim();
-                if !trimmed.is_empty() {
-                    let sms: u32 = trimmed.parse().unwrap_or_else(|_| {
-                        panic!("PEGAINFER_DEEPEP_DEVICE_SMS={trimmed:?} must be a positive integer")
-                    });
-                    assert!(
-                        sms >= 64,
-                        "PEGAINFER_DEEPEP_DEVICE_SMS={sms} must be >= 64 (DeepEP prefill SM count)"
-                    );
-                    nvcc_args.push(format!("-DPEGAINFER_DEEPEP_DEVICE_SMS={sms}"));
+            if stem == "deepep_shim" {
+                println!("cargo:rerun-if-env-changed=PEGAINFER_DEEPEP_DEVICE_SMS");
+                if let Ok(raw) = std::env::var("PEGAINFER_DEEPEP_DEVICE_SMS") {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() {
+                        let sms: u32 = trimmed.parse().unwrap_or_else(|_| {
+                            panic!(
+                                "PEGAINFER_DEEPEP_DEVICE_SMS={trimmed:?} must be a positive integer"
+                            )
+                        });
+                        assert!(
+                            sms >= 64,
+                            "PEGAINFER_DEEPEP_DEVICE_SMS={sms} must be >= 64 (DeepEP prefill SM count)"
+                        );
+                        nvcc_args.push(format!("-DPEGAINFER_DEEPEP_DEVICE_SMS={sms}"));
+                    }
                 }
             }
             nvcc_args.extend([

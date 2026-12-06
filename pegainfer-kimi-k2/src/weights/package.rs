@@ -309,6 +309,14 @@ pub(crate) fn upload_fused_bf16_vstack_pair(
         top.shape,
         bottom.shape
     );
+    if expected_top_shape.is_none() && expected_bottom_shape.is_none() {
+        ensure!(
+            top.shape[0] == bottom.shape[0],
+            "Kimi {role} vstack row mismatch: {:?} vs {:?}",
+            top.shape,
+            bottom.shape
+        );
+    }
     let fused_shape = vec![top.shape[0] + bottom.shape[0], top.shape[1]];
     let fused_bytes = top.bytes + bottom.bytes;
     let mut combined = Vec::with_capacity(fused_bytes);

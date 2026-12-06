@@ -141,14 +141,14 @@ impl KimiRankThreadState {
             "rank {rank} one-token forward cache build cost {:.2}s",
             cache_started.elapsed().as_secs_f64()
         );
-        // Complete the vstack copies and trim stream-ordered frees back to the
-        // driver before collective setup (`ncclMemAlloc`) and the free-VRAM
-        // probe.
-        let (pool_reserved, pool_used) = self.ctx.trim_mem_pool().with_context(|| {
-            format!("failed to trim Kimi rank {rank} mem pool after forward cache build")
-        })?;
-        let free_after_weights = self.ctx.free_vram_bytes()?;
-        log::info!(
+        // Complete any pending copies and trim stream-ordered frees back to
+        // the driver before collective setup (`ncclMemAlloc`) and the
+        // free-VRAM probe.
+        let (free_after_weights, pool_reserved, pool_used) =
+            self.ctx.trim_and_query_vram().with_context(|| {
+                format!("failed to trim Kimi rank {rank} mem pool after forward cache build")
+            })?;
+        debug!(
             "rank {rank} post-weight VRAM: free={}, mempool_reserved={}, mempool_used={}",
             ByteSize(free_after_weights as u64),
             ByteSize(pool_reserved as u64),

@@ -48,6 +48,11 @@ impl KimiOneTokenForwardCache {
             .iter()
             .map(|layer| load_layer_forward_cache(ctx, &mut weights, layer))
             .collect::<Result<Vec<_>>>()?;
+        ensure!(
+            weights.tensors.is_empty(),
+            "Kimi forward cache left {} unconsumed raw GPU tensors",
+            weights.tensors.len()
+        );
 
         Ok(Self {
             vocab_start: names.plan.vocab_range.start,
