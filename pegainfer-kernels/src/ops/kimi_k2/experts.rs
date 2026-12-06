@@ -458,6 +458,7 @@ pub struct KimiMarlinRouteWorkspace {
     block_size: usize,
     topk: usize,
     local_experts: usize,
+    pre_expanded: bool,
 }
 
 impl KimiMarlinRouteWorkspace {
@@ -480,11 +481,42 @@ impl KimiMarlinRouteWorkspace {
             block_size,
             topk: KIMI_K2_TOPK,
             local_experts: KIMI_K2_LOCAL_EXPERTS,
+            pre_expanded: false,
+        })
+    }
+
+    /// Workspace for a DeepEP expanded recv buffer that already carries every
+    /// routed slot expert-major and block-aligned. The old `* TOPK` sizing
+    /// multiplied an already-expanded row count a second time, so the routing
+    /// metadata reserved 8x the rows the buffer can ever hold.
+    pub fn new_pre_expanded(
+        ctx: &DeviceContext,
+        max_expanded_rows: usize,
+        block_size: usize,
+    ) -> Result<Self> {
+        let (max_padded_tokens, max_m_blocks) =
+            marlin_pre_expanded_route_capacity(max_expanded_rows, block_size)?;
+        Ok(Self {
+            sorted_token_ids: ctx.stream.alloc_zeros(max_padded_tokens)?,
+            expert_ids: ctx.stream.alloc_zeros(max_m_blocks)?,
+            num_tokens_post_padded: ctx.stream.alloc_zeros(1)?,
+            expert_offsets: ctx.stream.alloc_zeros(KIMI_K2_LOCAL_EXPERTS + 1)?,
+            max_active_tokens: 0,
+            max_padded_tokens,
+            max_m_blocks,
+            block_size,
+            topk: KIMI_K2_TOPK,
+            local_experts: KIMI_K2_LOCAL_EXPERTS,
+            pre_expanded: true,
         })
     }
 
     fn validate_for(&self, active_tokens: usize) -> Result<()> {
         validate_marlin_block_size(self.block_size)?;
+        ensure!(
+            !self.pre_expanded,
+            "pre-expanded Kimi Marlin route workspace cannot be used with align_block_size"
+        );
         ensure!(
             active_tokens > 0,
             "Kimi Marlin route active_tokens must be positive"
@@ -1145,6 +1177,20 @@ pub fn kimi_deepep_build_marlin_routing_on_stream<'a>(
     expanded_capacity: usize,
 ) -> Result<KimiMarlinRouting<'a>> {
     ensure!(
+        workspace.pre_expanded,
+        "deepep Marlin routing requires a pre-expanded Kimi Marlin route workspace"
+    );
+    ensure!(
+        expanded_capacity > 0,
+        "deepep expanded_capacity must be positive"
+    );
+    ensure!(
+        expanded_capacity.is_multiple_of(workspace.block_size),
+        "deepep expanded_capacity {} must be a multiple of Marlin block_size {}",
+        expanded_capacity,
+        workspace.block_size
+    );
+    ensure!(
         expert_alignment > 0,
         "deepep expert_alignment must be positive"
     );
@@ -1388,7 +1434,7 @@ fn validate_global_expert_start(global_expert_start: usize) -> Result<()> {
     Ok(())
 }
 
-fn marlin_padded_route_capacity(active_tokens: usize, block_size: usize) -> Result<usize> {
+pub fn marlin_padded_route_capacity(active_tokens: usize, block_size: usize) -> Result<usize> {
     validate_marlin_block_size(block_size)?;
     let route_elems = active_tokens
         .checked_mul(KIMI_K2_TOPK)
@@ -1399,6 +1445,28 @@ fn marlin_padded_route_capacity(active_tokens: usize, block_size: usize) -> Resu
     route_elems
         .checked_add(max_padding)
         .ok_or_else(|| anyhow::anyhow!("Marlin padded route capacity overflow"))
+}
+
+/// Routing metadata capacity for a buffer that already holds every routed
+/// slot: one row per expanded token, no second `TOPK` multiplication. The row
+/// count must be block-aligned so Marlin never reads stale tail slots in the
+/// last block.
+pub fn marlin_pre_expanded_route_capacity(
+    max_expanded_rows: usize,
+    block_size: usize,
+) -> Result<(usize, usize)> {
+    ensure!(
+        max_expanded_rows > 0,
+        "Kimi Marlin pre-expanded route capacity must be positive"
+    );
+    validate_marlin_block_size(block_size)?;
+    ensure!(
+        max_expanded_rows.is_multiple_of(block_size),
+        "Kimi Marlin pre-expanded rows {} must be a multiple of block_size {}",
+        max_expanded_rows,
+        block_size
+    );
+    Ok((max_expanded_rows, max_expanded_rows / block_size))
 }
 
 #[cfg(test)]
@@ -1455,6 +1523,35 @@ mod tests {
             route_elems + KIMI_K2_LOCAL_EXPERTS * (block_size - 1)
         );
         assert_eq!(capacity.div_ceil(block_size), 49);
+    }
+
+    #[test]
+    fn marlin_pre_expanded_route_capacity_matches_deepep_caps() {
+        assert_eq!(
+            marlin_pre_expanded_route_capacity(8528, 8).expect("decode capacity"),
+            (8528, 1066)
+        );
+        assert_eq!(
+            marlin_pre_expanded_route_capacity(16776, 8).expect("prefill capacity"),
+            (16776, 2097)
+        );
+    }
+
+    #[test]
+    fn marlin_pre_expanded_route_capacity_rejects_invalid_rows() {
+        assert!(marlin_pre_expanded_route_capacity(0, 8).is_err());
+        assert!(marlin_pre_expanded_route_capacity(17, 8).is_err());
+    }
+
+    #[test]
+    fn marlin_pre_expanded_capacity_removes_the_extra_topk_factor() {
+        let padded = marlin_padded_route_capacity(8528, 8).expect("padded capacity");
+        assert_eq!(padded, 68560);
+        let (pre_expanded, blocks) =
+            marlin_pre_expanded_route_capacity(8528, 8).expect("pre-expanded capacity");
+        assert_eq!(pre_expanded, 8528);
+        assert_eq!(blocks, 1066);
+        assert_eq!(padded / pre_expanded, KIMI_K2_TOPK);
     }
 
     #[test]

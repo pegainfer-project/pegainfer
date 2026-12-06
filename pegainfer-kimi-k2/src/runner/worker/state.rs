@@ -44,10 +44,63 @@ impl KimiRankThreadState {
         self.ctx.set_current()?;
         let rank = self.sliced_load_plan.rank;
         let device_ctx = self.ctx.as_device_context();
-        let comm = Comm::from_rank(device_ctx.stream, rank, world_size, id)
+        let comm = Comm::from_rank(Arc::clone(&device_ctx.stream), rank, world_size, id)
             .map_err(|err| anyhow::anyhow!("Kimi rank {rank} NCCL init failed: {err:?}"))?;
+        // NCCL allocates its lazy ring/channel buffers on the first collective,
+        // not at communicator creation. Warm one element before the bring-up
+        // probes free VRAM, or the probe reports memory the first forward step
+        // would then claim.
+        let mut probe = device_ctx
+            .stream
+            .alloc_zeros::<half::bf16>(1)
+            .with_context(|| format!("Kimi rank {rank} allocate NCCL warm-up probe"))?;
+        comm.all_reduce_in_place(&mut probe, &ReduceOp::Sum)
+            .map_err(|err| {
+                anyhow::anyhow!("Kimi rank {rank} NCCL warm-up all-reduce failed: {err:?}")
+            })?;
+        device_ctx
+            .sync()
+            .with_context(|| format!("Kimi rank {rank} sync after NCCL warm-up"))?;
         self.tp_comm = Some(OwnedRankComm(comm));
         Ok(())
+    }
+
+    pub(super) fn probe_free_vram(&mut self) -> Result<usize> {
+        self.ctx.free_vram_bytes()
+    }
+
+    pub(super) fn allocate_kv_pool(&mut self, kv_pool_pages: usize) -> Result<usize> {
+        self.ctx.set_current()?;
+        let device_ctx = self.ctx.as_device_context();
+        let local_dims = self.local_dims;
+        let loaded = self.loaded.as_mut().ok_or_else(|| {
+            anyhow::anyhow!("Kimi rank weights must be loaded before KV pool allocation")
+        })?;
+        ensure!(
+            loaded.kv_state.is_none(),
+            "Kimi rank KV pool already allocated"
+        );
+        let rank = loaded.rank;
+        let kv_pool_started = Instant::now();
+        let kv_pool = KimiWorkerKvPool::new(&device_ctx, KIMI_K2_LAYERS, kv_pool_pages)
+            .with_context(|| {
+                format!("failed to allocate Kimi rank {rank} KV pool ({kv_pool_pages} pages)")
+            })?;
+        debug!(
+            "rank {rank} KV pool ({kv_pool_pages} pages, {} tokens) alloc cost {:.2}s",
+            kv_pool_pages * KIMI_KV_PAGE_SIZE,
+            kv_pool_started.elapsed().as_secs_f64()
+        );
+        let decode_arenas = KimiWorkerDecodeArenas::new(
+            loaded.one_token_cache.vocab_rows,
+            &local_dims,
+            kv_pool_pages,
+        );
+        loaded.kv_state = Some(KimiWorkerKvState {
+            kv_pool,
+            decode_arenas,
+        });
+        self.ctx.free_vram_bytes()
     }
 
     pub(super) fn load_sliced_weights(
@@ -75,8 +128,9 @@ impl KimiRankThreadState {
         let total_bytes = load_output.loaded_total_bytes;
         debug!("rank {rank} start one-token forward cache build");
         let cache_started = Instant::now();
+        let loaded_rank = weights.rank;
         let one_token_cache =
-            KimiOneTokenForwardCache::from_gpu_weights(&self.ctx, &weights, &self.weight_names)
+            KimiOneTokenForwardCache::from_gpu_weights(&self.ctx, weights, &self.weight_names)
                 .with_context(|| {
                     format!(
                         "failed to build Kimi rank {} one-token forward cache",
@@ -87,38 +141,25 @@ impl KimiRankThreadState {
             "rank {rank} one-token forward cache build cost {:.2}s",
             cache_started.elapsed().as_secs_f64()
         );
-        // The typed cache holds everything decode and prefill read. Keep only
-        // the shard identity and release the host-staged raw weights before
-        // the KV pool and the decode arenas claim their share of the card.
-        let loaded_rank = weights.rank;
-        drop(weights);
+        // Complete the vstack copies and trim stream-ordered frees back to the
+        // driver before collective setup (`ncclMemAlloc`) and the free-VRAM
+        // probe.
+        let (pool_reserved, pool_used) = self.ctx.trim_mem_pool().with_context(|| {
+            format!("failed to trim Kimi rank {rank} mem pool after forward cache build")
+        })?;
+        let free_after_weights = self.ctx.free_vram_bytes()?;
+        log::info!(
+            "rank {rank} post-weight VRAM: free={}, mempool_reserved={}, mempool_used={}",
+            ByteSize(free_after_weights as u64),
+            ByteSize(pool_reserved as u64),
+            ByteSize(pool_used as u64),
+        );
         let device_ctx = self.ctx.as_device_context();
         // One shared YaRN table for every absolute position a request can
         // reach, uploaded once instead of rebuilt per prefill step.
         let (cos_host, sin_host) = build_yarn_rope_cache(KIMI_MAX_REQUEST_TOKENS);
         let rope_cos = device_ctx.stream.clone_htod(&cos_host)?;
         let rope_sin = device_ctx.stream.clone_htod(&sin_host)?;
-        // Allocate the shared KV pool eagerly: an OOM should kill bringup,
-        // not the first request that fills the pool.
-        let kv_pool_started = Instant::now();
-        let kv_pool = KimiWorkerKvPool::new(&device_ctx, KIMI_K2_LAYERS, self.kv_pool_pages)
-            .with_context(|| {
-                format!(
-                    "failed to allocate Kimi rank {rank} KV pool ({} pages)",
-                    self.kv_pool_pages
-                )
-            })?;
-        debug!(
-            "rank {rank} KV pool ({} pages, {} tokens) alloc cost {:.2}s",
-            self.kv_pool_pages,
-            self.kv_pool_pages * KIMI_KV_PAGE_SIZE,
-            kv_pool_started.elapsed().as_secs_f64()
-        );
-        let decode_arenas = KimiWorkerDecodeArenas::new(
-            one_token_cache.vocab_rows,
-            &self.local_dims,
-            self.kv_pool_pages,
-        );
         let report = KimiRankWeightLoadReport::from_loaded_weights(
             tensor_count,
             total_bytes,
@@ -130,8 +171,7 @@ impl KimiRankThreadState {
             rope_sin,
             expert_kernels: expert_kernel_weights,
             one_token_cache,
-            kv_pool,
-            decode_arenas,
+            kv_state: None,
         };
         ensure!(
             loaded.rank == report.rank,
@@ -186,7 +226,10 @@ impl KimiRankThreadState {
         let loaded = self.loaded.as_mut().ok_or_else(|| {
             anyhow::anyhow!("Kimi rank weights must be loaded before decode arena allocation")
         })?;
-        loaded
+        let kv_state = loaded.kv_state.as_mut().ok_or_else(|| {
+            anyhow::anyhow!("Kimi rank KV pool must be allocated before decode arena allocation")
+        })?;
+        kv_state
             .decode_arenas
             .get_mut(&device_ctx, decode_batch_size)?;
         Ok(())
@@ -232,10 +275,16 @@ impl KimiRankThreadState {
             rope_sin,
             expert_kernels,
             one_token_cache: cache,
-            kv_pool,
-            decode_arenas,
+            kv_state,
         } = loaded;
         let rank = *rank;
+        let kv_state = kv_state.as_mut().ok_or_else(|| {
+            anyhow::anyhow!("Kimi rank KV pool must be allocated before batch decode")
+        })?;
+        let KimiWorkerKvState {
+            kv_pool,
+            decode_arenas,
+        } = kv_state;
         let active_len = token_ids.len();
         ensure!(
             (1..=KIMI_DECODE_MAX_BATCH).contains(&decode_batch_size),
@@ -465,10 +514,16 @@ impl KimiRankThreadState {
             rope_sin,
             expert_kernels,
             one_token_cache: cache,
-            kv_pool,
-            decode_arenas,
+            kv_state,
         } = loaded;
         let rank = *rank;
+        let kv_state = kv_state.as_mut().ok_or_else(|| {
+            anyhow::anyhow!("Kimi rank KV pool must be allocated before prompt forward")
+        })?;
+        let KimiWorkerKvState {
+            kv_pool,
+            decode_arenas,
+        } = kv_state;
         let seq_len = input_ids.len();
         let input_token_id = *input_ids
             .last()

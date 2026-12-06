@@ -23,7 +23,6 @@ use log::debug;
 use pegainfer_core::cuda_graph::CudaGraphState;
 use pegainfer_frontend::engine::TokenLogprob;
 use pegainfer_kernels::ops::KIMI_K2_LOCAL_EXPERTS;
-use pegainfer_kernels::ops::KIMI_K2_MLA_KV_A_OUT;
 use pegainfer_kernels::ops::KIMI_K2_MLA_KV_LORA_RANK;
 use pegainfer_kernels::ops::KIMI_K2_MLA_Q_HEAD_DIM;
 use pegainfer_kernels::ops::KIMI_K2_MLA_QKV_A_OUT;
@@ -76,7 +75,6 @@ use crate::runner::affinity::KimiRankThreadPlacement;
 use crate::runner::affinity::pin_rank_worker_thread;
 pub(super) use crate::typed_scratch::KimiWorkerDecodeScratch;
 pub(super) use crate::typed_scratch::MARLIN_W13_OUT_DIM;
-use crate::weights::KimiGpuRawTensor;
 use crate::weights::KimiLayerWeightKindNames;
 use crate::weights::KimiLayerWeightNames;
 use crate::weights::KimiRankExpertMarlinWeights;
@@ -254,6 +252,13 @@ enum KimiRankCommand {
         num_ranks: usize,
         resp: Sender<Result<()>>,
     },
+    ProbeFreeVram {
+        resp: Sender<Result<usize>>,
+    },
+    AllocateKvPool {
+        kv_pool_pages: usize,
+        resp: Sender<Result<usize>>,
+    },
     Shutdown,
 }
 
@@ -274,7 +279,6 @@ impl KimiRankWorker {
         ctx: KimiRankGpuContext,
         collective_barrier: Arc<Barrier>,
         enable_cuda_graph: bool,
-        kv_pool_pages: usize,
     ) -> Result<Self> {
         ensure!(
             weight_names.rank == placement.rank,
@@ -307,7 +311,6 @@ impl KimiRankWorker {
                     local_dims,
                     collective_barrier,
                     enable_cuda_graph,
-                    kv_pool_pages,
                 ) {
                     Ok(state) => {
                         let _ = startup_tx.send(Ok(()));
@@ -371,6 +374,28 @@ impl KimiRankWorker {
         self.tx
             .send(KimiRankCommand::EnsureDecodeArena {
                 decode_batch_size,
+                resp: resp_tx,
+            })
+            .map_err(|_| anyhow::anyhow!("Kimi-K2 rank worker channel closed"))?;
+        Ok(resp_rx)
+    }
+
+    pub(super) fn probe_free_vram_async(&self) -> Result<Receiver<Result<usize>>> {
+        let (resp_tx, resp_rx) = bounded(1);
+        self.tx
+            .send(KimiRankCommand::ProbeFreeVram { resp: resp_tx })
+            .map_err(|_| anyhow::anyhow!("Kimi-K2 rank worker channel closed"))?;
+        Ok(resp_rx)
+    }
+
+    pub(super) fn allocate_kv_pool_async(
+        &self,
+        kv_pool_pages: usize,
+    ) -> Result<Receiver<Result<usize>>> {
+        let (resp_tx, resp_rx) = bounded(1);
+        self.tx
+            .send(KimiRankCommand::AllocateKvPool {
+                kv_pool_pages,
                 resp: resp_tx,
             })
             .map_err(|_| anyhow::anyhow!("Kimi-K2 rank worker channel closed"))?;
@@ -450,6 +475,23 @@ impl KimiRankWorker {
         Ok(resp_rx)
     }
 
+    /// Queue `Shutdown` without waiting for the worker thread to exit. Call on
+    /// every rank before joining when collective contexts (DeepEP) are live so
+    /// all ranks enter `ctx_destroy`'s NVLink barrier together.
+    pub(super) fn send_shutdown(&self) {
+        let _ = self.tx.send(KimiRankCommand::Shutdown);
+    }
+
+    pub(super) fn join_shutdown(&mut self) -> Result<()> {
+        let Some(handle) = self.handle.take() else {
+            return Ok(());
+        };
+        handle
+            .join()
+            .map_err(|_| anyhow::anyhow!("Kimi-K2 rank worker panicked"))?;
+        Ok(())
+    }
+
     pub(super) fn shutdown(&mut self) -> Result<()> {
         if self.handle.is_none() {
             return Ok(());
@@ -457,11 +499,7 @@ impl KimiRankWorker {
         self.tx
             .send(KimiRankCommand::Shutdown)
             .map_err(|_| anyhow::anyhow!("Kimi-K2 rank worker channel closed"))?;
-        let handle = self.handle.take().expect("Kimi rank handle must exist");
-        handle
-            .join()
-            .map_err(|_| anyhow::anyhow!("Kimi-K2 rank worker panicked"))?;
-        Ok(())
+        self.join_shutdown()
     }
 }
 
@@ -481,7 +519,6 @@ struct KimiRankThreadState {
     local_dims: crate::config::KimiLocalDims,
     collective_barrier: Arc<Barrier>,
     enable_cuda_graph: bool,
-    kv_pool_pages: usize,
     loaded: Option<KimiRankLoadedWeights>,
     deepep: Option<super::moe_deepep::KimiMoeDeepEpState>,
 }
@@ -500,8 +537,8 @@ impl OwnedRankComm {
 
 struct KimiRankLoadedWeights {
     /// Only the identity of the loaded shard survives; the raw host-staged
-    /// `KimiRankGpuWeights` is dropped as soon as the typed forward cache has
-    /// copied out of it, so it never sits resident next to the cache.
+    /// `KimiRankGpuWeights` is consumed in place by the typed forward cache,
+    /// so it never sits resident next to the cache.
     rank: usize,
     /// YaRN `(cos, sin)` tables covering every absolute position one request
     /// can reach, uploaded once and shared read-only by prefill and by the
@@ -510,6 +547,13 @@ struct KimiRankLoadedWeights {
     rope_sin: CudaSlice<half::bf16>,
     expert_kernels: KimiRankExpertMarlinWeights,
     one_token_cache: KimiOneTokenForwardCache,
+    /// Allocated by the second bring-up phase from measured free VRAM. Until
+    /// then every forward path fails closed instead of touching a pool that
+    /// does not exist.
+    kv_state: Option<KimiWorkerKvState>,
+}
+
+struct KimiWorkerKvState {
     kv_pool: KimiWorkerKvPool,
     decode_arenas: KimiWorkerDecodeArenas,
 }
@@ -695,7 +739,6 @@ fn bind_rank_thread(
     local_dims: crate::config::KimiLocalDims,
     collective_barrier: Arc<Barrier>,
     enable_cuda_graph: bool,
-    kv_pool_pages: usize,
 ) -> Result<KimiRankThreadState> {
     ctx.set_current()?;
     let decode_aux_ctx = ctx.auxiliary_device_context("decode aux")?;
@@ -735,7 +778,6 @@ fn bind_rank_thread(
         local_dims,
         collective_barrier,
         enable_cuda_graph,
-        kv_pool_pages,
         loaded: None,
         deepep: None,
     })
@@ -815,6 +857,17 @@ fn rank_worker_loop(rx: Receiver<KimiRankCommand>, mut state: KimiRankThreadStat
                 resp,
             } => {
                 let result = state.enable_deepep(&unique_id, num_ranks);
+                let _ = resp.send(result);
+            }
+            KimiRankCommand::ProbeFreeVram { resp } => {
+                let result = state.probe_free_vram();
+                let _ = resp.send(result);
+            }
+            KimiRankCommand::AllocateKvPool {
+                kv_pool_pages,
+                resp,
+            } => {
+                let result = state.allocate_kv_pool(kv_pool_pages);
                 let _ = resp.send(result);
             }
             KimiRankCommand::Shutdown => break,

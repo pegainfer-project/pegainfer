@@ -17,8 +17,4 @@ pub(crate) struct KimiK2RunnerConfig {
     pub placements: Vec<KimiK2RankPlacement>,
     pub(crate) thread_placement: KimiRankThreadPlacementPlan,
     pub enable_cuda_graph: bool,
-    /// KV pool size in pages per rank. Both the per-rank physical MLA pool
-    /// and the scheduler's logical `BlockPool` are sized from this, so the
-    /// block accounting and the GPU buffers can never disagree.
-    pub kv_pool_pages: usize,
 }
