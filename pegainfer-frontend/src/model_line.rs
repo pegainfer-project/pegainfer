@@ -145,7 +145,7 @@ pub struct SharedArgs {
     pub tp_size: usize,
 
     /// Data-parallel world size. Kimi-K2 and GLM5.2 EP8 default to 8;
-    /// GLM5.2 TP4 defaults to 1.
+    /// GLM5.2 TP4 and Qwen3.5 default to 1.
     #[arg(long)]
     pub dp_size: Option<usize>,
 

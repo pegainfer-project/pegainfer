@@ -51,6 +51,10 @@ required-features = ["qwen35"]
 name = "serving_tp2"
 required-features = ["qwen35"]
 
+[[test]]
+name = "serving_dp"
+required-features = ["qwen35"]
+
 [[bench]]
 harness = false
 name = "qwen35_ops"

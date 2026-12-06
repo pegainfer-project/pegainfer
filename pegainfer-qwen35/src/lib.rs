@@ -33,12 +33,17 @@ mod weights;
 
 use std::path::Path;
 
+use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 pub(crate) use config::probe_config_json;
+use log::info;
+use log::warn;
 use pegainfer_frontend::engine::Engine;
+use pegainfer_frontend::engine::EngineInfo;
 use pegainfer_frontend::engine::EngineLoadOptions;
 use pegainfer_frontend::engine::EpBackend;
+use pegainfer_frontend::engine::KvCapacity;
 pub use scheduler::DEFAULT_MAX_PREFILL_TOKENS;
 pub use scheduler::plan::StepCostModel;
 pub use scheduler::plan::StepPolicy;
@@ -134,10 +139,12 @@ pub fn start_engine(
 
 #[derive(Clone, Debug)]
 pub struct Qwen35LaunchOptions {
-    /// CUDA device for single-GPU loads (ignored when `tp_size > 1`).
+    /// CUDA device for single-GPU loads (must be 0 when `dp_size > 1`; ignored when `tp_size > 1` and `dp_size == 1`).
     device_ordinal: usize,
-    /// Tensor-parallel world size; `> 1` uses devices `0..tp_size`.
+    /// Tensor-parallel world size per replica.
     tp_size: usize,
+    /// Data-parallel replica count; multi-GPU launches partition `0..(tp_size * dp_size)`.
+    dp_size: usize,
     /// TP decode captures CUDA Graphs when the rank-local decode GQA group has
     /// a compiled kernel; uncompiled groups stay on the eager path.
     cuda_graph: bool,
@@ -161,6 +168,7 @@ impl Qwen35LaunchOptions {
         Self {
             device_ordinal,
             tp_size,
+            dp_size: 1,
             cuda_graph,
             max_batch,
             max_prefill_tokens,
@@ -171,19 +179,187 @@ impl Qwen35LaunchOptions {
     }
 
     #[must_use]
+    pub fn with_dp_size(mut self, dp_size: usize) -> Self {
+        self.dp_size = dp_size;
+        self
+    }
+
+    #[must_use]
     pub fn with_step_policy(mut self, step_policy: StepPolicy) -> Self {
         self.step_policy = step_policy;
         self
     }
 
-    fn device_ordinals(&self) -> Result<Vec<usize>> {
+    pub(crate) fn replica_device_ordinals(&self) -> Result<Vec<Vec<usize>>> {
         anyhow::ensure!(self.tp_size >= 1, "Qwen3.5 tp_size must be >= 1");
-        Ok(if self.tp_size == 1 {
-            vec![self.device_ordinal]
-        } else {
-            (0..self.tp_size).collect()
-        })
+        anyhow::ensure!(self.dp_size >= 1, "Qwen3.5 dp_size must be >= 1");
+        if self.dp_size > 1 {
+            anyhow::ensure!(
+                self.device_ordinal == 0,
+                "--device-ordinal cannot be combined with --dp-size > 1; multi-replica launch uses devices 0..(tp_size * dp_size)"
+            );
+        }
+        let total_gpus = self
+            .tp_size
+            .checked_mul(self.dp_size)
+            .ok_or_else(|| anyhow!("Qwen3.5 tp_size * dp_size overflows usize"))?;
+        if self.tp_size == 1 && self.dp_size == 1 {
+            anyhow::ensure!(
+                self.device_ordinal < tp_executor::TRITON_AOT_DEVICE_TABLE_LEN,
+                "Qwen3.5 CUDA ordinal {} exceeds the Triton AOT device table bound {}",
+                self.device_ordinal,
+                tp_executor::TRITON_AOT_DEVICE_TABLE_LEN
+            );
+            return Ok(vec![vec![self.device_ordinal]]);
+        }
+        anyhow::ensure!(
+            total_gpus <= tp_executor::TRITON_AOT_DEVICE_TABLE_LEN,
+            "Qwen3.5 launch requires {total_gpus} CUDA devices (tp_size={} x dp_size={}), exceeding the Triton AOT device table bound {}",
+            self.tp_size,
+            self.dp_size,
+            tp_executor::TRITON_AOT_DEVICE_TABLE_LEN
+        );
+        Ok((0..self.dp_size)
+            .map(|dp_rank| {
+                let start = dp_rank * self.tp_size;
+                (start..start + self.tp_size).collect()
+            })
+            .collect())
     }
+}
+
+fn validate_visible_cuda_devices(
+    replica_ordinals: &[Vec<usize>],
+    tp_size: usize,
+    dp_size: usize,
+) -> Result<()> {
+    let max_ordinal = replica_ordinals
+        .iter()
+        .flatten()
+        .copied()
+        .max()
+        .expect("validated replica_ordinals must be non-empty");
+    // `cuDeviceGetCount` requires the CUDA driver to be initialized; `init` is
+    // idempotent and process-wide.
+    cudarc::driver::result::init().map_err(|err| {
+        anyhow!("CUDA driver init failed before Qwen3.5 launch (tp_size={tp_size}, dp_size={dp_size}): {err:?}")
+    })?;
+    let visible_devices = cudarc::driver::result::device::get_count().map_err(|err| {
+        anyhow!("failed to query visible CUDA device count for Qwen3.5 launch: {err:?}")
+    })?;
+    let visible_devices = usize::try_from(visible_devices).unwrap_or(0);
+    anyhow::ensure!(
+        max_ordinal < visible_devices,
+        "Qwen3.5 launch (tp_size={tp_size}, dp_size={dp_size}) requires CUDA device ordinal {max_ordinal}, but only {visible_devices} CUDA device(s) are visible"
+    );
+    Ok(())
+}
+
+fn shutdown_engines(engines: Vec<Engine>) {
+    // Only called on startup failure before any request has been submitted, so
+    // every started scheduler is idle on channel recv and exits immediately
+    // once its handle is dropped. Drop all handles first so replicas drain in
+    // parallel, then join each thread to release GPU memory before returning.
+    let joins: Vec<_> = engines
+        .into_iter()
+        .flat_map(|engine| engine.schedulers)
+        .map(|scheduler| {
+            drop(scheduler.handle);
+            scheduler.join
+        })
+        .collect();
+    for join in joins {
+        if join.join().is_err() {
+            warn!("Qwen3.5 DP replica scheduler thread panicked during startup rollback");
+        }
+    }
+}
+
+fn merge_engine_infos(infos: &[EngineInfo]) -> Result<EngineInfo> {
+    let first = infos
+        .first()
+        .ok_or_else(|| anyhow!("Qwen3.5 multi-replica launch produced no engine info"))?;
+    let mut servable_len = first.servable_len;
+    let mut kv_capacity = first.kv_capacity;
+    for (dp_rank, info) in infos.iter().enumerate().skip(1) {
+        servable_len = match (servable_len, info.servable_len) {
+            (Some(cur), Some(next)) => Some(cur.min(next)),
+            (None, _) | (_, None) => None,
+        };
+        kv_capacity = match (kv_capacity, info.kv_capacity) {
+            (Some(cur), Some(next)) => {
+                anyhow::ensure!(
+                    cur.block_size == next.block_size,
+                    "Qwen3.5 DP replica {dp_rank} KV block_size {} does not match replica 0 block_size {}",
+                    next.block_size,
+                    cur.block_size
+                );
+                Some(KvCapacity {
+                    total_blocks: cur.total_blocks.min(next.total_blocks),
+                    block_size: cur.block_size,
+                })
+            }
+            (None, _) | (_, None) => None,
+        };
+    }
+    Ok(EngineInfo {
+        servable_len,
+        kv_capacity,
+    })
+}
+
+fn merge_replica_engines(replicas: Vec<Engine>) -> Result<Engine> {
+    let infos: Vec<EngineInfo> = replicas.iter().map(|engine| engine.info).collect();
+    let info = match merge_engine_infos(&infos) {
+        Ok(info) => info,
+        Err(err) => {
+            shutdown_engines(replicas);
+            return Err(err);
+        }
+    };
+    let mut schedulers = Vec::with_capacity(replicas.len());
+    for replica in replicas {
+        schedulers.extend(replica.schedulers);
+    }
+    Ok(Engine {
+        schedulers,
+        info,
+        lora: None,
+    })
+}
+
+fn validate_replica_launch(
+    max_batch: usize,
+    max_prefill_tokens: usize,
+    tensor_parallel: bool,
+    enable_cuda_graph: bool,
+    decode_overlap: Qwen35DecodeOverlap,
+    gdn_backend: Qwen35GdnBackend,
+    prefix_cache_mib: usize,
+    step_policy: StepPolicy,
+) -> Result<usize> {
+    check_launch(
+        max_batch,
+        max_prefill_tokens,
+        tensor_parallel,
+        decode_overlap,
+        step_policy,
+    )?;
+    let prefix_snapshot_bytes = prefix_cache_mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| anyhow!("Qwen3.5 prefix-cache MiB budget overflows usize"))?;
+    if tensor_parallel {
+        anyhow::ensure!(
+            gdn_backend == Qwen35GdnBackend::Triton,
+            "Qwen3.5 flashinfer-candidate requires TP world_size=1"
+        );
+    } else {
+        anyhow::ensure!(
+            enable_cuda_graph,
+            "Qwen3.5 decode always captures CUDA Graphs; --cuda-graph=false is not supported"
+        );
+    }
+    Ok(prefix_snapshot_bytes)
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -192,23 +368,79 @@ pub fn launch_with_options(
     options: Qwen35LaunchOptions,
     decode_overlap: Qwen35DecodeOverlap,
 ) -> Result<Engine> {
-    let device_ordinals = options.device_ordinals()?;
-    start_engine_with_backend(
-        model_path,
-        EngineLoadOptions {
-            enable_cuda_graph: options.cuda_graph,
-            device_ordinals,
-            parallel_config: None,
-            ep_backend: EpBackend::Nccl,
-            seed: 42,
-        },
+    let replica_ordinals = options.replica_device_ordinals()?;
+    validate_replica_launch(
         options.max_batch,
         options.max_prefill_tokens,
+        options.tp_size > 1,
+        options.cuda_graph,
         decode_overlap,
         options.gdn_backend,
         options.prefix_cache_mib,
         options.step_policy,
-    )
+    )?;
+    validate_visible_cuda_devices(&replica_ordinals, options.tp_size, options.dp_size)?;
+
+    if replica_ordinals.len() == 1 {
+        let device_ordinals = replica_ordinals
+            .into_iter()
+            .next()
+            .expect("single replica must have device ordinals");
+        return start_engine_with_backend(
+            model_path,
+            EngineLoadOptions {
+                enable_cuda_graph: options.cuda_graph,
+                device_ordinals,
+                parallel_config: None,
+                ep_backend: EpBackend::Nccl,
+                seed: 42,
+            },
+            options.max_batch,
+            options.max_prefill_tokens,
+            decode_overlap,
+            options.gdn_backend,
+            options.prefix_cache_mib,
+            options.step_policy,
+            None,
+        );
+    }
+
+    info!(
+        "Launching Qwen3.5 data-parallel replicas: tp_size={}, dp_size={}, devices={:?}",
+        options.tp_size, options.dp_size, replica_ordinals
+    );
+    let mut replicas = Vec::with_capacity(replica_ordinals.len());
+    for (dp_rank, device_ordinals) in replica_ordinals.into_iter().enumerate() {
+        let ordinals_label = format!("{device_ordinals:?}");
+        match start_engine_with_backend(
+            model_path,
+            EngineLoadOptions {
+                enable_cuda_graph: options.cuda_graph,
+                device_ordinals,
+                parallel_config: None,
+                ep_backend: EpBackend::Nccl,
+                seed: 42,
+            },
+            options.max_batch,
+            options.max_prefill_tokens,
+            decode_overlap,
+            options.gdn_backend,
+            options.prefix_cache_mib,
+            options.step_policy,
+            Some(dp_rank),
+        ) {
+            Ok(engine) => replicas.push(engine),
+            Err(err) => {
+                shutdown_engines(replicas);
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to launch Qwen3.5 DP replica {dp_rank} on CUDA devices {ordinals_label}"
+                    )
+                });
+            }
+        }
+    }
+    merge_replica_engines(replicas)
 }
 
 /// Launch rules every caller meets. The CLI checks them before anything loads,
@@ -284,6 +516,7 @@ pub fn start_engine_with_capacity_and_overlap(
         Qwen35GdnBackend::Triton,
         prefix_cache_mib,
         StepPolicy::Fixed,
+        None,
     )
 }
 
@@ -296,6 +529,7 @@ fn start_engine_with_backend(
     gdn_backend: Qwen35GdnBackend,
     prefix_cache_mib: usize,
     step_policy: StepPolicy,
+    dp_rank: Option<usize>,
 ) -> Result<Engine> {
     let EngineLoadOptions {
         enable_cuda_graph,
@@ -303,21 +537,18 @@ fn start_engine_with_backend(
         seed,
         ..
     } = options;
-    check_launch(
+    let tensor_parallel = device_ordinals.len() > 1;
+    let prefix_snapshot_bytes = validate_replica_launch(
         max_batch,
         max_prefill_tokens,
-        device_ordinals.len() > 1,
+        tensor_parallel,
+        enable_cuda_graph,
         decode_overlap,
+        gdn_backend,
+        prefix_cache_mib,
         step_policy,
     )?;
-    let prefix_snapshot_bytes = prefix_cache_mib
-        .checked_mul(1024 * 1024)
-        .ok_or_else(|| anyhow!("Qwen3.5 prefix-cache MiB budget overflows usize"))?;
-    if device_ordinals.len() > 1 {
-        anyhow::ensure!(
-            gdn_backend == Qwen35GdnBackend::Triton,
-            "Qwen3.5 flashinfer-candidate requires TP world_size=1"
-        );
+    if tensor_parallel {
         let model_path = model_path
             .to_str()
             .ok_or_else(|| anyhow!("model path must be valid UTF-8"))?;
@@ -330,13 +561,10 @@ fn start_engine_with_backend(
             enable_cuda_graph,
             prefix_snapshot_bytes,
             step_policy,
+            dp_rank,
         );
     }
 
-    anyhow::ensure!(
-        enable_cuda_graph,
-        "Qwen3.5 decode always captures CUDA Graphs; --cuda-graph=false is not supported"
-    );
     let device_ordinal = match device_ordinals.as_slice() {
         [] => 0,
         [device_ordinal] => *device_ordinal,
@@ -368,6 +596,7 @@ fn start_engine_with_backend(
         max_prefill_tokens,
         decode_overlap,
         step_policy,
+        dp_rank,
     )
 }
 
@@ -375,8 +604,10 @@ fn start_engine_with_backend(
 mod tests {
     use std::path::Path;
 
+    use pegainfer_frontend::engine::EngineInfo;
     use pegainfer_frontend::engine::EngineLoadOptions;
     use pegainfer_frontend::engine::EpBackend;
+    use pegainfer_frontend::engine::KvCapacity;
 
     use super::Qwen35DecodeOverlap;
     use super::Qwen35GdnBackend;
@@ -384,6 +615,7 @@ mod tests {
     use super::StepCostModel;
     use super::StepPolicy;
     use super::check_launch;
+    use super::merge_engine_infos;
     use super::start_engine_with_backend;
     use super::start_engine_with_capacity_and_overlap;
 
@@ -407,6 +639,7 @@ mod tests {
             Qwen35GdnBackend::Triton,
             0,
             step_policy,
+            None,
         )
     }
 
@@ -415,6 +648,7 @@ mod tests {
         let options = Qwen35LaunchOptions {
             device_ordinal: 3,
             tp_size: 0,
+            dp_size: 1,
             cuda_graph: false,
             max_batch: 1,
             max_prefill_tokens: 1,
@@ -423,8 +657,108 @@ mod tests {
             step_policy: StepPolicy::Fixed,
         };
 
-        let err = options.device_ordinals().unwrap_err().to_string();
+        let err = options.replica_device_ordinals().unwrap_err().to_string();
         assert!(err.contains("tp_size must be >= 1"));
+    }
+
+    #[test]
+    fn launch_options_reject_zero_dp_size() {
+        let options = Qwen35LaunchOptions::new(0, 1, true, 4, 1_024, 0).with_dp_size(0);
+        let err = options.replica_device_ordinals().unwrap_err().to_string();
+        assert!(err.contains("dp_size must be >= 1"), "{err}");
+    }
+
+    #[test]
+    fn launch_options_reject_nonzero_device_ordinal_with_dp() {
+        let options = Qwen35LaunchOptions::new(3, 1, true, 4, 1_024, 0).with_dp_size(2);
+        let err = options.replica_device_ordinals().unwrap_err().to_string();
+        assert!(err.contains("--device-ordinal"), "{err}");
+    }
+
+    #[test]
+    fn launch_options_partition_tp_x_dp_devices() {
+        let single = Qwen35LaunchOptions::new(3, 1, true, 4, 1_024, 0);
+        assert_eq!(single.replica_device_ordinals().unwrap(), vec![vec![3]]);
+
+        let dp8 = Qwen35LaunchOptions::new(0, 1, true, 4, 1_024, 0).with_dp_size(8);
+        assert_eq!(
+            dp8.replica_device_ordinals().unwrap(),
+            vec![
+                vec![0],
+                vec![1],
+                vec![2],
+                vec![3],
+                vec![4],
+                vec![5],
+                vec![6],
+                vec![7],
+            ]
+        );
+
+        let tp2_dp4 = Qwen35LaunchOptions::new(0, 2, true, 4, 1_024, 0).with_dp_size(4);
+        assert_eq!(
+            tp2_dp4.replica_device_ordinals().unwrap(),
+            vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7]]
+        );
+    }
+
+    #[test]
+    fn launch_options_reject_devices_past_triton_aot_table() {
+        let too_many = Qwen35LaunchOptions::new(0, 4, true, 4, 1_024, 0).with_dp_size(5);
+        let err = too_many.replica_device_ordinals().unwrap_err().to_string();
+        assert!(err.contains("Triton AOT device table bound"), "{err}");
+
+        let single_oob = Qwen35LaunchOptions::new(16, 1, true, 4, 1_024, 0);
+        let err = single_oob
+            .replica_device_ordinals()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Triton AOT device table bound"), "{err}");
+    }
+
+    #[test]
+    fn merge_engine_infos_takes_conservative_minimum_and_checks_block_size() {
+        let merged = merge_engine_infos(&[
+            EngineInfo {
+                servable_len: Some(32_768),
+                kv_capacity: Some(KvCapacity {
+                    total_blocks: 2048,
+                    block_size: 16,
+                }),
+            },
+            EngineInfo {
+                servable_len: Some(16_384),
+                kv_capacity: Some(KvCapacity {
+                    total_blocks: 1024,
+                    block_size: 16,
+                }),
+            },
+        ])
+        .expect("matching block sizes should merge");
+        assert_eq!(merged.servable_len, Some(16_384));
+        let kv = merged.kv_capacity.expect("merged kv capacity");
+        assert_eq!(kv.total_blocks, 1024);
+        assert_eq!(kv.block_size, 16);
+
+        let err = merge_engine_infos(&[
+            EngineInfo {
+                servable_len: Some(16_384),
+                kv_capacity: Some(KvCapacity {
+                    total_blocks: 1024,
+                    block_size: 16,
+                }),
+            },
+            EngineInfo {
+                servable_len: Some(16_384),
+                kv_capacity: Some(KvCapacity {
+                    total_blocks: 1024,
+                    block_size: 32,
+                }),
+            },
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("block_size"), "{err}");
     }
 
     #[test]

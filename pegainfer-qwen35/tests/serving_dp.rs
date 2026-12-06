@@ -1,0 +1,332 @@
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::Context;
+use anyhow::Result;
+use anyhow::anyhow;
+use anyhow::bail;
+use pegainfer_qwen35::Qwen35DecodeOverlap;
+use pegainfer_qwen35::Qwen35LaunchOptions;
+use reqwest::Client;
+use serde_json::Value;
+use serde_json::json;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+mod common;
+
+const MODEL_NAME: &str = "qwen35-dp-serving-smoke";
+const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct Qwen35DpServer {
+    base_url: String,
+    shutdown: CancellationToken,
+    task: JoinHandle<Result<()>>,
+}
+
+impl Qwen35DpServer {
+    async fn shutdown(self) -> Result<()> {
+        self.shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(30), self.task)
+            .await
+            .context("timed out waiting for Qwen3.5 DP frontend shutdown")?
+            .context("Qwen3.5 DP frontend task panicked")?
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires two CUDA devices, Qwen3.5 weights, and real HTTP frontend startup"]
+async fn qwen35_tp1_dp2_serves_openai_completions_over_http() -> Result<()> {
+    run_dp_serving_smoke("qwen35_tp1_dp2_serves_openai_completions_over_http", 1, 2).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires four CUDA devices, NCCL, Qwen3.5 weights, and real HTTP frontend startup"]
+async fn qwen35_tp2_dp2_serves_openai_completions_over_http() -> Result<()> {
+    run_dp_serving_smoke("qwen35_tp2_dp2_serves_openai_completions_over_http", 2, 2).await
+}
+
+async fn run_dp_serving_smoke(test_name: &str, tp_size: usize, dp_size: usize) -> Result<()> {
+    let Some(engine_model_path) = common::model_path_or_skip(test_name) else {
+        return Ok(());
+    };
+    let engine_model_path = PathBuf::from(engine_model_path);
+    let Some(frontend_model_path) =
+        common::model_fixture::frontend_model_path_or_skip(&engine_model_path, test_name)
+    else {
+        return Ok(());
+    };
+    let frontend_model_path = PathBuf::from(frontend_model_path);
+
+    let server =
+        spawn_ready_server(engine_model_path, frontend_model_path, tp_size, dp_size).await?;
+    let client = test_client()?;
+
+    assert_health_and_ready(&client, &server.base_url).await?;
+    assert_models_endpoint(&client, &server.base_url).await?;
+    assert_concurrent_completions(&client, &server.base_url, dp_size * 4).await?;
+    assert_streaming_completion(&client, &server.base_url).await?;
+    assert_clean_metrics(&client, &server.base_url).await?;
+
+    server.shutdown().await
+}
+
+async fn assert_clean_metrics(client: &Client, base_url: &str) -> Result<()> {
+    let metrics: Value = client
+        .get(format!("{base_url}/pegainfer/metrics"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    if metrics["phase"] != "ready"
+        || metrics["active_requests"].as_u64() != Some(0)
+        || metrics["active_engine_requests"].as_u64() != Some(0)
+        || metrics["queue_depth"].as_u64() != Some(0)
+        || metrics["admission_rejected_full"].as_u64() != Some(0)
+        || metrics["admission_rejected_engine"].as_u64() != Some(0)
+        || metrics["admission_rejected_deadline"].as_u64() != Some(0)
+    {
+        bail!("unexpected post-load /pegainfer/metrics payload: {metrics}");
+    }
+    Ok(())
+}
+
+async fn spawn_ready_server(
+    engine_model_path: PathBuf,
+    frontend_model_path: PathBuf,
+    tp_size: usize,
+    dp_size: usize,
+) -> Result<Qwen35DpServer> {
+    let engine = tokio::task::spawn_blocking(move || {
+        let options = Qwen35LaunchOptions::new(0, tp_size, true, 8, 1_024, 0).with_dp_size(dp_size);
+        pegainfer_qwen35::launch_with_options(&engine_model_path, options, Qwen35DecodeOverlap::Off)
+    })
+    .await
+    .context("Qwen3.5 DP engine loader thread panicked")??;
+    anyhow::ensure!(
+        engine.schedulers.len() == dp_size,
+        "expected {dp_size} DP schedulers, got {}",
+        engine.schedulers.len()
+    );
+
+    let port = reserve_loopback_port()?;
+    let base_url = format!("http://127.0.0.1:{port}");
+    let shutdown = CancellationToken::new();
+    let server_shutdown = shutdown.clone();
+    let mut task = tokio::spawn(async move {
+        Box::pin(pegainfer_frontend::vllm::serve_with_engine_count(
+            std::future::ready(Ok(pegainfer_frontend::engine::LaunchedEngine::Stepped(
+                engine,
+            ))),
+            &frontend_model_path,
+            vec![MODEL_NAME.to_string()],
+            pegainfer_frontend::vllm::ParserSelection::Auto,
+            port,
+            None,
+            dp_size,
+            server_shutdown,
+        ))
+        .await
+    });
+
+    let client = test_client()?;
+    let health_result = tokio::select! {
+        result = wait_for_ready(&client, &base_url) => result,
+        result = &mut task => {
+            return match result {
+                Ok(Ok(())) => Err(anyhow!("Qwen3.5 DP frontend exited before becoming ready")),
+                Ok(Err(error)) => Err(error).context("Qwen3.5 DP frontend exited before becoming ready"),
+                Err(error) => Err(error).context("Qwen3.5 DP frontend task panicked"),
+            };
+        }
+    };
+
+    if let Err(error) = health_result {
+        shutdown.cancel();
+        let _ = tokio::time::timeout(Duration::from_secs(30), task).await;
+        return Err(error).context("Qwen3.5 DP frontend did not become ready");
+    }
+
+    Ok(Qwen35DpServer {
+        base_url,
+        shutdown,
+        task,
+    })
+}
+
+async fn assert_health_and_ready(client: &Client, base_url: &str) -> Result<()> {
+    let health: Value = client
+        .get(format!("{base_url}/health"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    if health["status"] != "ok" || health["phase"] != "ready" {
+        bail!("unexpected /health payload: {health}");
+    }
+    let ready: Value = client
+        .get(format!("{base_url}/ready"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    if ready["ready"] != true || ready["phase"] != "ready" {
+        bail!("unexpected /ready payload: {ready}");
+    }
+    let metrics: Value = client
+        .get(format!("{base_url}/pegainfer/metrics"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    if metrics["phase"] != "ready" {
+        bail!("unexpected /pegainfer/metrics payload: {metrics}");
+    }
+    Ok(())
+}
+
+async fn assert_models_endpoint(client: &Client, base_url: &str) -> Result<()> {
+    let models: Value = client
+        .get(format!("{base_url}/v1/models"))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let advertised = models["data"]
+        .as_array()
+        .ok_or_else(|| anyhow!("/v1/models response has no data array: {models}"))?;
+    if !advertised.iter().any(|model| model["id"] == MODEL_NAME) {
+        bail!("/v1/models did not advertise {MODEL_NAME}: {models}");
+    }
+    Ok(())
+}
+
+async fn assert_concurrent_completions(
+    client: &Client,
+    base_url: &str,
+    count: usize,
+) -> Result<()> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for idx in 0..count {
+        let client = client.clone();
+        let base_url = base_url.to_string();
+        let body = if idx % 2 == 0 {
+            completion_body(false, 4)
+        } else {
+            alternate_completion_body(false, 4)
+        };
+        tasks.spawn(async move { post_completion(&client, &base_url, body).await });
+    }
+    while let Some(joined) = tasks.join_next().await {
+        let completion = joined.context("completion task panicked")??;
+        let choice = &completion["choices"][0];
+        let text = choice["text"]
+            .as_str()
+            .ok_or_else(|| anyhow!("completion has no text: {completion}"))?;
+        if text.is_empty() {
+            bail!("completion returned empty text: {completion}");
+        }
+        if choice["finish_reason"] != "length" {
+            bail!("expected length finish_reason, got {completion}");
+        }
+        if completion["usage"]["completion_tokens"].as_u64() != Some(4) {
+            bail!("unexpected completion_tokens in {completion}");
+        }
+    }
+    Ok(())
+}
+
+async fn assert_streaming_completion(client: &Client, base_url: &str) -> Result<()> {
+    let stream = client
+        .post(format!("{base_url}/v1/completions"))
+        .json(&completion_body(true, 4))
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await
+        .context("failed to read streaming completion response")?;
+    let data_lines: Vec<&str> = stream
+        .lines()
+        .filter(|line| line.starts_with("data: "))
+        .collect();
+    if !data_lines.iter().any(|line| line.trim() == "data: [DONE]") {
+        bail!("streaming completion did not emit terminal data: [DONE]: {stream}");
+    }
+    if !data_lines
+        .iter()
+        .filter(|line| line.trim() != "data: [DONE]")
+        .any(|line| line.contains("\"choices\""))
+    {
+        bail!("streaming completion did not emit any choice payloads: {stream}");
+    }
+    Ok(())
+}
+
+async fn post_completion(client: &Client, base_url: &str, body: Value) -> Result<Value> {
+    client
+        .post(format!("{base_url}/v1/completions"))
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await
+        .context("failed to parse completion response")
+}
+
+fn completion_body(stream: bool, max_tokens: usize) -> Value {
+    json!({
+        "model": MODEL_NAME,
+        "prompt": [151_644, 872, 198, 9707, 151_645, 198, 151_644, 77091, 198],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "ignore_eos": true,
+        "stream": stream
+    })
+}
+
+fn alternate_completion_body(stream: bool, max_tokens: usize) -> Value {
+    json!({
+        "model": MODEL_NAME,
+        "prompt": [151_644, 872, 198, 3838, 374, 220, 17, 489, 220, 17, 30, 151_645, 198, 151_644, 77091, 198],
+        "max_tokens": max_tokens,
+        "temperature": 0.0,
+        "ignore_eos": true,
+        "stream": stream
+    })
+}
+
+async fn wait_for_ready(client: &Client, base_url: &str) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + HTTP_TIMEOUT;
+    loop {
+        if let Ok(response) = client.get(format!("{base_url}/ready")).send().await {
+            if response.status().is_success() {
+                return Ok(());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("timed out waiting for {base_url}/ready");
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+fn reserve_loopback_port() -> Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").context("failed to bind ephemeral port")?;
+    Ok(listener.local_addr()?.port())
+}
+
+fn test_client() -> Result<Client> {
+    Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .no_proxy()
+        .build()
+        .context("failed to build reqwest client")
+}
