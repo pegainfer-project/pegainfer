@@ -134,6 +134,7 @@ pub fn start_engine(
         max_prefill_tokens,
         Qwen35DecodeOverlap::Off,
         0,
+        0,
     )
 }
 
@@ -152,6 +153,7 @@ pub struct Qwen35LaunchOptions {
     max_prefill_tokens: usize,
     gdn_backend: Qwen35GdnBackend,
     prefix_cache_mib: usize,
+    snapshot_host_mib: usize,
     step_policy: StepPolicy,
 }
 
@@ -173,6 +175,7 @@ impl Qwen35LaunchOptions {
             max_batch,
             max_prefill_tokens,
             prefix_cache_mib,
+            snapshot_host_mib: 0,
             gdn_backend: Qwen35GdnBackend::Triton,
             step_policy: StepPolicy::Fixed,
         }
@@ -187,6 +190,14 @@ impl Qwen35LaunchOptions {
     #[must_use]
     pub fn with_step_policy(mut self, step_policy: StepPolicy) -> Self {
         self.step_policy = step_policy;
+        self
+    }
+
+    /// Optional pinned-host snapshot budget in MiB. Requires a non-zero
+    /// `prefix_cache_mib`; zero disables the host tier.
+    #[must_use]
+    pub fn with_snapshot_host_mib(mut self, snapshot_host_mib: usize) -> Self {
+        self.snapshot_host_mib = snapshot_host_mib;
         self
     }
 
@@ -336,6 +347,7 @@ fn validate_replica_launch(
     decode_overlap: Qwen35DecodeOverlap,
     gdn_backend: Qwen35GdnBackend,
     prefix_cache_mib: usize,
+    snapshot_host_mib: usize,
     step_policy: StepPolicy,
 ) -> Result<usize> {
     check_launch(
@@ -348,6 +360,13 @@ fn validate_replica_launch(
     let prefix_snapshot_bytes = prefix_cache_mib
         .checked_mul(1024 * 1024)
         .ok_or_else(|| anyhow!("Qwen3.5 prefix-cache MiB budget overflows usize"))?;
+    let host_snapshot_bytes = snapshot_host_mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| anyhow!("Qwen3.5 host-snapshot MiB budget overflows usize"))?;
+    anyhow::ensure!(
+        host_snapshot_bytes == 0 || prefix_snapshot_bytes > 0,
+        "Qwen3.5 host snapshot budget requires --qwen35-prefix-cache-mib > 0"
+    );
     if tensor_parallel {
         anyhow::ensure!(
             gdn_backend == Qwen35GdnBackend::Triton,
@@ -377,6 +396,7 @@ pub fn launch_with_options(
         decode_overlap,
         options.gdn_backend,
         options.prefix_cache_mib,
+        options.snapshot_host_mib,
         options.step_policy,
     )?;
     validate_visible_cuda_devices(&replica_ordinals, options.tp_size, options.dp_size)?;
@@ -400,6 +420,7 @@ pub fn launch_with_options(
             decode_overlap,
             options.gdn_backend,
             options.prefix_cache_mib,
+            options.snapshot_host_mib,
             options.step_policy,
             None,
         );
@@ -426,6 +447,7 @@ pub fn launch_with_options(
             decode_overlap,
             options.gdn_backend,
             options.prefix_cache_mib,
+            options.snapshot_host_mib,
             options.step_policy,
             Some(dp_rank),
         ) {
@@ -506,6 +528,7 @@ pub fn start_engine_with_capacity_and_overlap(
     max_prefill_tokens: usize,
     decode_overlap: Qwen35DecodeOverlap,
     prefix_cache_mib: usize,
+    snapshot_host_mib: usize,
 ) -> Result<Engine> {
     start_engine_with_backend(
         model_path,
@@ -515,6 +538,7 @@ pub fn start_engine_with_capacity_and_overlap(
         decode_overlap,
         Qwen35GdnBackend::Triton,
         prefix_cache_mib,
+        snapshot_host_mib,
         StepPolicy::Fixed,
         None,
     )
@@ -528,6 +552,7 @@ fn start_engine_with_backend(
     decode_overlap: Qwen35DecodeOverlap,
     gdn_backend: Qwen35GdnBackend,
     prefix_cache_mib: usize,
+    snapshot_host_mib: usize,
     step_policy: StepPolicy,
     dp_rank: Option<usize>,
 ) -> Result<Engine> {
@@ -546,8 +571,16 @@ fn start_engine_with_backend(
         decode_overlap,
         gdn_backend,
         prefix_cache_mib,
+        snapshot_host_mib,
         step_policy,
     )?;
+    let host_snapshot_bytes = snapshot_host_mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| anyhow!("Qwen3.5 host-snapshot MiB budget overflows usize"))?;
+    anyhow::ensure!(
+        host_snapshot_bytes == 0 || prefix_snapshot_bytes > 0,
+        "Qwen3.5 host snapshot budget requires --qwen35-prefix-cache-mib > 0"
+    );
     if tensor_parallel {
         let model_path = model_path
             .to_str()
@@ -562,6 +595,7 @@ fn start_engine_with_backend(
             prefix_snapshot_bytes,
             step_policy,
             dp_rank,
+            host_snapshot_bytes,
         );
     }
 
@@ -589,6 +623,15 @@ fn start_engine_with_backend(
         },
         max_batch,
     )?;
+    let snapshot_bytes_per_slot =
+        crate::recurrent_state::bytes_per_request(model.config(), model.geometry);
+    let host_slot_count = host_snapshot_bytes / snapshot_bytes_per_slot;
+    anyhow::ensure!(
+        host_snapshot_bytes == 0 || host_slot_count > 0,
+        "Qwen3.5 host snapshot budget is {} MiB, but one recurrent/conv snapshot requires {:.3} MiB",
+        host_snapshot_bytes / (1024 * 1024),
+        snapshot_bytes_per_slot as f64 / 1024.0 / 1024.0,
+    );
     scheduler::start_with_capacity_and_overlap(
         model,
         seed,
@@ -597,6 +640,7 @@ fn start_engine_with_backend(
         decode_overlap,
         step_policy,
         dp_rank,
+        host_slot_count,
     )
 }
 
@@ -638,6 +682,7 @@ mod tests {
             decode_overlap,
             Qwen35GdnBackend::Triton,
             0,
+            0,
             step_policy,
             None,
         )
@@ -654,6 +699,7 @@ mod tests {
             max_prefill_tokens: 1,
             gdn_backend: Qwen35GdnBackend::Triton,
             prefix_cache_mib: 0,
+            snapshot_host_mib: 0,
             step_policy: StepPolicy::Fixed,
         };
 
@@ -788,6 +834,7 @@ mod tests {
             1,
             Qwen35DecodeOverlap::SharedSm,
             0,
+            0,
         )
         .err()
         .expect("decode-overlap validation should reject TP launch")
@@ -810,6 +857,7 @@ mod tests {
             1,
             0,
             Qwen35DecodeOverlap::Off,
+            0,
             0,
         )
         .err()
