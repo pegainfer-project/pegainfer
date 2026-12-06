@@ -23,10 +23,15 @@ inline constexpr int kAllocatedQPs = 17;
 // time; we fix ~100 s at the H200's ~2 GHz. Only affects hang detection.
 inline constexpr int64_t kTimeoutCycles = 200'000'000'000;
 
-// Device facts baked at compile time (H200 SXM, sm_90). ctx_create asserts
-// the actual device meets these; epilogue/prologue grids are templated on
-// kDeviceSms so it must be <= the real SM count for cooperative launches.
-inline constexpr int kDeviceSms = 132;
+// Device facts baked at compile time (default: 132 SMs for H200/H100 SXM;
+// override via -DPEGAINFER_DEEPEP_DEVICE_SMS=<N>, e.g. 78 for H20).
+// ctx_create asserts the actual device meets these; epilogue/prologue grids
+// are templated on kDeviceSms so it must be <= the real SM count for
+// cooperative launches.
+#ifndef PEGAINFER_DEEPEP_DEVICE_SMS
+#define PEGAINFER_DEEPEP_DEVICE_SMS 132
+#endif
+inline constexpr int kDeviceSms = PEGAINFER_DEEPEP_DEVICE_SMS;
 inline constexpr int kSmemBytes = 232448;  // sharedMemPerBlockOptin
 
 // Per-path configs. Decode runs without CPU sync at fixed worst-case shapes
@@ -37,6 +42,8 @@ inline constexpr int kDecodeMaxTokens = 128;
 inline constexpr int kDecodeNumSms = 32;
 inline constexpr int kPrefillMaxTokens = 2048;
 inline constexpr int kPrefillNumSms = 64;
+static_assert(kDeviceSms >= kPrefillNumSms,
+              "PEGAINFER_DEEPEP_DEVICE_SMS must be >= kPrefillNumSms (64)");
 
 #include "deepep_config_derived.cuh"
 

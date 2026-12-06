@@ -66,13 +66,29 @@ use crate::weights::KimiRankExpertMarlinWeights;
 
 /// DeepEP expert alignment == Marlin block size: the property that lets
 /// Marlin consume the expanded recv buffer in place.
-const DEEPEP_MARLIN_BLOCK: usize = 8;
+pub(super) const DEEPEP_MARLIN_BLOCK: usize = 8;
 
 /// Per-rank prompt-token cap of one prefill dispatch, baked into the shim's
 /// prefill kernel specialization. On the DP path every prefill dispatches
 /// its whole (uncached) prompt suffix through DeepEP, so this is the DP
 /// per-request prompt cap; decode dispatches only batch-many tokens.
 pub(super) const DEEPEP_MAX_DISPATCH_TOKENS: usize = 2048;
+
+/// Recv and expanded row capacities of one prefill dispatch. Every rank can
+/// send one dummy token plus this rank's prompt suffix, and every recv'd token
+/// expands to at most `TOPK` slots with one alignment tail per local expert.
+/// The bring-up VRAM reserve computes its transient peak from this same pair.
+pub(crate) fn deepep_prefill_expanded_capacity(ep_max_seq_len: usize) -> Result<(usize, usize)> {
+    ensure!(
+        ep_max_seq_len > 0 && ep_max_seq_len <= DEEPEP_MAX_DISPATCH_TOKENS,
+        "Kimi DeepEP prefill seq_len {ep_max_seq_len} out of 1..={DEEPEP_MAX_DISPATCH_TOKENS}"
+    );
+    let recv_capacity = ep_max_seq_len + (KIMI_K2_EP_WORLD - 1);
+    let expanded_capacity = (recv_capacity * KIMI_K2_TOPK
+        + KIMI_K2_LOCAL_EXPERTS * (DEEPEP_MARLIN_BLOCK - 1))
+        .next_multiple_of(DEEPEP_MARLIN_BLOCK);
+    Ok((recv_capacity, expanded_capacity))
+}
 
 /// Per-rank DeepEP context plus the decode-path buffers, allocated once at
 /// enable time (fixed worst case → crash early on OOM, pointer-stable for
@@ -133,7 +149,8 @@ impl KimiMoeDeepEpState {
             .with_context(|| format!("Kimi rank {rank_idx} DeepEP context create"))?;
         let expanded = info.decode_worst_expanded_tokens as usize;
         let recv_tokens = info.decode_worst_recv_tokens as usize;
-        let route_workspace = KimiMarlinRouteWorkspace::new(ctx, expanded, DEEPEP_MARLIN_BLOCK)?;
+        let route_workspace =
+            KimiMarlinRouteWorkspace::new_pre_expanded(ctx, expanded, DEEPEP_MARLIN_BLOCK)?;
         let marlin_workspace = KimiMarlinWna16Workspace::new(
             ctx,
             route_workspace.max_m_blocks,
@@ -181,19 +198,13 @@ pub(crate) struct KimiMoeDeepEpPrefill {
 
 impl KimiMoeDeepEpPrefill {
     pub(crate) fn new(ctx: &DeviceContext, ep_max_seq_len: usize) -> Result<Self> {
-        ensure!(
-            ep_max_seq_len > 0 && ep_max_seq_len <= DEEPEP_MAX_DISPATCH_TOKENS,
-            "Kimi DeepEP prefill seq_len {ep_max_seq_len} out of 1..={DEEPEP_MAX_DISPATCH_TOKENS}"
-        );
-        let recv_capacity = ep_max_seq_len + (KIMI_K2_EP_WORLD - 1);
-        // Every recv'd token expands to at most `topk` slots here; per-expert
-        // segment alignment adds at most `alignment - 1` rows per expert.
-        let expanded_capacity = (recv_capacity * KIMI_K2_TOPK
-            + KIMI_K2_LOCAL_EXPERTS * (DEEPEP_MARLIN_BLOCK - 1))
-            .next_multiple_of(DEEPEP_MARLIN_BLOCK);
+        let (recv_capacity, expanded_capacity) = deepep_prefill_expanded_capacity(ep_max_seq_len)?;
 
-        let route_workspace =
-            KimiMarlinRouteWorkspace::new(ctx, expanded_capacity, DEEPEP_MARLIN_BLOCK)?;
+        let route_workspace = KimiMarlinRouteWorkspace::new_pre_expanded(
+            ctx,
+            expanded_capacity,
+            DEEPEP_MARLIN_BLOCK,
+        )?;
         let marlin_workspace = KimiMarlinWna16Workspace::new(
             ctx,
             route_workspace.max_m_blocks,
