@@ -160,6 +160,7 @@ impl GdnAcceptance {
             overlap,
             StepPolicy::Fixed,
             None,
+            0,
         )
     }
 }
