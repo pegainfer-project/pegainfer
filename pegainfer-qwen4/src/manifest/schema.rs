@@ -6,9 +6,12 @@ use std::fmt;
 use safetensors::Dtype;
 
 use super::EXPECTED_DTYPE;
+use super::FP8_BLOCK_SCALE_DTYPE;
+use super::FP8_DTYPE;
 use super::INTEGER_INDEX_DTYPE;
 use crate::config::Config;
 use crate::config::LayerKind;
+use crate::config::Quantization;
 
 /// Every text tensor carries this prefix, except `lm_head.weight` at the top level. The
 /// prefix is what makes the skip set safe: a skipped tensor can never be a required one.
@@ -187,25 +190,57 @@ fn moe(put: &mut impl FnMut(String, ExpectedShape, Dtype), layer: &str, config: 
     let hidden = text.hidden_size;
     let intermediate = text.moe_intermediate_size;
     let shared = text.shared_expert_intermediate_size;
-    // gate and up are fused into one stack, hence 2x the expert width.
-    put(
-        format!("{layer}.mlp.experts.gate_up_proj"),
-        ExpectedShape::ExpertStack {
-            experts,
-            rows: 2 * intermediate,
-            cols: hidden,
-        },
-        EXPECTED_DTYPE,
-    );
-    put(
-        format!("{layer}.mlp.experts.down_proj"),
-        ExpectedShape::ExpertStack {
-            experts,
-            rows: hidden,
-            cols: intermediate,
-        },
-        EXPECTED_DTYPE,
-    );
+    match config.quantization {
+        // An unquantized checkpoint ships the experts fused: gate and up in one
+        // stack, hence 2x the expert width, with no `.weight` suffix.
+        Quantization::None => {
+            put(
+                format!("{layer}.mlp.experts.gate_up_proj"),
+                ExpectedShape::ExpertStack {
+                    experts,
+                    rows: 2 * intermediate,
+                    cols: hidden,
+                },
+                EXPECTED_DTYPE,
+            );
+            put(
+                format!("{layer}.mlp.experts.down_proj"),
+                ExpectedShape::ExpertStack {
+                    experts,
+                    rows: hidden,
+                    cols: intermediate,
+                },
+                EXPECTED_DTYPE,
+            );
+        }
+        // Upstream's fp8 path allocates one projection per expert
+        // (`finegrained_fp8.allocate_expert_projections`), so a quantized
+        // checkpoint carries `experts` sets of three e4m3 tensors and their
+        // per-block f32 `weight_scale_inv`.
+        Quantization::Fp8 { block } => {
+            for expert in 0..experts {
+                for (name, rows, cols) in [
+                    ("gate_proj", intermediate, hidden),
+                    ("up_proj", intermediate, hidden),
+                    ("down_proj", hidden, intermediate),
+                ] {
+                    put(
+                        format!("{layer}.mlp.experts.{expert}.{name}.weight"),
+                        ExpectedShape::Matrix { rows, cols },
+                        FP8_DTYPE,
+                    );
+                    put(
+                        format!("{layer}.mlp.experts.{expert}.{name}.weight_scale_inv"),
+                        ExpectedShape::Matrix {
+                            rows: rows.div_ceil(block),
+                            cols: cols.div_ceil(block),
+                        },
+                        FP8_BLOCK_SCALE_DTYPE,
+                    );
+                }
+            }
+        }
+    }
     put(
         format!("{layer}.mlp.gate.weight"),
         ExpectedShape::Matrix {
@@ -434,6 +469,13 @@ fn ple(put: &mut impl FnMut(String, ExpectedShape, Dtype), layer: &str, config: 
             INTEGER_INDEX_DTYPE,
         );
     }
+    // A quantized checkpoint stores the table in e4m3 under upstream's
+    // `FP8Embedding`, which carries one scalar bf16 `weight_scale` for the whole
+    // table rather than per-block scales.
+    let table_dtype = match config.quantization {
+        Quantization::None => EXPECTED_DTYPE,
+        Quantization::Fp8 { .. } => FP8_DTYPE,
+    };
     for shard in 0..ngram.shards {
         put(
             format!("{embedding}.ngram_embedding.shard_{shard}.weight"),
@@ -441,6 +483,13 @@ fn ple(put: &mut impl FnMut(String, ExpectedShape, Dtype), layer: &str, config: 
                 rows: ngram.rows_per_shard,
                 cols: ngram.head_dim,
             },
+            table_dtype,
+        );
+    }
+    if table_dtype == FP8_DTYPE {
+        put(
+            format!("{embedding}.ngram_embedding.weight_scale"),
+            ExpectedShape::Vector { len: 1 },
             EXPECTED_DTYPE,
         );
     }
