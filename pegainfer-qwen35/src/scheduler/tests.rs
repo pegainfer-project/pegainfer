@@ -706,9 +706,18 @@ fn tp2_scheduler_runs_forced_mixed_steps() {
     else {
         return;
     };
-    let mut engine =
-        start_tp_with_capacity(&model_path, 42, &[0, 1], 2, 1, false, 0, StepPolicy::Fixed)
-            .expect("start TP2 scheduler");
+    let mut engine = start_tp_with_capacity(
+        &model_path,
+        42,
+        &[0, 1],
+        2,
+        1,
+        false,
+        0,
+        StepPolicy::Fixed,
+        None,
+    )
+    .expect("start TP2 scheduler");
     let LiveScheduler {
         mut handle, join, ..
     } = engine.schedulers.remove(0);

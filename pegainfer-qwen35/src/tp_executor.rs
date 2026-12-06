@@ -61,7 +61,7 @@ use worker::*;
 /// The pre-capture sweep records every decode bucket per rank; the 60 s NCCL
 /// startup budget is far too small for that.
 const TP_PRECAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
-const TRITON_AOT_DEVICE_TABLE_LEN: usize = 16;
+pub(crate) const TRITON_AOT_DEVICE_TABLE_LEN: usize = 16;
 
 #[derive(Debug)]
 pub(crate) enum TpBeginRequestError {

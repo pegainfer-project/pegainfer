@@ -58,6 +58,9 @@ pub(crate) struct Admission {
     requests: Arc<Semaphore>,
     /// Engine submissions in flight, released when the engine retires them.
     engine: Arc<Semaphore>,
+    max_active_requests: usize,
+    max_active_engine_requests: usize,
+    max_waiting_requests: usize,
     waiting: AtomicUsize,
     accepting: AtomicBool,
     rejected_full: AtomicU64,
@@ -66,10 +69,29 @@ pub(crate) struct Admission {
 }
 
 impl Admission {
+    #[cfg(test)]
     pub(crate) fn new() -> Arc<Self> {
+        Self::for_engine_count(1)
+    }
+
+    /// Scale admission limits linearly with the number of frontend-visible
+    /// engines so multi-replica data-parallel deployments do not bottleneck on
+    /// a single-engine permit ceiling.
+    pub(crate) fn for_engine_count(engine_count: usize) -> Arc<Self> {
+        let scale = engine_count.max(1);
+        let max_active_requests = MAX_ACTIVE_REQUESTS
+            .saturating_mul(scale)
+            .min(Semaphore::MAX_PERMITS);
+        let max_active_engine_requests = MAX_ACTIVE_ENGINE_REQUESTS
+            .saturating_mul(scale)
+            .min(Semaphore::MAX_PERMITS);
+        let max_waiting_requests = MAX_WAITING_REQUESTS.saturating_mul(scale);
         Arc::new(Self {
-            requests: Arc::new(Semaphore::new(MAX_ACTIVE_REQUESTS)),
-            engine: Arc::new(Semaphore::new(MAX_ACTIVE_ENGINE_REQUESTS)),
+            requests: Arc::new(Semaphore::new(max_active_requests)),
+            engine: Arc::new(Semaphore::new(max_active_engine_requests)),
+            max_active_requests,
+            max_active_engine_requests,
+            max_waiting_requests,
             waiting: AtomicUsize::new(0),
             accepting: AtomicBool::new(true),
             rejected_full: AtomicU64::new(0),
@@ -79,12 +101,14 @@ impl Admission {
     }
 
     pub(crate) fn active(&self) -> usize {
-        MAX_ACTIVE_REQUESTS.saturating_sub(self.requests.available_permits())
+        self.max_active_requests
+            .saturating_sub(self.requests.available_permits())
     }
 
     /// Engine submissions the schedulers have not retired yet.
     pub(crate) fn engine_active(&self) -> usize {
-        MAX_ACTIVE_ENGINE_REQUESTS.saturating_sub(self.engine.available_permits())
+        self.max_active_engine_requests
+            .saturating_sub(self.engine.available_permits())
     }
 
     pub(crate) fn waiting(&self) -> usize {
@@ -147,7 +171,7 @@ impl Admission {
             }
         }
 
-        if self.waiting.fetch_add(1, Ordering::AcqRel) >= MAX_WAITING_REQUESTS {
+        if self.waiting.fetch_add(1, Ordering::AcqRel) >= self.max_waiting_requests {
             self.waiting.fetch_sub(1, Ordering::AcqRel);
             self.rejected_full.fetch_add(1, Ordering::AcqRel);
             return Err(Reject::Full);
@@ -338,5 +362,40 @@ mod tests {
         assert!(super::is_admitted(&Method::POST, "/generative_scoring"));
         assert!(super::is_admitted(&Method::POST, "/v1/completions"));
         assert!(!super::is_admitted(&Method::GET, "/v1/models"));
+    }
+
+    #[tokio::test]
+    async fn engine_count_scales_request_and_engine_gates() {
+        let engine_count = 4;
+        let admission = Admission::for_engine_count(engine_count);
+
+        let mut requests = Vec::with_capacity(MAX_ACTIVE_REQUESTS * engine_count);
+        for _ in 0..(MAX_ACTIVE_REQUESTS * engine_count) {
+            requests.push(admission.acquire().await.expect("scaled request permit"));
+        }
+        assert_eq!(admission.active(), MAX_ACTIVE_REQUESTS * engine_count);
+
+        let mut engine = Vec::with_capacity(MAX_ACTIVE_ENGINE_REQUESTS * engine_count);
+        for _ in 0..(MAX_ACTIVE_ENGINE_REQUESTS * engine_count) {
+            engine.push(admission.try_acquire().expect("scaled engine permit"));
+        }
+        assert_eq!(
+            admission.engine_active(),
+            MAX_ACTIVE_ENGINE_REQUESTS * engine_count
+        );
+        assert!(matches!(admission.try_acquire(), Err(Reject::Full)));
+        assert_eq!(admission.rejected_engine(), 1);
+    }
+
+    #[test]
+    fn zero_engine_count_clamps_to_single_engine_limits() {
+        let single = Admission::new();
+        let clamped = Admission::for_engine_count(0);
+        assert_eq!(clamped.max_active_requests, single.max_active_requests);
+        assert_eq!(
+            clamped.max_active_engine_requests,
+            single.max_active_engine_requests
+        );
+        assert_eq!(clamped.max_waiting_requests, single.max_waiting_requests);
     }
 }

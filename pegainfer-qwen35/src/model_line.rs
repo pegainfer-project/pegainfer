@@ -59,11 +59,15 @@ fn cli(ctx: &LaunchContext<'_>) -> Qwen35Cli {
     Qwen35Cli::from_arg_matches(ctx.matches).expect("Qwen35Cli parses from the merged command")
 }
 
-pub(crate) fn launch_options(ctx: &LaunchContext<'_>) -> Qwen35LaunchOptions {
-    let cli = cli(ctx);
+fn resolve_dp_size(ctx: &LaunchContext<'_>) -> usize {
+    ctx.shared.dp_size.unwrap_or(1)
+}
+
+fn launch_options_from_cli(ctx: &LaunchContext<'_>, cli: &Qwen35Cli) -> Qwen35LaunchOptions {
     Qwen35LaunchOptions {
         device_ordinal: ctx.shared.device_ordinal,
         tp_size: ctx.shared.tp_size,
+        dp_size: resolve_dp_size(ctx),
         cuda_graph: ctx.shared.cuda_graph,
         gdn_backend: cli.qwen35_gdn_backend,
         prefix_cache_mib: cli.qwen35_prefix_cache_mib,
@@ -72,8 +76,12 @@ pub(crate) fn launch_options(ctx: &LaunchContext<'_>) -> Qwen35LaunchOptions {
             .shared
             .max_prefill_tokens
             .unwrap_or(crate::DEFAULT_MAX_PREFILL_TOKENS),
-        step_policy: resolve_step_policy(&cli),
+        step_policy: resolve_step_policy(cli),
     }
+}
+
+pub(crate) fn launch_options(ctx: &LaunchContext<'_>) -> Qwen35LaunchOptions {
+    launch_options_from_cli(ctx, &cli(ctx))
 }
 
 fn resolve_decode_overlap(overlap: CliDecodeOverlap) -> Result<Qwen35DecodeOverlap, CliError> {
@@ -103,6 +111,7 @@ impl ModelLine for Qwen35Line {
         &[
             "device_ordinal",
             "tp_size",
+            "dp_size",
             "cuda_graph",
             "no_prefix_cache",
             "max_prefill_tokens",
@@ -114,9 +123,18 @@ impl ModelLine for Qwen35Line {
     fn validate(
         &self,
         ctx: &LaunchContext<'_>,
-        _provided: &BTreeSet<String>,
+        provided: &BTreeSet<String>,
     ) -> Result<(), CliError> {
         let cli = cli(ctx);
+        let dp_size = resolve_dp_size(ctx);
+        if provided.contains("device_ordinal") && dp_size > 1 {
+            return Err(CliError::rule(
+                "--device-ordinal cannot be combined with --dp-size > 1; multi-replica launch uses devices 0..(tp_size * dp_size)",
+            ));
+        }
+        launch_options_from_cli(ctx, &cli)
+            .replica_device_ordinals()
+            .map_err(|error| CliError::rule(error.to_string()))?;
         let decode_overlap = resolve_decode_overlap(ctx.shared.decode_overlap)?;
         if ctx.shared.tp_size > 1 && cli.qwen35_gdn_backend != Qwen35GdnBackend::Triton {
             return Err(CliError::rule(
@@ -140,8 +158,9 @@ impl ModelLine for Qwen35Line {
         .map_err(|error| CliError::rule(error.to_string()))
     }
 
-    fn serve_plan(&self, _ctx: &LaunchContext<'_>) -> Result<ServePlan, CliError> {
+    fn serve_plan(&self, ctx: &LaunchContext<'_>) -> Result<ServePlan, CliError> {
         Ok(ServePlan {
+            scheduler_partition_count: resolve_dp_size(ctx),
             // Both generations' templates request the Qwen Coder tool syntax,
             // but upstream `Auto` matches the model *path* by substring: a
             // `Qwen3.8-27B` directory resolves to the JSON `qwen3_json` parser
@@ -401,5 +420,69 @@ mod tests {
             explicit,
             "an explicit name is the caller's to make"
         );
+    }
+
+    #[test]
+    fn dp_size_defaults_to_one_and_populates_serve_plan() {
+        let (shared, matches, _) =
+            parse_for_line(&MODEL_LINE, &["pegainfer"]).expect("default flags parse");
+        let config = serde_json::json!({});
+        let ctx = LaunchContext {
+            model_path: std::path::Path::new("unused"),
+            config: &config,
+            shared: &shared,
+            matches: &matches,
+        };
+        assert_eq!(launch_options(&ctx).dp_size, 1);
+        assert_eq!(
+            MODEL_LINE
+                .serve_plan(&ctx)
+                .expect("default plan builds")
+                .scheduler_partition_count,
+            1
+        );
+
+        let (shared, matches, provided) = parse_for_line(
+            &MODEL_LINE,
+            &["pegainfer", "--tp-size", "2", "--dp-size", "4"],
+        )
+        .expect("tp x dp flags parse");
+        let ctx = LaunchContext {
+            model_path: std::path::Path::new("unused"),
+            config: &config,
+            shared: &shared,
+            matches: &matches,
+        };
+        MODEL_LINE
+            .validate(&ctx, &provided)
+            .expect("tp=2 x dp=4 should validate");
+        let opts = launch_options(&ctx);
+        assert_eq!(opts.tp_size, 2);
+        assert_eq!(opts.dp_size, 4);
+        assert_eq!(
+            MODEL_LINE
+                .serve_plan(&ctx)
+                .expect("dp plan builds")
+                .scheduler_partition_count,
+            4
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_dp_size_combinations() {
+        let err = validate_argv(&["pegainfer", "--dp-size", "0"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("dp_size must be >= 1"), "{err}");
+
+        let err = validate_argv(&["pegainfer", "--dp-size", "2", "--device-ordinal", "1"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--device-ordinal"), "{err}");
+
+        let err = validate_argv(&["pegainfer", "--tp-size", "4", "--dp-size", "5"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Triton AOT device table bound"), "{err}");
     }
 }
