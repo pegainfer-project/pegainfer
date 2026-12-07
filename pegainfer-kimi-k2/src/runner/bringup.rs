@@ -16,6 +16,7 @@ use log::info;
 use pegainfer_frontend::engine::EngineHandle;
 use pegainfer_frontend::engine::EngineLoadOptions;
 use pegainfer_frontend::engine::EpBackend;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::SubmittedRequest;
 use pegainfer_frontend::parallel::ParallelConfig;
 use pegainfer_kernels::ops::KIMI_K2_EXPERT_INTERMEDIATE;
@@ -360,10 +361,11 @@ fn start_engine_tp8_dp1(
     init_rx
         .recv()
         .map_err(|err| anyhow::anyhow!("Kimi-K2 scheduler init channel closed: {err}"))??;
-    Ok(EngineHandle::new_with_join_handle(
-        submit_tx,
-        scheduler_handle,
-    ))
+    Ok(
+        EngineHandle::new_with_join_handle(submit_tx, scheduler_handle)
+            // TP8 holds vocab shards per rank: greedy-only, no stop_token_ids, KV transfer, or logprobs.
+            .with_features(RequestFeatures::default()),
+    )
 }
 
 fn start_engine_tp1_dp8(
@@ -406,7 +408,15 @@ fn start_engine_tp1_dp8(
         .map_err(|err| anyhow::anyhow!("Kimi-K2 DP coordinator init failed: {err}"))??;
 
     info!("TP1 DP{dp_world} coordinated engine started");
-    Ok(EngineHandle::new_with_join_handle(submit_tx, coord_handle))
+    Ok(
+        EngineHandle::new_with_join_handle(submit_tx, coord_handle).with_features(
+            RequestFeatures {
+                sampling: true,
+                logprobs: true,
+                ..RequestFeatures::default()
+            },
+        ),
+    )
 }
 
 fn build_tp8_dp1_executor(

@@ -69,17 +69,20 @@ use crate::engine::TokenSink;
 use crate::engine::TokenStreamReceiver;
 use crate::vllm::admission::Admission;
 use crate::vllm::admission::Reject;
+use crate::vllm::wire::ModelEosInfo;
 use crate::vllm::wire::convert_finish_reason;
 use crate::vllm::wire::convert_sampling;
 use crate::vllm::wire::lora_adapter_from_sampling_params;
 use crate::vllm::wire::requested_logprobs;
 use crate::vllm::wire::requested_prompt_logprobs;
 use crate::vllm::wire::to_wire_position_logprobs;
+use crate::vllm::wire::unsupported_engine_features;
 
 pub(crate) struct LocalEngineBridge {
     pub(crate) input_address: String,
     pub(crate) output_address: String,
     pub(crate) handle: EngineHandle,
+    pub(crate) model_eos: Option<Arc<ModelEosInfo>>,
     pub(crate) max_model_len: u32,
     pub(crate) engine_index: u32,
     pub(crate) data_parallel_size: u32,
@@ -278,6 +281,20 @@ impl LocalEngineBridge {
                 Some(rejection(message)),
             );
         }
+        if let Some(unsupported) = unsupported_engine_features(
+            &sampling_params,
+            &params,
+            self.handle.features(),
+            self.model_eos.as_deref(),
+        ) {
+            warn!("request {request_id} rejected: {unsupported}");
+            return send_refusal(
+                self.engine_index,
+                output_tx,
+                request_id,
+                Some(rejection(unsupported)),
+            );
+        }
         let lora_adapter = match lora_adapter_from_sampling_params(&sampling_params) {
             Ok(adapter) => adapter,
             Err(error) => {
@@ -295,6 +312,7 @@ impl LocalEngineBridge {
             .extra_args
             .as_ref()
             .and_then(|args| args.get("kv_transfer_params"))
+            .filter(|value| !value.is_null())
             .cloned();
         let stop_sentinel_id = stop_sentinel_id(
             sampling_params.eos_token_id,

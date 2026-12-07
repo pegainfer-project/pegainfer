@@ -56,6 +56,7 @@ pub(crate) use config::GLM52_ROUTED_EXPERTS;
 pub(crate) use config::probe_config_json;
 use pegainfer_frontend::engine::EngineHandle;
 use pegainfer_frontend::engine::KvCapacity;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::SchedulerMetrics;
 use pegainfer_kv_store::ArenaSpec;
 use pegainfer_kv_store::BlockPool;
@@ -1158,6 +1159,11 @@ fn start_engine(
             .with_kv_capacity(KvCapacity {
                 total_blocks: kv_total_blocks,
                 block_size: GLM52_MODEL_LEN_ALIGN,
+            })
+            .with_features(RequestFeatures {
+                sampling: true,
+                kv_transfer: true,
+                ..RequestFeatures::default()
             })
             .with_metrics_watches(load_rxs),
     )

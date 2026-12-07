@@ -31,6 +31,7 @@ use pegainfer_frontend::engine::EngineInfo;
 use pegainfer_frontend::engine::FinishReason;
 use pegainfer_frontend::engine::LaunchedEngine;
 use pegainfer_frontend::engine::QueuedRequest;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::RequestId;
 use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
@@ -84,6 +85,7 @@ impl ModelLine for EchoLine {
             info: EngineInfo {
                 kv_capacity: None,
                 servable_len: None,
+                features: RequestFeatures::default(),
             },
             lora: None,
         }

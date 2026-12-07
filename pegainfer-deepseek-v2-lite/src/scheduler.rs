@@ -54,8 +54,6 @@ struct PendingRequest {
     max_tokens: usize,
     lora_adapter: Option<String>,
     token_tx: TokenSink,
-    logprobs: Option<usize>,
-    prompt_logprobs: Option<usize>,
 }
 
 struct ActiveRequestState {
@@ -526,8 +524,6 @@ impl From<GenerateRequest> for PendingRequest {
             max_tokens: req.max_tokens,
             lora_adapter: req.lora_adapter,
             token_tx: req.token_tx,
-            logprobs: req.logprobs,
-            prompt_logprobs: req.prompt_logprobs,
         }
     }
 }
@@ -812,18 +808,6 @@ fn take_admission_batch(
 
 fn admission_decision(req: &PendingRequest, supported_context: usize) -> AdmissionDecision {
     let prompt_tokens = req.prompt_tokens.len();
-    if !req.params.is_greedy() {
-        return AdmissionDecision::Reject(format!(
-            "DeepSeek-V2-Lite EP=2 mixed serving gate supports greedy decoding only; requested temperature={}, top_k={}, top_p={}",
-            req.params.temperature, req.params.top_k, req.params.top_p
-        ));
-    }
-    if req.logprobs.is_some() || req.prompt_logprobs.is_some() {
-        return AdmissionDecision::Reject(
-            "DeepSeek-V2-Lite EP=2 mixed serving gate does not return completion or prompt logprobs yet"
-                .to_string(),
-        );
-    }
     if req.lora_adapter.is_some() {
         return AdmissionDecision::Reject(
             "DeepSeek-V2-Lite EP=2 mixed serving gate does not support LoRA adapters".to_string(),

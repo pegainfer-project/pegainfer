@@ -12,6 +12,7 @@ use super::kv::KvCapacity;
 use super::kv::KvPrefix;
 use super::kv::SubmittedRequest;
 use super::request::GenerateRequest;
+use super::wiring::RequestFeatures;
 use crate::parallel::ParallelConfig;
 
 /// Launch-time options for building an engine: GPU placement, parallel
@@ -55,6 +56,9 @@ pub struct EngineHandle {
     /// KV pool capacity in blocks + block size, or `None` if the engine did not
     /// report it. See [`KvCapacity`].
     kv_capacity: Option<KvCapacity>,
+    /// Request features this engine honours; anything left `false` is refused
+    /// at the frontend bridge before reaching the scheduler.
+    features: RequestFeatures,
     /// One optional live-load feed per scheduler partition. A normal engine
     /// has one partition; a data-parallel engine exposes one per logical DP
     /// rank. Each handle clone owns cloned receivers and `watch` fans out.
@@ -115,6 +119,7 @@ impl EngineHandle {
             }),
             servable_len: None,
             kv_capacity: None,
+            features: RequestFeatures::default(),
             metrics_watches: vec![None],
         }
     }
@@ -140,6 +145,19 @@ impl EngineHandle {
     /// at once.
     pub(crate) fn kv_capacity(&self) -> Option<KvCapacity> {
         self.kv_capacity
+    }
+
+    /// Declare the request features this engine honours so the frontend bridge
+    /// refuses unsupported requests before they reach the scheduler.
+    #[must_use]
+    pub fn with_features(mut self, features: RequestFeatures) -> Self {
+        self.features = features;
+        self
+    }
+
+    /// Request features this engine honours.
+    pub(crate) fn features(&self) -> RequestFeatures {
+        self.features
     }
 
     /// Attach one load feed per logical scheduler partition.

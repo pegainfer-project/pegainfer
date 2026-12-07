@@ -1,5 +1,5 @@
-//! Request-emission concerns: pruning closed requests, refusing unsupported
-//! request features, and delivering admission rejections to callers.
+//! Request-emission concerns: pruning closed requests and delivering
+//! admission rejections to callers.
 
 use super::*;
 
@@ -47,25 +47,6 @@ where
         }
     }
     Ok(())
-}
-
-pub(super) fn reject_unsupported_prompt_logprobs(
-    pending: &mut Vec<QueuedRequest>,
-    ledger: &mut RequestLedger,
-) {
-    pending.retain(|req| {
-        if req.request.prompt_logprobs.is_none() {
-            return true;
-        }
-        reject_or_retire(
-            req.id,
-            EngineRejectReason::Unsupported {
-                feature: "prompt_logprobs".to_owned(),
-            },
-            ledger,
-        );
-        false
-    });
 }
 
 pub(super) fn send_rejection(

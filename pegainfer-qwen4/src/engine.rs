@@ -19,6 +19,7 @@ use pegainfer_frontend::engine::PromptEcho;
 use pegainfer_frontend::engine::QueuedRequest;
 use pegainfer_frontend::engine::RejectReason;
 use pegainfer_frontend::engine::Request;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::RequestId;
 use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
@@ -84,11 +85,6 @@ impl Qwen4Scheduler {
         }
         if request.lora_adapter.is_some() {
             return unsupported("LoRA adapters");
-        }
-        // Nothing here hands the K/V over; served as a plain generation, a
-        // request that asks for a transfer would lose it without a word.
-        if request.kv_transfer_params.is_some() {
-            return unsupported("kv_transfer");
         }
         if request.prompt_tokens.len() + request.max_tokens > self.limit {
             return Some(RejectReason::ContextLength {
@@ -279,6 +275,10 @@ pub fn launch(model_path: &Path) -> Result<Engine> {
         info: EngineInfo {
             kv_capacity: None,
             servable_len: Some(u32::try_from(MAX_TOKENS)?),
+            features: RequestFeatures {
+                kv_transfer: false,
+                ..RequestFeatures::ALL
+            },
         },
         lora: None,
     })
