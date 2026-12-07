@@ -208,7 +208,7 @@ pub(super) struct KimiOneTokenForwardReport {
     pub moe_layers_executed: usize,
     /// Exact log-softmax of the picked token plus the top-K, computed on the
     /// host from the full-vocab logits row. `Some` only when the request
-    /// asked for logprobs (`GenerateRequest::logprobs` is `Some`); the serving
+    /// asked for logprobs (`Request::logprobs` is `Some`); the serving
     /// path never pays for it.
     pub logprob: Option<TokenLogprob>,
 }
