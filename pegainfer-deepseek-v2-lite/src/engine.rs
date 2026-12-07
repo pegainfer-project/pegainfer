@@ -6,6 +6,7 @@ use anyhow::Result;
 use log::info;
 use pegainfer_frontend::engine::EngineHandle;
 use pegainfer_frontend::engine::EngineLoadOptions;
+use pegainfer_frontend::engine::RequestFeatures;
 use tokio::sync::mpsc;
 
 use crate::runtime::DeepSeekV2LiteEp2Generator;
@@ -27,5 +28,8 @@ pub(crate) fn start_engine(model_path: &Path, options: EngineLoadOptions) -> Res
         "DeepSeek-V2-Lite EP2 engine started cost {:.2}s",
         started.elapsed().as_secs_f64()
     );
-    Ok(EngineHandle::new_with_join_handle(submit_tx, join_handle).with_servable_len(servable_len))
+    Ok(EngineHandle::new_with_join_handle(submit_tx, join_handle)
+        .with_servable_len(servable_len)
+        // Greedy-only serving gate; no stop_token_ids, KV transfer, or logprobs.
+        .with_features(RequestFeatures::default()))
 }

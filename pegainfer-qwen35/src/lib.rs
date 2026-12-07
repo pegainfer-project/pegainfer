@@ -281,7 +281,13 @@ fn merge_engine_infos(infos: &[EngineInfo]) -> Result<EngineInfo> {
         .ok_or_else(|| anyhow!("Qwen3.5 multi-replica launch produced no engine info"))?;
     let mut servable_len = first.servable_len;
     let mut kv_capacity = first.kv_capacity;
+    let features = first.features;
     for (dp_rank, info) in infos.iter().enumerate().skip(1) {
+        anyhow::ensure!(
+            features == info.features,
+            "Qwen3.5 DP replica {dp_rank} features {:?} do not match replica 0 {features:?}",
+            info.features
+        );
         servable_len = match (servable_len, info.servable_len) {
             (Some(cur), Some(next)) => Some(cur.min(next)),
             (None, _) | (_, None) => None,
@@ -305,6 +311,7 @@ fn merge_engine_infos(infos: &[EngineInfo]) -> Result<EngineInfo> {
     Ok(EngineInfo {
         servable_len,
         kv_capacity,
+        features,
     })
 }
 
@@ -608,6 +615,7 @@ mod tests {
     use pegainfer_frontend::engine::EngineLoadOptions;
     use pegainfer_frontend::engine::EpBackend;
     use pegainfer_frontend::engine::KvCapacity;
+    use pegainfer_frontend::engine::RequestFeatures;
 
     use super::Qwen35DecodeOverlap;
     use super::Qwen35GdnBackend;
@@ -725,6 +733,7 @@ mod tests {
                     total_blocks: 2048,
                     block_size: 16,
                 }),
+                features: RequestFeatures::ALL,
             },
             EngineInfo {
                 servable_len: Some(16_384),
@@ -732,6 +741,7 @@ mod tests {
                     total_blocks: 1024,
                     block_size: 16,
                 }),
+                features: RequestFeatures::ALL,
             },
         ])
         .expect("matching block sizes should merge");
@@ -739,6 +749,7 @@ mod tests {
         let kv = merged.kv_capacity.expect("merged kv capacity");
         assert_eq!(kv.total_blocks, 1024);
         assert_eq!(kv.block_size, 16);
+        assert_eq!(merged.features, RequestFeatures::ALL);
 
         let err = merge_engine_infos(&[
             EngineInfo {
@@ -747,6 +758,7 @@ mod tests {
                     total_blocks: 1024,
                     block_size: 16,
                 }),
+                features: RequestFeatures::ALL,
             },
             EngineInfo {
                 servable_len: Some(16_384),
@@ -754,11 +766,34 @@ mod tests {
                     total_blocks: 1024,
                     block_size: 32,
                 }),
+                features: RequestFeatures::ALL,
             },
         ])
         .unwrap_err()
         .to_string();
         assert!(err.contains("block_size"), "{err}");
+
+        let err = merge_engine_infos(&[
+            EngineInfo {
+                servable_len: Some(16_384),
+                kv_capacity: Some(KvCapacity {
+                    total_blocks: 1024,
+                    block_size: 16,
+                }),
+                features: RequestFeatures::ALL,
+            },
+            EngineInfo {
+                servable_len: Some(16_384),
+                kv_capacity: Some(KvCapacity {
+                    total_blocks: 1024,
+                    block_size: 16,
+                }),
+                features: RequestFeatures::default(),
+            },
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("features"), "{err}");
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Kimi-K2 sampling: param surface and design
 
-**TL;DR**: temperature/top_k/top_p are honored on TP1/DP8 via one batched FlashInfer pass (greedy rows keep the in-graph argmax, zero perf cost); TP8 rejects non-greedy and logprobs requests at admission; everything else on the OpenAI surface is documented below, and nothing is silently ignored.
+**TL;DR**: temperature/top_k/top_p are honored on TP1/DP8 via one batched FlashInfer pass (greedy rows keep the in-graph argmax, zero perf cost); TP8 declares `RequestFeatures::default()` so the frontend bridge refuses non-greedy and logprobs requests with HTTP 400 before they reach the scheduler; everything else on the OpenAI surface is documented below, and nothing is silently ignored.
 
 Last touched: 2026-11
 
@@ -13,19 +13,22 @@ scheduler/worker.
 
 | Param | TP1/DP8 | TP8 | Where decided |
 |---|---|---|---|
-| `temperature` > 0 | **honored** (per-row, batched FlashInfer) | **rejected** at admission | engine |
+| `temperature` > 0 | **honored** (per-row, batched FlashInfer) | **rejected** (HTTP 400) | frontend bridge (`RequestFeatures.sampling`) / engine |
 | `temperature` = 0 | **honored** (greedy argmax) | honored (greedy) | frontend normalizes to `{0.0, top_k=-1, top_p=1.0}` |
 | `temperature` < 0 | treated as 0 → greedy | same | frontend (`convert_sampling` lowers `<= 0` to greedy; vLLM would 400 — divergence, documented) |
-| `top_p` ∈ (0,1] | **honored** | rejected if non-greedy | engine |
-| `top_p` = 0 / out of range | **rejected** (HTTP 400, see below) | rejected | engine (`lifecycle.rs validate_sampling_params`) |
-| `top_k` ≥ 1 | **honored** (`top_k=1` routes greedy) | rejected if non-greedy | engine |
+| `top_p` ∈ (0,1] | **honored** | rejected if non-greedy | frontend bridge (`RequestFeatures.sampling`) / engine |
+| `top_p` = 0 / out of range | **rejected** (HTTP 400, see below) | rejected | frontend (`SamplingParams::validate`) / engine |
+| `top_k` ≥ 1 | **honored** (`top_k=1` routes greedy) | rejected if non-greedy | frontend bridge (`RequestFeatures.sampling`) / engine |
 | `top_k` = 0 | all tokens (disabled) | — | frontend maps 0 → -1; protocol type is `u32`, negatives don't parse |
-| `seed` | **accepted, ignored** — engine seed is fixed at 42, per-request seed is dropped at `convert_sampling` | same | frontend |
-| `logprobs` | honored; for sampled rows the logprob follows the **sampled** token (reported rank is a placeholder, see PR #96) | **rejected** at admission | engine |
+| `min_p` ∈ [0,1) | **honored** | rejected if non-greedy | frontend bridge (`RequestFeatures.sampling`) / engine |
+| `seed` | accepted; per-request seed ignored (TP1/DP8 draws from the engine step RNG) | ignored (greedy) | frontend / engine |
+| `logit_bias` | dropped at `convert_sampling` | same | frontend |
+| `logprobs` | honored; for sampled rows the logprob follows the **sampled** token (reported rank is a placeholder, see PR #96) | **rejected** (HTTP 400) | frontend bridge (`RequestFeatures.logprobs`) |
+| `prompt_logprobs`, custom `stop_token_ids`, `kv_transfer_params` | **rejected** (HTTP 400) | **rejected** (HTTP 400) | frontend bridge (`RequestFeatures`) |
 | `max_tokens`, `echo`, `stop` (EOS) | honored | honored | engine / frontend |
-| `min_p`, `frequency_penalty`, `presence_penalty`, `repetition_penalty`, `logit_bias`, `min_tokens`, `prompt_logprobs`, custom `stop_token_ids` | **accepted, ignored** — dropped at `convert_sampling`, never reach the engine | same | frontend (all models, not kimi-specific) |
+| `frequency_penalty`, `presence_penalty`, `repetition_penalty`, `min_tokens` | **rejected** (HTTP 400) | **rejected** (HTTP 400) | frontend (`unsupported_request_params`) |
 
-An engine-side rejection answers HTTP 400 with the engine's message ("top_p must be in (0, 1]…", "Kimi TP8 path does not support sampling yet…"): the bridge sends `TokenEvent::Rejected` as an engine-core `Error` finish carrying a `validation_error`, which the vLLM server turns into a 400. A 500 means an engine fault (`TokenEvent::Error`); its message is only in the server log.
+Bridge- and engine-side rejections answer HTTP 400 with the refusal reason: the bridge returns an engine-core `Error` finish carrying a `validation_error`, which the vLLM server turns into a 400. A 500 means an engine fault (`TokenEvent::Error`); its message is only in the server log.
 
 ## Design (TP1/DP8)
 
@@ -47,7 +50,7 @@ An engine-side rejection answers HTTP 400 with the engine's message ("top_p must
   draws a fresh u64 per rank per step. Ranks must not share a step seed: the
   philox subsequence inside FlashInfer is the *row index*, so same-index rows
   on two ranks with the same seed would draw identical uniforms.
-- TP8: each rank holds a vocab shard, so neither a per-shard softmax nor a per-shard logsumexp is the global one. Non-greedy and logprobs requests are rejected per request at admission (one bad request must not fail the decode batch), and `ensure_tp8_row` in the executor backstops the invariant with the same `tp8_row_refusal` reason.
+- TP8: each rank holds a vocab shard, so neither a per-shard softmax nor a per-shard logsumexp is the global one. TP8 declares `RequestFeatures::default()` on its `EngineHandle`, so the frontend bridge refuses non-greedy and logprobs requests per request with HTTP 400 before they reach the scheduler; `ensure_tp8_row` in the executor remains as a batch-level invariant for direct callers.
 
 ## Verified on 8×H200 (K2.6, TP1/DP8 PPLX, 2026-06-06)
 

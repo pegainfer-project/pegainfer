@@ -14,6 +14,7 @@ use pegainfer_frontend::engine::PromptEcho;
 use pegainfer_frontend::engine::QueuedRequest;
 use pegainfer_frontend::engine::RejectReason;
 use pegainfer_frontend::engine::Request;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::RequestId;
 use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
@@ -44,6 +45,12 @@ mod logprobs;
 /// stall admission; 1ms keeps the CPU-only sim from spinning a core.
 const WAIT_SLICE: Duration = Duration::from_millis(1);
 
+const DEFAULT_FEATURES: RequestFeatures = RequestFeatures {
+    request_stop_ids: false,
+    kv_transfer: false,
+    ..RequestFeatures::ALL
+};
+
 #[derive(Clone, Debug)]
 pub struct SimulatedEngineConfig {
     base_ttft_ms: f64,
@@ -60,6 +67,8 @@ pub struct SimulatedEngineConfig {
     /// tokens)` reported on each request's first chunk; `None` models an engine
     /// that never consults a prefix cache (disabled, or prompt scoring).
     prefix_cache: Option<(usize, usize)>,
+    /// Request features declared to the frontend bridge.
+    features: RequestFeatures,
 }
 
 #[derive(Clone, Debug)]
@@ -96,7 +105,15 @@ impl SimulatedEngineConfig {
             spec_decode: None,
             profile: None,
             prefix_cache: None,
+            features: DEFAULT_FEATURES,
         })
+    }
+
+    /// Override the request features declared to the frontend bridge.
+    #[must_use]
+    pub fn with_features(mut self, features: RequestFeatures) -> Self {
+        self.features = features;
+        self
     }
 
     /// Make every decode step a verify step, so the metrics path has a drafter
@@ -178,6 +195,7 @@ impl Default for SimulatedEngineConfig {
             spec_decode: None,
             profile: None,
             prefix_cache: None,
+            features: DEFAULT_FEATURES,
         }
     }
 }
@@ -205,6 +223,7 @@ pub fn start_engine_with_partitions(config: &SimulatedEngineConfig, partitions: 
         info: EngineInfo {
             kv_capacity: None,
             servable_len: None,
+            features: config.features,
         },
         lora: None,
     }
