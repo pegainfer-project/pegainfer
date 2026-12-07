@@ -562,6 +562,7 @@ fn start_engine_with_backend(
             prefix_snapshot_bytes,
             step_policy,
             dp_rank,
+            0,
         );
     }
 
@@ -597,6 +598,7 @@ fn start_engine_with_backend(
         decode_overlap,
         step_policy,
         dp_rank,
+        0,
     )
 }
 
