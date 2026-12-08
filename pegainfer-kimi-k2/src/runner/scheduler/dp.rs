@@ -1068,7 +1068,7 @@ fn build_padding_decode_command(seed: u64, padding_page: i32) -> StepCommand {
     StepCommand::Decode {
         token_ids: vec![0],
         positions: vec![0],
-        decode_batch_size: MAX_BATCH_PER_DP,
+        decode_batch_size: 1,
         kv_pages: KimiKvStepPages::single(vec![padding_page], padding_page),
         rows: vec![KimiRowOptions::default()],
         seed,
@@ -1083,7 +1083,7 @@ fn build_decode_command_from_rows(
     StepCommand::Decode {
         token_ids: rows.iter().map(DecodeBatchRow::token_id).collect(),
         positions: rows.iter().map(DecodeBatchRow::append_position).collect(),
-        decode_batch_size: MAX_BATCH_PER_DP,
+        decode_batch_size: rows.len(),
         kv_pages: KimiKvStepPages::new(
             rows.iter().map(DecodeBatchRow::pages).collect(),
             padding_page,
@@ -1098,10 +1098,11 @@ fn build_decode_command_from_inputs(
     seed: u64,
     padding_page: i32,
 ) -> StepCommand {
+    let decode_batch_size = inputs.len();
     StepCommand::Decode {
         token_ids: inputs.iter().map(|input| input.token_id).collect(),
         positions: inputs.iter().map(|input| input.append_position).collect(),
-        decode_batch_size: MAX_BATCH_PER_DP,
+        decode_batch_size,
         rows: inputs.iter().map(|input| input.options).collect(),
         kv_pages: KimiKvStepPages::new(
             inputs.into_iter().map(|input| input.pages).collect(),
@@ -1204,6 +1205,7 @@ mod tests {
         Decode {
             rank: usize,
             token_ids: Vec<u32>,
+            decode_batch_size: usize,
         },
     }
 
@@ -1296,7 +1298,7 @@ mod tests {
             &self,
             token_ids: &[u32],
             _append_positions: &[usize],
-            _decode_batch_size: usize,
+            decode_batch_size: usize,
             _kv_pages: &KimiKvStepPages,
             _rows: &[KimiRowOptions],
             _seed: u64,
@@ -1304,6 +1306,7 @@ mod tests {
             self.calls.lock().expect("calls").push(ForwardCall::Decode {
                 rank: self.rank,
                 token_ids: token_ids.to_vec(),
+                decode_batch_size,
             });
             if let Some(gate) = &self.gate {
                 gate.wait();
@@ -1857,6 +1860,81 @@ mod tests {
             let metrics = harness.live.handle.metrics();
             metrics.num_running_reqs == 0 && metrics.kv_used_blocks == baseline
         });
+        harness.shutdown();
+    }
+
+    #[test]
+    fn decode_commands_pass_live_row_count_for_bucketed_arenas() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(DecodeGate::default());
+        let executors: Vec<Box<dyn ForwardExecutor + Send>> = vec![
+            Box::new(TestExecutor::new(0, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
+            Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
+        ];
+        let pools = vec![test_pool(), test_pool()];
+        let coordinator =
+            DpCoordinator::new(executors, Vec::new(), 37, pools, DpLoadBalancer::new(2));
+        let mut harness = Harness::spawn(coordinator);
+
+        // One active request on one rank + padding on the idle rank: both must
+        // request decode_batch_size = 1 (bucket 1), not MAX_BATCH_PER_DP (8).
+        let (_a_ctrl, a) = harness.submit(request(vec![10, 11], 4));
+        wait_until(|| decode_call_count(&calls) >= 2);
+        {
+            let recorded = calls.lock().expect("calls");
+            let decodes: Vec<(usize, usize)> = recorded
+                .iter()
+                .filter_map(|call| match call {
+                    ForwardCall::Decode {
+                        token_ids,
+                        decode_batch_size,
+                        ..
+                    } => Some((token_ids.len(), *decode_batch_size)),
+                    ForwardCall::Prefill { .. } => None,
+                })
+                .collect();
+            assert_eq!(decodes, vec![(1, 1), (1, 1)]);
+        }
+
+        // Submit 5 one-token requests while blocked so the next fused decode
+        // admission packs 3 rows onto each rank (5 new + 1 active = 6 across 2 ranks).
+        calls.lock().expect("calls").clear();
+        let mut pending = Vec::new();
+        for tok in 20..25 {
+            let (_ctrl, p) = harness.submit(request(vec![tok], 2));
+            pending.push(p);
+        }
+        gate.release();
+
+        let _ = harness.collect(a);
+        for p in pending {
+            let _ = harness.collect(p);
+        }
+
+        let recorded = calls.lock().expect("calls");
+        let mut saw_multi_row_bucket = false;
+        for call in recorded.iter() {
+            if let ForwardCall::Decode {
+                token_ids,
+                decode_batch_size,
+                ..
+            } = call
+            {
+                assert_eq!(
+                    *decode_batch_size,
+                    token_ids.len(),
+                    "DP decode command must pass its live row count so workers pick the matching bucket"
+                );
+                if *decode_batch_size == 3 {
+                    saw_multi_row_bucket = true;
+                }
+            }
+        }
+        assert!(
+            saw_multi_row_bucket,
+            "expected a 3-row rank decode step (mapping to exact bucket 3 instead of 8)"
+        );
+        drop(recorded);
         harness.shutdown();
     }
 }
