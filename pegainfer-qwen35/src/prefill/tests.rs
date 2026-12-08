@@ -1,6 +1,5 @@
 use anyhow::Result;
-use pegainfer_kv_cache::KvCacheManager;
-use pegainfer_kv_cache::RequestKv;
+use pegainfer_kv_store::RequestKv;
 
 use crate::prefix_cache::Qwen35PrefixCache;
 use crate::recurrent_state::RecurrentState;
@@ -190,9 +189,8 @@ fn flashinfer_gdn_chunk_continuation_and_model_outputs_match() -> Result<()> {
         crate::Qwen35DecodeOverlap::Off,
     )?;
 
-    let manager =
-        KvCacheManager::from_buffer(model.kv_buffer().clone(), model.kv_buffer().num_blocks())?;
-    let cache = Qwen35PrefixCache::new(manager, 0)?;
+    let cache =
+        Qwen35PrefixCache::new(model.kv_buffer().clone(), model.kv_buffer().num_blocks(), 0)?;
 
     // These deterministic token ids are only model inputs. All hidden values,
     // Q/K/V/gates, recurrent state, and logits come from the real 4B weights.

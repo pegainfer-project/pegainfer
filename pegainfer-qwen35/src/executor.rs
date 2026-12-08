@@ -10,8 +10,7 @@ use anyhow::Result;
 use pegainfer_core::tensor::HiddenStates;
 use pegainfer_frontend::engine::TokenLogprob;
 use pegainfer_frontend::sampler::SamplingParams;
-use pegainfer_kv_cache::KvCacheManager;
-use pegainfer_kv_cache::RequestKv;
+use pegainfer_kv_store::RequestKv;
 
 use crate::batch_decode_graph::BatchDecodeGraphState;
 use crate::decode_buffers::BatchDecodeBuffers35;
@@ -121,9 +120,8 @@ impl Qwen35Executor {
     pub fn from_runtime(model_path: &str, device_ordinal: usize, max_batch: usize) -> Result<Self> {
         let model = Qwen35Model::from_safetensors(model_path, device_ordinal, max_batch, 0)?;
         model.tune_decode_gemm_algos()?;
-        let manager =
-            KvCacheManager::from_buffer(model.kv_buffer().clone(), model.kv_buffer().num_blocks())?;
-        let kv_cache = Qwen35PrefixCache::new(manager, 0)?;
+        let kv_cache =
+            Qwen35PrefixCache::new(model.kv_buffer().clone(), model.kv_buffer().num_blocks(), 0)?;
         let graph_state =
             model.create_batch_decode_graph_state(kv_cache.pool().padding_block_id())?;
         Ok(Self {

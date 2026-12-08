@@ -24,6 +24,7 @@ use kvbm_logical::manager::BlockManager;
 use kvbm_logical::pools::BlockDuplicationPolicy;
 use kvbm_logical::registry::BlockRegistry;
 use pegainfer_frontend::engine::KvPrefix;
+use serde::Deserialize;
 
 /// Blocks a request may draw over its whole lifetime.
 ///
@@ -141,7 +142,7 @@ impl BlockPool {
         }
     }
 
-    pub(crate) fn block_size(&self) -> usize {
+    pub fn block_size(&self) -> usize {
         self.block_size
     }
 
@@ -182,6 +183,35 @@ impl BlockPool {
     /// subsequent request must restore it from the CPU tier.
     pub fn evict_inactive(&self) {
         self.block_manager.evict_inactive();
+    }
+
+    /// Whether a whole packed prefix is still representable by the resident
+    /// KV pages, in order. Active and inactive pages both count; nothing is
+    /// promoted or pinned.
+    pub fn has_resident_prefix(&self, hashes: &[[u8; 16]]) -> bool {
+        let mut seq_hashes = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            let Some(hash) = sequence_hash_from_bytes(*hash) else {
+                return false;
+            };
+            seq_hashes.push(hash);
+        }
+        self.block_manager.resident_prefix_len(&seq_hashes) == seq_hashes.len()
+    }
+
+    /// Return active prompt-prefix hashes without promoting inactive entries or
+    /// keeping the matched blocks alive.
+    pub fn active_prefix_hashes(
+        &self,
+        prompt_tokens: Vec<u32>,
+        lora_name: Option<&str>,
+    ) -> Vec<[u8; 16]> {
+        let num_input = prompt_tokens.len();
+        let request = self.new_request(prompt_tokens, 0, lora_name);
+        let hashes = request.inner.seq().inner().sequence().all_sequence_hashes();
+        let cacheable = num_input.saturating_sub(1) / self.block_size;
+        let active = self.block_manager.active_prefix_len(&hashes).min(cacheable);
+        hashes[..active].iter().map(sequence_hash_bytes).collect()
     }
 
     /// `lora_name` scopes the prefix cache: blocks registered under one
@@ -232,6 +262,14 @@ impl BlockPool {
 
     // ── KV-offload prefetch (CPU-tier load before prefill) ─────────────
 
+    /// Resolve `prompt_tokens` against the GPU prefix cache without creating
+    /// a request, returning a [`PrefixProbe`] that pins the GPU-hit blocks so
+    /// a caller can inspect boundary hashes or attach a bounded prefix before
+    /// eviction.
+    pub fn probe_prefix(&self, prompt_tokens: Vec<u32>, lora_name: Option<&str>) -> PrefixProbe {
+        self.probe_prefix_with_cache_salt(prompt_tokens, None, lora_name)
+    }
+
     /// [`Self::probe_prefix`] with the same additional cache scope accepted by
     /// [`Self::new_request_with_cache_salt`]. The producer request and every
     /// restore probe must derive the identical salt.
@@ -254,6 +292,7 @@ impl BlockPool {
             seq_hashes,
             gpu_hit,
             cacheable,
+            block_size: self.block_size,
             held: gpu_guard,
         }
     }
@@ -310,6 +349,8 @@ pub struct PrefixProbe {
     gpu_hit: usize,
     /// Reuse cap: blocks past this are never matched (the final chunk forwards).
     cacheable: usize,
+    /// Tokens represented by one complete KV block.
+    block_size: usize,
     /// Strong refs keeping matched/loaded blocks resident until prefill.
     held: Vec<ImmutableBlock<()>>,
 }
@@ -327,6 +368,30 @@ impl PrefixProbe {
     /// request's block need (avoiding a double-count against `available_blocks`).
     pub(crate) fn held_blocks(&self) -> usize {
         self.held.len()
+    }
+
+    /// Complete prefix blocks eligible for request reuse.
+    ///
+    /// Capped by the final-token rule even if a caller extended the probe with
+    /// additional loaded blocks.
+    pub fn reusable_blocks(&self) -> usize {
+        self.held.len().min(self.cacheable)
+    }
+
+    /// Returns the lineage hash identifying the complete reusable prefix ending
+    /// at `boundary_tokens`, or `None` when the boundary is zero, unaligned, or
+    /// exceeds the reusable prefix.
+    pub fn boundary_hash(&self, boundary_tokens: usize) -> Option<[u8; 16]> {
+        if boundary_tokens == 0 || !boundary_tokens.is_multiple_of(self.block_size) {
+            return None;
+        }
+        let block_count = boundary_tokens / self.block_size;
+        if block_count > self.reusable_blocks() {
+            return None;
+        }
+        self.seq_hashes
+            .get(block_count - 1)
+            .map(sequence_hash_bytes)
     }
 
     /// Content hashes to query the CPU tier with: the blocks past the GPU hit,
@@ -601,11 +666,47 @@ impl RequestKv {
     /// Matching always leaves at least one prompt token uncached so the
     /// final prefill chunk can emit the first generated token.
     pub fn match_and_add_prefix(&mut self, pool: &BlockPool) -> anyhow::Result<usize> {
+        self.match_and_add_prefix_up_to(pool, usize::MAX)
+    }
+
+    /// Match and attach no more than `max_blocks` of the resident prefix.
+    ///
+    /// The underlying sequence still enforces the final-token cap. A caller
+    /// can hold a [`PrefixProbe`] while invoking this method to ensure the
+    /// selected blocks remain resident between joint-state lookup and attach.
+    pub fn match_and_add_prefix_up_to(
+        &mut self,
+        pool: &BlockPool,
+        max_blocks: usize,
+    ) -> anyhow::Result<usize> {
         let blocks = self
             .inner
-            .with_draw(|seq| seq.match_and_add_prefix(&pool.block_manager))
-            .map_err(|e| anyhow::anyhow!("match_and_add_prefix: {e}"))?;
+            .with_draw(|seq| seq.match_and_add_prefix_up_to(&pool.block_manager, max_blocks))
+            .map_err(|e| anyhow::anyhow!("match_and_add_prefix_up_to: {e}"))?;
         Ok(blocks * self.inner.seq().block_size())
+    }
+
+    /// Returns the lineage hash identifying the registered prefix ending at
+    /// `boundary_tokens`.
+    ///
+    /// `boundary_tokens` must be a non-zero multiple of the KV `block_size`
+    /// and no greater than the number of blocks already registered by this
+    /// request; otherwise returns `None`.
+    pub fn registered_boundary_hash(&self, boundary_tokens: usize) -> Option<[u8; 16]> {
+        let seq = self.inner.seq();
+        let block_size = seq.block_size();
+        if boundary_tokens == 0 || !boundary_tokens.is_multiple_of(block_size) {
+            return None;
+        }
+        let block_count = boundary_tokens / block_size;
+        if block_count > seq.assigned_blocks() {
+            return None;
+        }
+        seq.inner()
+            .sequence()
+            .all_sequence_hashes()
+            .get(block_count - 1)
+            .map(sequence_hash_bytes)
     }
 
     // ── Scheduling (allocates blocks) ──────────────────────────────────
@@ -714,8 +815,7 @@ impl RequestKv {
     /// A duplicate resets itself but keeps its primary alive; marking the
     /// primary prevents that hidden block from entering the inactive cache on
     /// final drop.
-    #[cfg(test)]
-    fn mark_blocks_reset_on_release(&self) {
+    pub fn mark_blocks_reset_on_release(&self) {
         for (_, block) in self.inner.seq().inner().assignments().assigned_iter() {
             block.set_primary_reset_on_release(true);
         }
@@ -851,6 +951,12 @@ impl RequestKv {
     pub(crate) fn prefix_matched_blocks(&self) -> usize {
         self.inner.seq().inner().prefix_matched_blocks()
     }
+}
+
+/// Unpack the 16-byte content key back into kvbm's lineage hash.
+fn sequence_hash_from_bytes(hash: [u8; 16]) -> Option<SequenceHash> {
+    let de = serde::de::value::SeqDeserializer::<_, serde::de::value::Error>::new(hash.into_iter());
+    SequenceHash::deserialize(de).ok()
 }
 
 /// Pack a kvbm [`SequenceHash`] (lineage hash) into the 16-byte content key the
@@ -1350,5 +1456,59 @@ mod tests {
             "contention starved admission entirely ({admitted_rounds} rounds) — \
              the fuzz lost its subject"
         );
+    }
+
+    #[test]
+    fn prefix_boundary_helpers_and_bounded_match_settle_entitlement() {
+        let pool = BlockPool::new(16, 64);
+        let prompt: Vec<u32> = (0..64).map(|i| 500 + i).collect();
+
+        // Populate 4 complete blocks into the active cache.
+        let mut writer = pool.new_request(prompt.clone(), 4, None);
+        writer.schedule_prefill(prompt.len(), &pool).unwrap();
+        writer.apply_prefill(9000, &pool).unwrap();
+
+        let h16 = writer.registered_boundary_hash(16).expect("16-token hash");
+        let h32 = writer.registered_boundary_hash(32).expect("32-token hash");
+        let h48 = writer.registered_boundary_hash(48).expect("48-token hash");
+        assert!(writer.registered_boundary_hash(0).is_none());
+        assert!(writer.registered_boundary_hash(24).is_none());
+        assert!(writer.registered_boundary_hash(80).is_none());
+
+        // Active prefix hashes stay capped by the final-token rule (3 of 4 blocks).
+        let active_hashes = pool.active_prefix_hashes(prompt.clone(), None);
+        assert_eq!(active_hashes, vec![h16, h32, h48]);
+        assert!(pool.has_resident_prefix(&active_hashes));
+
+        // Probe reports exact reusable prefix and matching boundary hashes.
+        let probe = pool.probe_prefix(prompt.clone(), None);
+        assert_eq!(probe.reusable_blocks(), 3);
+        assert_eq!(probe.boundary_hash(16), Some(h16));
+        assert_eq!(probe.boundary_hash(32), Some(h32));
+        assert_eq!(probe.boundary_hash(48), Some(h48));
+        assert_eq!(probe.boundary_hash(64), None);
+
+        // Bounded attach after admission settles EntitledSeq accounting.
+        let mut reader = pool.new_request(prompt.clone(), 4, None);
+        reader.try_admit(&pool, 0).unwrap();
+        let entitled_before = pool.entitled_blocks();
+        let attached = reader.match_and_add_prefix_up_to(&pool, 2).unwrap();
+        assert_eq!(attached, 32);
+        assert_eq!(reader.kv_position(), 32);
+        assert_eq!(reader.resident_blocks(), 2);
+        assert_eq!(pool.entitled_blocks(), entitled_before - 2);
+
+        drop(probe);
+        reader.release().unwrap();
+        assert_eq!(pool.entitled_blocks(), 0);
+
+        // After writer releases without reset, blocks move to inactive:
+        // active_prefix_hashes drops to empty while has_resident_prefix stays true.
+        writer.release().unwrap();
+        assert!(pool.active_prefix_hashes(prompt, None).is_empty());
+        assert!(pool.has_resident_prefix(&active_hashes));
+
+        pool.evict_inactive();
+        assert!(!pool.has_resident_prefix(&active_hashes));
     }
 }

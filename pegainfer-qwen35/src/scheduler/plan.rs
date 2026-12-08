@@ -427,7 +427,7 @@ fn pages_needed(token_count: usize, page_size: usize) -> usize {
 // a dangling generation block. Multi-token requests can draw that extra block,
 // so admission reserves prompt + max_tokens for their lifetime peak.
 fn request_lifetime_pages(prompt_len: usize, max_tokens: usize, page_size: usize) -> usize {
-    pages_needed(request_lifetime_tokens(prompt_len, max_tokens), page_size)
+    pegainfer_kv_store::lifetime_blocks(prompt_len, max_tokens, page_size)
 }
 
 pub(super) fn request_lifetime_tokens(prompt_len: usize, max_tokens: usize) -> usize {
@@ -504,7 +504,7 @@ pub(super) fn compaction_after_retire(
 
 #[cfg(test)]
 mod tests {
-    use pegainfer_kv_cache::BlockPool;
+    use pegainfer_kv_store::BlockPool;
 
     use super::*;
 
@@ -1506,7 +1506,7 @@ mod tests {
     }
 
     fn kvbm_peak_pages(prompt_len: usize, max_tokens: usize, page_size: usize) -> usize {
-        let pool = BlockPool::new(page_size, 256).expect("test block pool");
+        let pool = BlockPool::new(page_size, 256);
         let baseline = pool.available_blocks();
         let mut peak = 0;
         let mut kv = pool.new_request(vec![1; prompt_len], max_tokens, None);

@@ -52,9 +52,8 @@ use pegainfer_frontend::engine::panic_message;
 use pegainfer_frontend::engine::scheduler_pair;
 use pegainfer_frontend::engine::spawn_scheduler;
 use pegainfer_frontend::sampler::SamplingParams;
-use pegainfer_kv_cache::KvCacheManager;
 use pegainfer_kv_cache::KvView;
-use pegainfer_kv_cache::RequestKv;
+use pegainfer_kv_store::RequestKv;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 

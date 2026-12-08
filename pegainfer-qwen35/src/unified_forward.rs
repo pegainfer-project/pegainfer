@@ -149,7 +149,6 @@ impl Qwen35Model {
 #[cfg(test)]
 mod tests {
     use pegainfer_core::tensor::HiddenStates;
-    use pegainfer_kv_cache::KvCacheManager;
 
     use super::*;
     use crate::prefix_cache::Qwen35PrefixCache;
@@ -210,10 +209,9 @@ mod tests {
 
         let prompt = vec![9707, 374, 220, 17];
         let prompt_refs = [&prompt[..]];
-        let manager =
-            KvCacheManager::from_buffer(model.kv_buffer().clone(), model.kv_buffer().num_blocks())
+        let cache =
+            Qwen35PrefixCache::new(model.kv_buffer().clone(), model.kv_buffer().num_blocks(), 0)
                 .unwrap();
-        let cache = Qwen35PrefixCache::new(manager, 0).unwrap();
         let mut kv = cache.pool().new_request(prompt.clone(), 2, None);
         cache.schedule_prefill(&mut kv, prompt.len()).unwrap();
         let views = [cache.prefill_view(&kv, prompt.len())];
@@ -254,10 +252,9 @@ mod tests {
         let prompt_b: Vec<u32> = vec![3838, 374, 220, 17, 10, 17];
         let prompts = [&prompt_a[..], &prompt_b[..]];
         let num_steps = 5;
-        let manager =
-            KvCacheManager::from_buffer(model.kv_buffer().clone(), model.kv_buffer().num_blocks())
+        let cache =
+            Qwen35PrefixCache::new(model.kv_buffer().clone(), model.kv_buffer().num_blocks(), 0)
                 .unwrap();
-        let cache = Qwen35PrefixCache::new(manager, 0).unwrap();
         let mut kvs = vec![
             cache.pool().new_request(prompt_a.clone(), num_steps, None),
             cache.pool().new_request(prompt_b.clone(), num_steps, None),

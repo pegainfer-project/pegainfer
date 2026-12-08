@@ -12,9 +12,9 @@ use cudarc::driver::PinnedHostSlice;
 use cudarc::driver::sys::CUevent_flags;
 use pegainfer_core::tensor::DeviceContext;
 use pegainfer_kv_cache::KvBuffer;
-use pegainfer_kv_cache::KvCacheManager;
 use pegainfer_kv_cache::KvView;
-use pegainfer_kv_cache::RequestKv;
+use pegainfer_kv_store::BlockPool;
+use pegainfer_kv_store::RequestKv;
 
 use crate::config::Config35;
 use crate::config::LocalGeometry;
@@ -625,8 +625,10 @@ impl RecurrentStateStore {
 /// The only Qwen3.5 scheduler interface allowed to reconcile paged KV with
 /// recurrent/conv state.
 pub(crate) struct Qwen35PrefixCache {
-    /// Logical block pool paired with the full-attention GPU KV buffer.
-    kv: KvCacheManager,
+    /// Shared logical block pool from `pegainfer-kv-store`.
+    pool: Arc<BlockPool>,
+    /// Rank-0 physical full-attention GPU KV storage indexed by `pool`.
+    buffer: KvBuffer,
     /// Prefix key, slot, pin, and LRU state for reusable entries.
     snapshots: SnapshotCache,
     /// Scheduler-thread-owned cumulative metrics.
@@ -635,36 +637,52 @@ pub(crate) struct Qwen35PrefixCache {
 
 impl Qwen35PrefixCache {
     /// Build the joint coordinator for `snapshot_slots` per-rank allocations.
-    pub(crate) fn new(kv: KvCacheManager, snapshot_slots: usize) -> Result<Self> {
-        Self::new_with_host(kv, snapshot_slots, 0)
+    pub(crate) fn new(buffer: KvBuffer, num_blocks: usize, snapshot_slots: usize) -> Result<Self> {
+        Self::new_with_host(buffer, num_blocks, snapshot_slots, 0)
     }
 
     /// Build the joint coordinator with a pinned-host snapshot budget.
     pub(crate) fn new_with_host(
-        kv: KvCacheManager,
+        buffer: KvBuffer,
+        num_blocks: usize,
         snapshot_slots: usize,
         host_slots: usize,
     ) -> Result<Self> {
+        let block_size = buffer.layout().page_size;
         anyhow::ensure!(
-            SNAPSHOT_STRIDE_TOKENS.is_multiple_of(kv.pool().block_size()),
-            "Qwen3.5 snapshot stride {SNAPSHOT_STRIDE_TOKENS} must be a multiple of KV block size {}",
-            kv.pool().block_size()
+            num_blocks >= 2,
+            "Qwen3.5 logical KV pool needs at least 2 blocks (1 for padding), got {num_blocks}"
         );
+        anyhow::ensure!(
+            num_blocks <= buffer.num_blocks(),
+            "logical KV block count {num_blocks} exceeds physical buffer capacity {}",
+            buffer.num_blocks()
+        );
+        anyhow::ensure!(
+            block_size >= 2 && block_size.is_power_of_two() && block_size <= 1024,
+            "Qwen3.5 KV block size must be a power of two in 2..=1024, got {block_size}"
+        );
+        anyhow::ensure!(
+            SNAPSHOT_STRIDE_TOKENS.is_multiple_of(block_size),
+            "Qwen3.5 snapshot stride {SNAPSHOT_STRIDE_TOKENS} must be a multiple of KV block size {block_size}"
+        );
+        let pool = Arc::new(BlockPool::new(block_size, num_blocks));
         Ok(Self {
-            kv,
+            pool,
+            buffer,
             snapshots: SnapshotCache::new(snapshot_slots, host_slots),
             stats: PrefixCacheStats::default(),
         })
     }
 
     /// Logical KV block pool used for request allocation and admission.
-    pub(crate) fn pool(&self) -> &pegainfer_kv_cache::BlockPool {
-        self.kv.pool()
+    pub(crate) fn pool(&self) -> &BlockPool {
+        &self.pool
     }
 
     /// Rank-0 physical full-attention KV storage indexed by [`Self::pool`].
     pub(crate) fn buffer(&self) -> &KvBuffer {
-        self.kv.buffer()
+        &self.buffer
     }
 
     /// Whether joint prefix reuse and snapshot publication are enabled.
@@ -699,10 +717,9 @@ impl Qwen35PrefixCache {
             return 0;
         }
         let hashes = self
-            .kv
-            .pool()
+            .pool
             .active_prefix_hashes(prompt_tokens.to_vec(), lora_name);
-        let block_size = self.kv.pool().block_size();
+        let block_size = self.pool.block_size();
         let resident_tokens = (hashes.len() * block_size).min(history_stop(
             prompt_tokens.len(),
             history_tokens,
@@ -734,21 +751,20 @@ impl Qwen35PrefixCache {
         allow_match: bool,
     ) -> Result<(RequestKv, Option<SnapshotGuard>)> {
         let mut request =
-            self.kv
-                .pool()
+            self.pool
                 .new_request(prompt_tokens.to_vec(), max_output_tokens, lora_name);
         if !self.enabled() || !allow_match {
             return Ok((request, None));
         }
 
-        let probe = self
-            .kv
-            .pool()
-            .probe_prefix(prompt_tokens.to_vec(), lora_name);
+        let probe = self.pool.probe_prefix(prompt_tokens.to_vec(), lora_name);
+        let block_size = self.pool.block_size();
         // Resuming past the history stop would skip it, so the next turn could not reuse it.
-        let resident_tokens = (probe.reusable_blocks() * self.kv.pool().block_size()).min(
-            history_stop(prompt_tokens.len(), history_tokens, SNAPSHOT_STRIDE_TOKENS),
-        );
+        let resident_tokens = (probe.reusable_blocks() * block_size).min(history_stop(
+            prompt_tokens.len(),
+            history_tokens,
+            SNAPSHOT_STRIDE_TOKENS,
+        ));
         let mut saw_eligible_kv = false;
         for boundary in eligible_boundaries(resident_tokens, SNAPSHOT_STRIDE_TOKENS) {
             saw_eligible_kv = true;
@@ -764,8 +780,8 @@ impl Qwen35PrefixCache {
                 continue;
             };
 
-            let max_blocks = boundary / self.kv.pool().block_size();
-            let attached = match request.match_and_add_prefix_up_to(self.kv.pool(), max_blocks) {
+            let max_blocks = boundary / block_size;
+            let attached = match request.match_and_add_prefix_up_to(&self.pool, max_blocks) {
                 Ok(attached) => attached,
                 Err(error) => {
                     let _ = request.release();
@@ -825,20 +841,23 @@ impl Qwen35PrefixCache {
     /// Reserve the KV pages required by the next prefill forward.
     pub(crate) fn schedule_prefill(&self, request: &mut RequestKv, tokens: usize) -> Result<()> {
         request
-            .schedule_prefill(tokens, self.kv.pool())
+            .schedule_prefill(tokens, &self.pool)
             .map_err(|e| anyhow::anyhow!("Qwen3.5 prefill KV schedule failed: {e}"))
     }
 
     /// Build the exact, immutable KV page-table view for prefill kernels.
-    #[allow(clippy::unused_self)] // keep KV state transitions behind this facade
     pub(crate) fn prefill_view(&self, request: &RequestKv, tokens: usize) -> KvView {
-        request.prefill_view(tokens)
+        KvView::new(
+            request.step_page_indices(tokens),
+            request.kv_position() + tokens,
+            self.pool.block_size(),
+        )
     }
 
     /// Apply one successful whole-model prefill window.
     ///
     /// KV is applied for every window. The returned boundary can be passed to
-    /// [`Self::reserve_snapshot`], which accepts only non-zero multiples of
+    /// [`Self::plan_reserve_snapshot`], which accepts only non-zero multiples of
     /// [`SNAPSHOT_STRIDE_TOKENS`].
     pub(crate) fn apply_prefill(
         &self,
@@ -846,9 +865,9 @@ impl Qwen35PrefixCache {
         first_token: Option<u32>,
     ) -> Result<usize> {
         if let Some(first_token) = first_token {
-            request.apply_prefill(first_token, self.kv.pool())
+            request.apply_prefill(first_token, &self.pool)
         } else {
-            request.apply_prefill_chunk(self.kv.pool())
+            request.apply_prefill_chunk(&self.pool)
         }?;
         // Retain registered KV only when prefix caching is enabled.
         if !self.enabled() {
@@ -894,7 +913,7 @@ impl Qwen35PrefixCache {
         let Some(key) = self.snapshot_key(request, boundary)? else {
             return Ok(None);
         };
-        let block_size = self.kv.pool().block_size();
+        let block_size = self.pool.block_size();
         let prefix_hashes: Arc<[[u8; 16]]> = request
             .assigned_block_hashes()
             .into_iter()
@@ -906,9 +925,9 @@ impl Qwen35PrefixCache {
             prefix_hashes.len() == boundary / block_size,
             "snapshot boundary {boundary} has fewer assigned KV pages than its prefix"
         );
-        let kv = &self.kv;
+        let pool = &self.pool;
         Ok(self.snapshots.reserve(key, prefix_hashes, &|hashes| {
-            kv.pool().has_resident_prefix(hashes)
+            pool.has_resident_prefix(hashes)
         }))
     }
 
@@ -937,19 +956,22 @@ impl Qwen35PrefixCache {
     /// Reserve KV capacity for the next one-token decode forward.
     pub(crate) fn schedule_decode(&self, request: &mut RequestKv) -> Result<()> {
         request
-            .schedule_decode(self.kv.pool())
+            .schedule_decode(&self.pool)
             .map_err(|e| anyhow::anyhow!("Qwen3.5 decode KV schedule failed: {e}"))
     }
 
     /// Build the exact, immutable KV page-table view for decode kernels.
-    #[allow(clippy::unused_self)] // keep KV state transitions behind this facade
     pub(crate) fn decode_view(&self, request: &RequestKv) -> KvView {
-        request.decode_view()
+        KvView::new(
+            request.step_page_indices(1),
+            request.kv_position() + 1,
+            self.pool.block_size(),
+        )
     }
 
     /// Apply the KV written by decode and record the newly sampled token.
     pub(crate) fn apply_decode(&self, request: &mut RequestKv, token: u32) -> Result<()> {
-        request.apply_decode(token, self.kv.pool())?;
+        request.apply_decode(token, &self.pool)?;
         if !self.enabled() {
             request.mark_blocks_reset_on_release();
         }
