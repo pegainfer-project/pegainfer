@@ -532,34 +532,36 @@ impl Qwen35Model {
             &mut buffers.a,
         )?;
 
-        let layer_state = &mut recurrent.layers[*linear_idx];
-
-        ops::conv1d_prefill_batch_into(
-            &self.ctx,
-            &buffers.qkv,
-            &attn.conv1d_weight,
-            &mut layer_state.conv_state,
-            &mut buffers.conv,
-            c.linear_conv_kernel_dim,
-        );
+        recurrent.with_layer_conv_mut(*linear_idx, |conv_state| {
+            ops::conv1d_prefill_batch_slice_into(
+                &self.ctx,
+                &buffers.qkv,
+                &attn.conv1d_weight,
+                conv_state,
+                &mut buffers.conv,
+                c.linear_conv_kernel_dim,
+            );
+        });
 
         let gdr_output = match gdn_scratch {
             GdnPrefillChunkScratch::Triton(scratch) => {
-                ops::gated_delta_rule_prefill_chunkwise_into(
-                    &self.ctx,
-                    &buffers.conv,
-                    &buffers.b,
-                    &buffers.a,
-                    &attn.dt_bias,
-                    &attn.a_log,
-                    &mut layer_state.state,
-                    scratch,
-                    &mut buffers.gdr,
-                    geom.local_linear_num_key_heads(),
-                    geom.local_linear_num_value_heads(),
-                    c.linear_key_head_dim,
-                    c.linear_value_head_dim,
-                )?;
+                recurrent.with_layer_state_mut(*linear_idx, |state| {
+                    ops::gated_delta_rule_prefill_chunkwise_into(
+                        &self.ctx,
+                        &buffers.conv,
+                        &buffers.b,
+                        &buffers.a,
+                        &attn.dt_bias,
+                        &attn.a_log,
+                        state,
+                        scratch,
+                        &mut buffers.gdr,
+                        geom.local_linear_num_key_heads(),
+                        geom.local_linear_num_value_heads(),
+                        c.linear_key_head_dim,
+                        c.linear_value_head_dim,
+                    )
+                })?;
                 &buffers.gdr
             }
             GdnPrefillChunkScratch::FlashInfer(resources) => {
@@ -572,13 +574,13 @@ impl Qwen35Model {
                     &attn.a_log,
                     &mut resources.prepare,
                 )?;
-                resources.launch_in_place(
-                    &self.ctx,
-                    self.flashinfer_gdn
-                        .as_ref()
-                        .context("FlashInfer GDN was not selected when loading this model")?,
-                    &mut layer_state.state,
-                )?;
+                let backend = self
+                    .flashinfer_gdn
+                    .as_ref()
+                    .context("FlashInfer GDN was not selected when loading this model")?;
+                recurrent.with_layer_state_mut(*linear_idx, |state| {
+                    resources.launch_in_place(&self.ctx, backend, state)
+                })?;
                 &resources.output
             }
         };

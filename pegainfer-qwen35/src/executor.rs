@@ -366,34 +366,11 @@ impl Qwen35Executor {
                 self.active[idx].graph_slot_idx,
                 last
             );
-            for layer_idx in 0..self.graph_state.slot_states[last].layers.len() {
-                let (src_part, dst_part) = if idx < last {
-                    let (left, right) = self.graph_state.slot_states.split_at_mut(last);
-                    (
-                        &right[0].layers[layer_idx],
-                        &mut left[idx].layers[layer_idx],
-                    )
-                } else {
-                    unreachable!("idx < active.len() <= last");
-                };
-                self.model
-                    .device_ctx()
-                    .stream
-                    .memcpy_dtod(&src_part.state, &mut dst_part.state)
-                    .map_err(|e| {
-                        anyhow::anyhow!("compact Qwen3.5 logits executor state copy failed: {e}")
-                    })?;
-                self.model
-                    .device_ctx()
-                    .stream
-                    .memcpy_dtod(&src_part.conv_state.data, &mut dst_part.conv_state.data)
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "compact Qwen3.5 logits executor conv_state copy failed: {e}"
-                        )
-                    })?;
-            }
-            self.graph_state.slot_states[idx].seq_len = self.graph_state.slot_states[last].seq_len;
+            self.graph_state
+                .move_slot_within(self.model.device_ctx(), last, idx)
+                .map_err(|e| {
+                    anyhow::anyhow!("compact Qwen3.5 logits executor state copy failed: {e}")
+                })?;
             self.active[idx].graph_slot_idx = idx;
         }
         release_result

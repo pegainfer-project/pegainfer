@@ -313,6 +313,8 @@ pub use qwen35::conv1d_decode_batch_into;
 #[cfg(feature = "qwen35")]
 pub use qwen35::conv1d_prefill_batch_into;
 #[cfg(feature = "qwen35")]
+pub use qwen35::conv1d_prefill_batch_slice_into;
+#[cfg(feature = "qwen35")]
 pub use qwen35::gated_delta_rule_decode_batch_into;
 #[cfg(feature = "qwen35")]
 pub use qwen35::gated_delta_rule_prefill_chunkwise_into;

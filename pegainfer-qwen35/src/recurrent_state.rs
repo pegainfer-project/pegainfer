@@ -1,35 +1,159 @@
 //! Recurrent state for Qwen3.5 linear attention layers.
 //!
 //! Each linear attention layer maintains:
-//! - Recurrent state: [local_value_heads, key_head_dim, value_head_dim] f32, V contiguous ([H,K,V])
-//! - Conv state: [local_qkv_dim × (conv_kernel_dim - 1)] bf16
+//! - Recurrent state: `[local_value_heads, key_head_dim, value_head_dim]` f32,
+//!   V contiguous (`[H, K, V]`)
+//! - Conv state: `[local_qkv_dim * (conv_kernel_dim - 1)]` bf16
 //!
-//! Under TP, value heads (and fused qkv channels) are sharded across ranks,
-//! so every rank owns its own recurrent/conv state; these states are never
+//! All linear layers for one request are packed into a single contiguous device
+//! slab (`[state_0..state_{L-1} | pad | conv_0..conv_{L-1} | pad]`) whose
+//! internal section offsets and total stride are 512-byte aligned (on top of
+//! `cuMemAlloc`'s >=256-byte base alignment). Packing per-request state into
+//! one allocation reduces allocation count from `2 * L` to `1`, collapses D2D
+//! slot moves and pinned-host spill/restore into a single transfer, and gives
+//! future RDMA/peer-copy transports one contiguous byte range per request.
+//!
+//! Under TP, value heads (and fused qkv channels) are sharded across ranks, so
+//! every rank owns its own recurrent/conv state; these states are never
 //! all-reduced.
+
+use std::mem::size_of;
+use std::ops::Range;
 
 use anyhow::Result;
 use cudarc::driver::CudaSlice;
+#[cfg(test)]
+use cudarc::driver::CudaView;
+use cudarc::driver::CudaViewMut;
 use cudarc::driver::DevicePtrMut;
+use half::bf16;
 use pegainfer_core::tensor::DeviceContext;
-use pegainfer_core::tensor::DeviceVec;
 
 use super::config::Config35;
 use super::config::LocalGeometry;
 
-/// Per-layer recurrent state for a single linear attention layer.
-pub(crate) struct LayerRecurrentState {
-    /// Recurrent state matrix: [local_value_heads * key_head_dim * value_head_dim] f32
-    /// Stored as f32 per mamba_ssm_dtype="float32" in config.
-    pub(crate) state: CudaSlice<f32>,
-    /// Conv1d state buffer: [local_linear_qkv_dim * (conv_kernel_dim - 1)] bf16
-    /// Stores the last (kernel_dim - 1) inputs for causal conv1d.
-    pub(crate) conv_state: DeviceVec,
+/// Byte alignment of the slab's internal section boundaries and total stride.
+///
+/// The backing device allocation inherits `cuMemAlloc`'s >=256-byte base
+/// alignment, while 512-byte section/stride alignment satisfies 128-byte cache
+/// lines and 512-byte direct-I/O / RDMA transfer alignment (and preserves
+/// 512-byte slot alignment inside multi-slot pinned host slabs) while adding
+/// zero padding bytes for all standard Qwen3.5 model geometries.
+pub(crate) const SLAB_ALIGN_BYTES: usize = 512;
+
+const fn align_up(bytes: usize, align: usize) -> usize {
+    debug_assert!(align.is_power_of_two());
+    let mask = align - 1;
+    (bytes + mask) & !mask
 }
 
-/// Recurrent state for all linear attention layers.
+/// Deterministic byte layout of one request's packed recurrent/conv slab.
+///
+/// Layout inside the contiguous byte buffer:
+/// - `[0 .. num_linear_layers * state_bytes_per_layer)`: per-layer `f32`
+///   recurrent states, tightly packed by layer index.
+/// - `[conv_section_offset_bytes .. conv_section_offset_bytes + num_linear_layers * conv_bytes_per_layer)`:
+///   per-layer `bf16` causal conv1d states, starting on a `SLAB_ALIGN_BYTES`
+///   boundary.
+/// - Trailing padding (if any) rounds `total_bytes` up to `SLAB_ALIGN_BYTES`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RecurrentStateLayout {
+    pub(crate) num_linear_layers: usize,
+    pub(crate) state_elems_per_layer: usize,
+    pub(crate) conv_elems_per_layer: usize,
+    pub(crate) state_bytes_per_layer: usize,
+    pub(crate) conv_bytes_per_layer: usize,
+    pub(crate) conv_section_offset_bytes: usize,
+    pub(crate) total_bytes: usize,
+}
+
+impl RecurrentStateLayout {
+    pub(crate) fn from_dims(
+        num_linear_layers: usize,
+        state_elems_per_layer: usize,
+        conv_elems_per_layer: usize,
+    ) -> Self {
+        assert!(
+            num_linear_layers > 0,
+            "Qwen3.5 recurrent state layout requires at least one linear layer"
+        );
+        let state_bytes_per_layer = state_elems_per_layer
+            .checked_mul(size_of::<f32>())
+            .expect("recurrent state per-layer byte count overflow");
+        let conv_bytes_per_layer = conv_elems_per_layer
+            .checked_mul(size_of::<bf16>())
+            .expect("conv state per-layer byte count overflow");
+        let state_section_bytes = num_linear_layers
+            .checked_mul(state_bytes_per_layer)
+            .expect("recurrent state section byte count overflow");
+        let conv_section_offset_bytes = align_up(state_section_bytes, SLAB_ALIGN_BYTES);
+        let conv_section_bytes = num_linear_layers
+            .checked_mul(conv_bytes_per_layer)
+            .expect("conv state section byte count overflow");
+        let total_unaligned = conv_section_offset_bytes
+            .checked_add(conv_section_bytes)
+            .expect("recurrent slab total byte count overflow");
+        let total_bytes = align_up(total_unaligned, SLAB_ALIGN_BYTES);
+
+        Self {
+            num_linear_layers,
+            state_elems_per_layer,
+            conv_elems_per_layer,
+            state_bytes_per_layer,
+            conv_bytes_per_layer,
+            conv_section_offset_bytes,
+            total_bytes,
+        }
+    }
+
+    pub(crate) fn new(config: &Config35, geometry: LocalGeometry) -> Self {
+        let num_linear_layers = config.num_hidden_layers - config.num_full_attention_layers();
+        let state_elems_per_layer = geometry.local_linear_num_value_heads()
+            * config.linear_key_head_dim
+            * config.linear_value_head_dim;
+        let conv_elems_per_layer =
+            geometry.local_linear_qkv_dim() * (config.linear_conv_kernel_dim - 1);
+        Self::from_dims(
+            num_linear_layers,
+            state_elems_per_layer,
+            conv_elems_per_layer,
+        )
+    }
+
+    pub(crate) fn state_byte_offset(&self, layer: usize) -> usize {
+        assert!(
+            layer < self.num_linear_layers,
+            "linear layer index {layer} out of range (num_linear_layers={})",
+            self.num_linear_layers
+        );
+        layer * self.state_bytes_per_layer
+    }
+
+    pub(crate) fn conv_byte_offset(&self, layer: usize) -> usize {
+        assert!(
+            layer < self.num_linear_layers,
+            "linear layer index {layer} out of range (num_linear_layers={})",
+            self.num_linear_layers
+        );
+        self.conv_section_offset_bytes + layer * self.conv_bytes_per_layer
+    }
+
+    pub(crate) fn state_byte_range(&self, layer: usize) -> Range<usize> {
+        let start = self.state_byte_offset(layer);
+        start..start + self.state_bytes_per_layer
+    }
+
+    pub(crate) fn conv_byte_range(&self, layer: usize) -> Range<usize> {
+        let start = self.conv_byte_offset(layer);
+        start..start + self.conv_bytes_per_layer
+    }
+}
+
+/// Recurrent and conv1d state for all linear attention layers of one request,
+/// backed by a single contiguous device allocation.
 pub(crate) struct RecurrentState {
-    pub(crate) layers: Vec<LayerRecurrentState>,
+    data: CudaSlice<u8>,
+    layout: RecurrentStateLayout,
     /// Number of tokens processed so far (for prefill/decode tracking).
     pub(crate) seq_len: usize,
 }
@@ -37,9 +161,9 @@ pub(crate) struct RecurrentState {
 /// Device-side tables of per-slot recurrent-state pointers.
 ///
 /// Batched linear decode kernels take a device array of pointers per linear
-/// layer. The underlying `CudaSlice` allocations inside `RecurrentState` stay
-/// at fixed device addresses for the request lifetime, so these tables should
-/// be built once per slot/request and then reused across decode tokens.
+/// layer. The underlying `CudaSlice` allocation inside each `RecurrentState`
+/// stays at a fixed device address for the request lifetime, so these tables
+/// should be built once per slot/request and then reused across decode tokens.
 ///
 /// Where the row set changes between steps (eager TP decode), allocate once at
 /// capacity with `with_capacity` and `refill_from_recurrent_refs` the live
@@ -50,59 +174,120 @@ pub(crate) struct LinearStatePointerTables {
     capacity: usize,
 }
 
-/// Per-layer element counts shared by allocation and reservation:
-/// (linear layers, f32 state elements, bf16 conv elements).
-fn per_layer_dims(config: &Config35, geometry: LocalGeometry) -> (usize, usize, usize) {
-    let num_linear_layers = config.num_hidden_layers - config.num_full_attention_layers();
-    let state_size = geometry.local_linear_num_value_heads()
-        * config.linear_key_head_dim
-        * config.linear_value_head_dim;
-    let conv_state_size = geometry.local_linear_qkv_dim() * (config.linear_conv_kernel_dim - 1);
-    (num_linear_layers, state_size, conv_state_size)
-}
-
 impl RecurrentState {
-    /// Allocate zeroed recurrent state for all linear attention layers.
+    /// Allocate one zeroed contiguous recurrent/conv slab for all linear layers.
     pub(crate) fn new(
         ctx: &DeviceContext,
         config: &Config35,
         geometry: LocalGeometry,
     ) -> Result<Self> {
-        let (num_linear_layers, state_size, conv_state_size) = per_layer_dims(config, geometry);
+        let layout = RecurrentStateLayout::new(config, geometry);
+        let data = ctx
+            .stream
+            .alloc_zeros::<u8>(layout.total_bytes)
+            .map_err(|e| anyhow::anyhow!("Alloc recurrent state slab failed: {e}"))?;
 
-        let mut layers = Vec::with_capacity(num_linear_layers);
-        for _ in 0..num_linear_layers {
-            let state: CudaSlice<f32> = ctx
-                .stream
-                .alloc_zeros(state_size)
-                .map_err(|e| anyhow::anyhow!("Alloc recurrent state failed: {}", e))?;
-            layers.push(LayerRecurrentState {
-                state,
-                conv_state: DeviceVec::zeros(ctx, conv_state_size)?,
-            });
-        }
-
-        Ok(Self { layers, seq_len: 0 })
+        Ok(Self {
+            data,
+            layout,
+            seq_len: 0,
+        })
     }
 
-    /// Copy one complete target-model recurrent state into this allocation.
+    pub(crate) fn layout(&self) -> RecurrentStateLayout {
+        self.layout
+    }
+
+    pub(crate) fn as_bytes(&self) -> &CudaSlice<u8> {
+        &self.data
+    }
+
+    pub(crate) fn as_bytes_mut(&mut self) -> &mut CudaSlice<u8> {
+        &mut self.data
+    }
+
+    /// Borrow one layer's `f32` recurrent state slice for read-only inspection.
+    #[cfg(test)]
+    pub(crate) fn layer_state_view(&self, layer: usize) -> CudaView<'_, f32> {
+        let range = self.layout.state_byte_range(layer);
+        // SAFETY: `self.data` comes from `cuMemAlloc` (>=256B aligned), every
+        // `state_byte_offset` is a multiple of `size_of::<f32>()`, and the
+        // byte range length equals `state_elems_per_layer * size_of::<f32>()`.
+        unsafe {
+            self.data
+                .slice(range)
+                .transmute::<f32>(self.layout.state_elems_per_layer)
+        }
+        .expect("recurrent state layer byte slice must match f32 element count")
+    }
+
+    /// Borrow one layer's `bf16` conv1d state slice for read-only inspection.
+    #[cfg(test)]
+    pub(crate) fn layer_conv_view(&self, layer: usize) -> CudaView<'_, bf16> {
+        let range = self.layout.conv_byte_range(layer);
+        // SAFETY: `self.data` comes from `cuMemAlloc` (>=256B aligned),
+        // `conv_section_offset_bytes` is 512B-aligned, every
+        // `conv_byte_offset` is a multiple of `size_of::<bf16>()`, and the
+        // byte range length equals `conv_elems_per_layer * size_of::<bf16>()`.
+        unsafe {
+            self.data
+                .slice(range)
+                .transmute::<bf16>(self.layout.conv_elems_per_layer)
+        }
+        .expect("conv state layer byte slice must match bf16 element count")
+    }
+
+    /// Run `f` with a mutable `f32` device view of one layer's recurrent state.
+    pub(crate) fn with_layer_state_mut<R>(
+        &mut self,
+        layer: usize,
+        f: impl FnOnce(&mut CudaViewMut<'_, f32>) -> R,
+    ) -> R {
+        let range = self.layout.state_byte_range(layer);
+        let mut bytes = self.data.slice_mut(range);
+        // SAFETY: `self.data` comes from `cuMemAlloc` (>=256B aligned), every
+        // `state_byte_offset` is a multiple of `size_of::<f32>()`, and `bytes`
+        // spans exactly `state_elems_per_layer * size_of::<f32>()` bytes.
+        let mut view = unsafe { bytes.transmute_mut::<f32>(self.layout.state_elems_per_layer) }
+            .expect("recurrent state layer byte slice must match f32 element count");
+        f(&mut view)
+    }
+
+    /// Run `f` with a mutable `bf16` device view of one layer's conv1d state.
+    pub(crate) fn with_layer_conv_mut<R>(
+        &mut self,
+        layer: usize,
+        f: impl FnOnce(&mut CudaViewMut<'_, bf16>) -> R,
+    ) -> R {
+        let range = self.layout.conv_byte_range(layer);
+        let mut bytes = self.data.slice_mut(range);
+        // SAFETY: `self.data` comes from `cuMemAlloc` (>=256B aligned),
+        // `conv_section_offset_bytes` is 512B-aligned, every
+        // `conv_byte_offset` is a multiple of `size_of::<bf16>()`, and `bytes`
+        // spans exactly `conv_elems_per_layer * size_of::<bf16>()` bytes.
+        let mut view = unsafe { bytes.transmute_mut::<bf16>(self.layout.conv_elems_per_layer) }
+            .expect("conv state layer byte slice must match bf16 element count");
+        f(&mut view)
+    }
+
+    /// Copy one complete target-model recurrent state into this slab in a single
+    /// D2D transfer.
     pub(crate) fn copy_from(&mut self, ctx: &DeviceContext, src: &Self) -> Result<()> {
         anyhow::ensure!(
-            self.layers.len() == src.layers.len(),
-            "Qwen3.5 recurrent copy layer mismatch: dst={}, src={}",
-            self.layers.len(),
-            src.layers.len()
+            self.layout == src.layout,
+            "Qwen3.5 recurrent copy layout mismatch: dst={:?}, src={:?}",
+            self.layout,
+            src.layout
         );
-        for (layer_idx, (dst, src)) in self.layers.iter_mut().zip(&src.layers).enumerate() {
-            ctx.stream
-                .memcpy_dtod(&src.state, &mut dst.state)
-                .map_err(|e| anyhow::anyhow!("copy recurrent layer {layer_idx}: {e}"))?;
-            ctx.stream
-                .memcpy_dtod(&src.conv_state.data, &mut dst.conv_state.data)
-                .map_err(|e| anyhow::anyhow!("copy conv state layer {layer_idx}: {e}"))?;
-        }
+        ctx.stream
+            .memcpy_dtod(&src.data, &mut self.data)
+            .map_err(|e| anyhow::anyhow!("copy recurrent state slab: {e}"))?;
         self.seq_len = src.seq_len;
         Ok(())
+    }
+
+    pub(crate) fn allocation_bytes(config: &Config35, geometry: LocalGeometry) -> usize {
+        bytes_per_request(config, geometry)
     }
 }
 
@@ -167,27 +352,44 @@ impl LinearStatePointerTables {
             "{label} pointer table batch {batch_size} exceeds capacity {}",
             self.capacity
         );
+        let num_linear_layers = self.state_ptrs.len();
+        let mut expected_layout: Option<RecurrentStateLayout> = None;
+        let mut slot_bases = Vec::with_capacity(batch_size);
+        for (slot_idx, slot) in recurrent_states.iter_mut().take(batch_size).enumerate() {
+            anyhow::ensure!(
+                slot.layout.num_linear_layers == num_linear_layers,
+                "{label} pointer table slot {slot_idx} layer count mismatch: slot={}, expected={num_linear_layers}",
+                slot.layout.num_linear_layers
+            );
+            if let Some(expected) = expected_layout {
+                anyhow::ensure!(
+                    slot.layout == expected,
+                    "{label} pointer table slot {slot_idx} layout mismatch: slot={:?}, expected={:?}",
+                    slot.layout,
+                    expected
+                );
+            } else {
+                expected_layout = Some(slot.layout);
+            }
+            let base_ptr = {
+                let (ptr, _guard) = slot.data.device_ptr_mut(&ctx.stream);
+                ptr
+            };
+            slot_bases.push((base_ptr, slot.layout));
+        }
+
+        let mut state_ptrs = Vec::with_capacity(batch_size);
+        let mut conv_state_ptrs = Vec::with_capacity(batch_size);
         let tables = self
             .state_ptrs
             .iter_mut()
             .zip(self.conv_state_ptrs.iter_mut());
         for (layer_idx, (state_table, conv_table)) in tables.enumerate() {
-            let mut state_ptrs = Vec::with_capacity(batch_size);
-            let mut conv_state_ptrs = Vec::with_capacity(batch_size);
-            for slot in recurrent_states.iter_mut().take(batch_size) {
-                let state_ptr = {
-                    let (ptr, _guard) = slot.layers[layer_idx].state.device_ptr_mut(&ctx.stream);
-                    ptr
-                };
-                let conv_ptr = {
-                    let (ptr, _guard) = slot.layers[layer_idx]
-                        .conv_state
-                        .data
-                        .device_ptr_mut(&ctx.stream);
-                    ptr
-                };
-                state_ptrs.push(state_ptr);
-                conv_state_ptrs.push(conv_ptr);
+            state_ptrs.clear();
+            conv_state_ptrs.clear();
+            for &(base_ptr, layout) in &slot_bases {
+                state_ptrs.push(base_ptr + layout.state_byte_offset(layer_idx) as u64);
+                conv_state_ptrs.push(base_ptr + layout.conv_byte_offset(layer_idx) as u64);
             }
             ctx.stream
                 .memcpy_htod(state_ptrs.as_slice(), state_table)
@@ -226,12 +428,9 @@ impl LinearStatePointerTables {
     }
 }
 
-/// Device bytes of one request's recurrent state.
+/// Device bytes of one request's packed recurrent/conv slab.
 pub(crate) fn bytes_per_request(config: &Config35, geometry: LocalGeometry) -> usize {
-    let (num_linear_layers, state_size, conv_state_size) = per_layer_dims(config, geometry);
-    num_linear_layers
-        * (state_size * std::mem::size_of::<f32>()
-            + conv_state_size * std::mem::size_of::<half::bf16>())
+    RecurrentStateLayout::new(config, geometry).total_bytes
 }
 
 /// Whole host snapshot slots that fit in `host_bytes`; zero disables the tier.
@@ -245,19 +444,200 @@ pub(crate) fn host_snapshot_slots(host_bytes: usize, bytes_per_slot: usize) -> R
     Ok(host_bytes / bytes_per_slot)
 }
 
-impl RecurrentState {
-    pub(crate) fn allocation_bytes(config: &Config35, geometry: LocalGeometry) -> usize {
-        bytes_per_request(config, geometry)
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    fn assert_layout_invariants(layout: RecurrentStateLayout) {
+        assert_eq!(layout.conv_section_offset_bytes % SLAB_ALIGN_BYTES, 0);
+        assert_eq!(layout.total_bytes % SLAB_ALIGN_BYTES, 0);
+        assert!(
+            layout.conv_section_offset_bytes
+                >= layout.num_linear_layers * layout.state_bytes_per_layer
+        );
+        assert!(
+            layout.total_bytes
+                >= layout.conv_section_offset_bytes
+                    + layout.num_linear_layers * layout.conv_bytes_per_layer
+        );
+
+        let mut prev_state_end = 0;
+        for layer in 0..layout.num_linear_layers {
+            let r = layout.state_byte_range(layer);
+            assert_eq!(r.start, prev_state_end);
+            assert_eq!(r.start % size_of::<f32>(), 0);
+            assert_eq!(r.len(), layout.state_bytes_per_layer);
+            assert!(r.end <= layout.conv_section_offset_bytes);
+            prev_state_end = r.end;
+        }
+
+        let mut prev_conv_end = layout.conv_section_offset_bytes;
+        for layer in 0..layout.num_linear_layers {
+            let r = layout.conv_byte_range(layer);
+            assert_eq!(r.start, prev_conv_end);
+            assert_eq!(r.start % size_of::<bf16>(), 0);
+            assert_eq!(r.len(), layout.conv_bytes_per_layer);
+            assert!(r.end <= layout.total_bytes);
+            prev_conv_end = r.end;
+        }
+    }
+
     #[test]
-    fn qwen35_4b_recurrent_allocation_is_49_125_mib() {
-        let bytes = 24
-            * (32 * 128 * 128 * std::mem::size_of::<f32>()
-                + 8192 * 3 * std::mem::size_of::<half::bf16>());
-        assert_eq!(bytes, 49 * 1024 * 1024 + 128 * 1024);
+    fn qwen35_4b_recurrent_allocation_is_49_125_mib_with_zero_padding() {
+        let layout = RecurrentStateLayout::from_dims(24, 32 * 128 * 128, 8192 * 3);
+        assert_layout_invariants(layout);
+        let raw_bytes = 24 * (32 * 128 * 128 * size_of::<f32>() + 8192 * 3 * size_of::<bf16>());
+        assert_eq!(raw_bytes, 49 * 1024 * 1024 + 128 * 1024);
+        assert_eq!(layout.total_bytes, raw_bytes);
+    }
+
+    #[test]
+    fn qwen35_27b_tp1_and_tp2_layouts_have_zero_padding() {
+        // Qwen3.5-27B: 48 linear layers, 48 value heads, 10240 qkv dim (TP1)
+        let tp1 = RecurrentStateLayout::from_dims(48, 48 * 128 * 128, 10240 * 3);
+        assert_layout_invariants(tp1);
+        let raw_tp1 = 48 * (48 * 128 * 128 * size_of::<f32>() + 10240 * 3 * size_of::<bf16>());
+        assert_eq!(tp1.total_bytes, raw_tp1);
+
+        // TP2 per rank: 24 value heads, 5120 qkv dim
+        let tp2 = RecurrentStateLayout::from_dims(48, 24 * 128 * 128, 5120 * 3);
+        assert_layout_invariants(tp2);
+        assert_eq!(tp2.total_bytes * 2, tp1.total_bytes);
+    }
+
+    #[test]
+    fn small_unaligned_dims_pad_sections_to_512_bytes() {
+        let layout = RecurrentStateLayout::from_dims(3, 5, 7);
+        assert_layout_invariants(layout);
+        // 3 * 5 * 4 = 60 -> padded to 512
+        assert_eq!(layout.conv_section_offset_bytes, 512);
+        // 512 + 3 * 7 * 2 = 554 -> padded to 1024
+        assert_eq!(layout.total_bytes, 1024);
+    }
+
+    #[test]
+    fn contiguous_slab_round_trips_views_copy_and_pointer_tables() -> Result<()> {
+        let ctx = DeviceContext::new()?;
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("config.json"),
+            r#"{
+  "max_position_embeddings": 4096,
+  "tie_word_embeddings": true,
+  "text_config": {
+    "hidden_size": 256,
+    "intermediate_size": 512,
+    "num_hidden_layers": 4,
+    "num_attention_heads": 4,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "vocab_size": 1024,
+    "rms_norm_eps": 1e-6,
+    "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"],
+    "linear_conv_kernel_dim": 4,
+    "linear_key_head_dim": 128,
+    "linear_num_key_heads": 1,
+    "linear_num_value_heads": 2,
+    "linear_value_head_dim": 128,
+    "rope_parameters": { "rope_theta": 10000.0, "partial_rotary_factor": 0.25 },
+    "eos_token_id": 1
+  }
+}"#,
+        )?;
+        let config = Config35::from_file(dir.path().to_str().expect("utf8 tempdir"))?;
+        let geometry =
+            LocalGeometry::try_new(&config, crate::config::TensorParallelConfig::default())?;
+        let layout = RecurrentStateLayout::new(&config, geometry);
+        assert_layout_invariants(layout);
+        assert_eq!(layout.num_linear_layers, 3);
+
+        let mut src = RecurrentState::new(&ctx, &config, geometry)?;
+        src.seq_len = 37;
+        for layer in 0..layout.num_linear_layers {
+            let host_state: Vec<f32> = (0..layout.state_elems_per_layer)
+                .map(|i| (layer * 1000 + i) as f32 * 0.25 - 1.5)
+                .collect();
+            let host_conv: Vec<bf16> = (0..layout.conv_elems_per_layer)
+                .map(|i| bf16::from_f32((layer * 100 + i) as f32 * 0.5 - 2.0))
+                .collect();
+            src.with_layer_state_mut(layer, |view| ctx.stream.memcpy_htod(&host_state, view))?;
+            src.with_layer_conv_mut(layer, |view| ctx.stream.memcpy_htod(&host_conv, view))?;
+        }
+
+        let mut dst = RecurrentState::new(&ctx, &config, geometry)?;
+        dst.copy_from(&ctx, &src)?;
+        assert_eq!(dst.seq_len, 37);
+
+        let raw_bytes = ctx.stream.clone_dtoh(dst.as_bytes())?;
+        assert_eq!(raw_bytes.len(), layout.total_bytes);
+
+        for layer in 0..layout.num_linear_layers {
+            let expected_state: Vec<f32> = (0..layout.state_elems_per_layer)
+                .map(|i| (layer * 1000 + i) as f32 * 0.25 - 1.5)
+                .collect();
+            let expected_conv: Vec<bf16> = (0..layout.conv_elems_per_layer)
+                .map(|i| bf16::from_f32((layer * 100 + i) as f32 * 0.5 - 2.0))
+                .collect();
+
+            let actual_state = ctx.stream.clone_dtoh(&dst.layer_state_view(layer))?;
+            let actual_conv = ctx.stream.clone_dtoh(&dst.layer_conv_view(layer))?;
+            assert_eq!(actual_state, expected_state, "state layer {layer}");
+            assert_eq!(actual_conv, expected_conv, "conv layer {layer}");
+
+            let expected_state_bytes: Vec<u8> = expected_state
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect();
+            let expected_conv_bytes: Vec<u8> = expected_conv
+                .iter()
+                .flat_map(|v| v.to_bits().to_ne_bytes())
+                .collect();
+            assert_eq!(
+                &raw_bytes[layout.state_byte_range(layer)],
+                expected_state_bytes.as_slice(),
+                "raw slab state bytes layer {layer}"
+            );
+            assert_eq!(
+                &raw_bytes[layout.conv_byte_range(layer)],
+                expected_conv_bytes.as_slice(),
+                "raw slab conv bytes layer {layer}"
+            );
+        }
+
+        let src_base = {
+            let (ptr, _guard) = src.as_bytes_mut().device_ptr_mut(&ctx.stream);
+            ptr
+        };
+        let dst_base = {
+            let (ptr, _guard) = dst.as_bytes_mut().device_ptr_mut(&ctx.stream);
+            ptr
+        };
+        let mut refs = [&mut src, &mut dst];
+        let tables = LinearStatePointerTables::from_recurrent_refs(
+            &ctx,
+            &config,
+            &mut refs,
+            2,
+            "slab-test",
+        )?;
+        for layer in 0..layout.num_linear_layers {
+            let state_ptrs = ctx.stream.clone_dtoh(&tables.state_ptrs[layer])?;
+            let conv_ptrs = ctx.stream.clone_dtoh(&tables.conv_state_ptrs[layer])?;
+            assert_eq!(
+                state_ptrs,
+                vec![
+                    src_base + layout.state_byte_offset(layer) as u64,
+                    dst_base + layout.state_byte_offset(layer) as u64,
+                ]
+            );
+            assert_eq!(
+                conv_ptrs,
+                vec![
+                    src_base + layout.conv_byte_offset(layer) as u64,
+                    dst_base + layout.conv_byte_offset(layer) as u64,
+                ]
+            );
+        }
+        Ok(())
     }
 }
