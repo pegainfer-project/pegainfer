@@ -212,7 +212,7 @@ impl KimiRankThreadState {
         decode_batch_size: usize,
         input_ids: &[u32],
         cached_tokens: usize,
-        ep_max_seq_len: usize,
+        ep_recv_tokens: usize,
         kv_pages: &KimiKvStepPages,
         row: KimiRowOptions,
         seed: u64,
@@ -222,7 +222,7 @@ impl KimiRankThreadState {
             decode_batch_size,
             input_ids,
             cached_tokens,
-            ep_max_seq_len,
+            ep_recv_tokens,
             kv_pages,
             row,
             seed,
@@ -483,7 +483,7 @@ impl KimiRankThreadState {
         decode_batch_size: usize,
         input_ids: &[u32],
         cached_tokens: usize,
-        ep_max_seq_len: usize,
+        ep_recv_tokens: usize,
         kv_pages: &KimiKvStepPages,
         row: KimiRowOptions,
         seed: u64,
@@ -608,7 +608,7 @@ impl KimiRankThreadState {
                     dense_layers_executed += 1;
                 }
                 KimiLayerForwardKindCache::Moe(moe) => {
-                    if tp_comm_ref.is_none() && ep_max_seq_len > 0 {
+                    if tp_comm_ref.is_none() && ep_recv_tokens > 0 {
                         let ep = self
                             .deepep
                             .as_ref()
@@ -621,7 +621,7 @@ impl KimiRankThreadState {
                             &device_ctx,
                             &decode_aux_ctx,
                             seq_len,
-                            ep_max_seq_len,
+                            ep_recv_tokens,
                             moe,
                         )?;
                         crate::runner::moe_deepep::forward_moe_layer_prefill_deepep(

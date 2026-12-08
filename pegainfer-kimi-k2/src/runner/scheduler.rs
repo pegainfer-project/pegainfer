@@ -742,7 +742,7 @@ mod tests {
             slot: usize,
             _decode_batch_size: usize,
             cached_tokens: usize,
-            _ep_max_seq_len: usize,
+            _ep_recv_tokens: usize,
             _kv_pages: &KimiKvStepPages,
             _row: KimiRowOptions,
             _seed: u64,

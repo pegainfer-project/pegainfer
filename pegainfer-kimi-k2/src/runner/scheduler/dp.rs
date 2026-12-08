@@ -34,6 +34,7 @@ use crate::runner::executor::DP_MAX_BATCH_PER_RANK;
 use crate::runner::executor::ForwardExecutor;
 use crate::runner::load_balancer::DpLoadBalancer;
 use crate::runner::moe_deepep::DEEPEP_MAX_DISPATCH_TOKENS;
+use crate::runner::moe_deepep::DEEPEP_PREFILL_MAX_RECV_TOKENS;
 use crate::runner::worker::KimiKvStepPages;
 use crate::runner::worker::KimiOneTokenForwardReport;
 use crate::runner::worker::KimiRowOptions;
@@ -166,6 +167,15 @@ impl DecodeBatchRow {
     }
 }
 
+struct PlannedPrefill {
+    slot: usize,
+    id: RequestId,
+    req: Request,
+    cached_tokens: usize,
+    kv_pages: KimiKvStepPages,
+    kv: RequestKv,
+}
+
 enum StepCommand {
     Decode {
         token_ids: Vec<u32>,
@@ -180,7 +190,7 @@ enum StepCommand {
         slot: usize,
         decode_batch_size: usize,
         cached_tokens: usize,
-        ep_max_seq_len: usize,
+        ep_recv_tokens: usize,
         kv_pages: KimiKvStepPages,
         row: KimiRowOptions,
         seed: u64,
@@ -414,94 +424,144 @@ impl DpCoordinator {
         Ok(true)
     }
 
-    /// Admit at most one multi-token prefill per step, so a burst of arrivals
-    /// cannot starve active decode's inter-token latency or trip the driver's
-    /// watchdog.
-    fn admit_prefill_head(&mut self, ledger: &mut RequestLedger) -> Result<()> {
+    /// Admit up to one multi-token prefill per DP rank in a single lock-step
+    /// collective prefill, keeping the fleet's aggregate tokens within
+    /// `DEEPEP_PREFILL_MAX_RECV_TOKENS` so transient prefill VRAM and step
+    /// latency stay bounded by the single-rank worst case.
+    fn admit_prefill_batch(&mut self, ledger: &mut RequestLedger) -> Result<()> {
         let Some(head) = self.pending.front() else {
             return Ok(());
         };
         if head.request.prompt_tokens.len() == 1 {
             return Ok(());
         }
+
         let block_size = self.pools[0].block_size();
-        let blocks_needed = request_lifetime_blocks(&head.request, block_size);
         let kv_budgets = (0..self.dp_world)
             .map(|rank| self.rank_kv_budget(rank))
             .collect::<Vec<_>>();
-        let Some(rank) = self.lb.pick_rank(&self.ranks, &kv_budgets, blocks_needed) else {
-            return Ok(());
-        };
-        let Some(slot) = self.ranks[rank].find_free_slot() else {
-            return Ok(());
-        };
-        let queued = self
-            .pending
-            .pop_front()
-            .expect("front request checked before pop");
-        self.admit_request(rank, slot, queued, ledger)
-    }
+        let mut assigned = vec![false; self.dp_world];
+        let mut planned: Vec<Option<PlannedPrefill>> = (0..self.dp_world).map(|_| None).collect();
+        // Every unassigned rank dispatches one dummy padding token in the step.
+        let mut fleet_tokens = self.dp_world;
+        let mut planned_count = 0usize;
 
-    fn free_slot_lists(&self) -> Vec<Vec<usize>> {
-        self.ranks.iter().map(DpRankState::free_slots).collect()
-    }
+        while planned_count < self.dp_world {
+            let Some(front) = self.pending.front() else {
+                break;
+            };
+            if front.request.prompt_tokens.len() == 1 {
+                break;
+            }
+            let blocks_needed = request_lifetime_blocks(&front.request, block_size);
+            let prefix_hashes =
+                self.pools[0].prompt_prefix_hashes(&front.request.prompt_tokens, None);
+            let prefix_hits = (0..self.dp_world)
+                .map(|rank| {
+                    if assigned[rank] {
+                        0
+                    } else {
+                        self.pools[rank].resident_prefix_tokens(&prefix_hashes)
+                    }
+                })
+                .collect::<Vec<_>>();
+            let Some(dp_rank) = self.lb.pick_prefill_rank(
+                &self.ranks,
+                &kv_budgets,
+                &prefix_hits,
+                &assigned,
+                blocks_needed,
+            ) else {
+                break;
+            };
+            let Some(slot) = self.ranks[dp_rank].find_free_slot() else {
+                break;
+            };
 
-    fn admit_request(
-        &mut self,
-        dp_rank: usize,
-        slot: usize,
-        queued: QueuedRequest,
-        ledger: &mut RequestLedger,
-    ) -> Result<()> {
-        let id = queued.id;
-        let req = queued.request;
-        ledger.admit(id);
+            let expected_cached = prefix_hits[dp_rank];
+            let expected_suffix = front
+                .request
+                .prompt_tokens
+                .len()
+                .saturating_sub(expected_cached)
+                .max(1);
+            let next_fleet_tokens = fleet_tokens - 1 + expected_suffix;
+            if planned_count > 0 && next_fleet_tokens > DEEPEP_PREFILL_MAX_RECV_TOKENS {
+                break;
+            }
 
-        let prompt_len = req.prompt_tokens.len();
-        let mut kv =
-            self.pools[dp_rank].new_request(req.prompt_tokens.clone(), req.max_tokens, None);
-        let cached_tokens = match kv.match_and_add_prefix(&self.pools[dp_rank]) {
-            Ok(cached) => cached,
-            Err(err) => {
+            let queued = self
+                .pending
+                .pop_front()
+                .expect("front request checked before pop");
+            let id = queued.id;
+            let req = queued.request;
+            ledger.admit(id);
+
+            let prompt_len = req.prompt_tokens.len();
+            let mut kv =
+                self.pools[dp_rank].new_request(req.prompt_tokens.clone(), req.max_tokens, None);
+            let cached_tokens = match kv.match_and_add_prefix(&self.pools[dp_rank]) {
+                Ok(cached) => cached,
+                Err(err) => {
+                    fail_or_retire(
+                        id,
+                        format!("Kimi-K2 prefix cache matching failed: {err:#}"),
+                        ledger,
+                    );
+                    continue;
+                }
+            };
+            debug_assert_eq!(cached_tokens, expected_cached);
+            self.prefix_cache.queries += prompt_len as u64;
+            self.prefix_cache.hits += cached_tokens as u64;
+            ledger.set_cached_tokens(id, cached_tokens);
+
+            let suffix_len = prompt_len - cached_tokens;
+            let actual_fleet_tokens = fleet_tokens - 1 + suffix_len;
+            ensure!(
+                actual_fleet_tokens <= DEEPEP_PREFILL_MAX_RECV_TOKENS,
+                "Kimi-K2 DP prefill fleet tokens {actual_fleet_tokens} exceed DeepEP recv cap {DEEPEP_PREFILL_MAX_RECV_TOKENS}"
+            );
+            if let Err(err) = kv.schedule_prefill(suffix_len, &self.pools[dp_rank]) {
                 fail_or_retire(
                     id,
-                    format!("Kimi-K2 prefix cache matching failed: {err:#}"),
+                    format!(
+                        "Kimi-K2 prefill KV block accounting violated full-lifetime reservation: {err}"
+                    ),
                     ledger,
                 );
-                return Ok(());
+                continue;
             }
-        };
-        self.prefix_cache.queries += prompt_len as u64;
-        self.prefix_cache.hits += cached_tokens as u64;
-        ledger.set_cached_tokens(id, cached_tokens);
-
-        let suffix_len = prompt_len - cached_tokens;
-        if let Err(err) = kv.schedule_prefill(suffix_len, &self.pools[dp_rank]) {
-            fail_or_retire(
-                id,
-                format!(
-                    "Kimi-K2 prefill KV block accounting violated full-lifetime reservation: {err}"
-                ),
-                ledger,
+            let kv_pages = KimiKvStepPages::single(
+                kv.step_page_indices(suffix_len),
+                self.pools[dp_rank].padding_block_id(),
             );
+
+            assigned[dp_rank] = true;
+            fleet_tokens = actual_fleet_tokens;
+            planned_count += 1;
+            planned[dp_rank] = Some(PlannedPrefill {
+                slot,
+                id,
+                req,
+                cached_tokens,
+                kv_pages,
+                kv,
+            });
+        }
+
+        if planned_count == 0 {
             return Ok(());
         }
-        let kv_pages = KimiKvStepPages::single(
-            kv.step_page_indices(suffix_len),
-            self.pools[dp_rank].padding_block_id(),
-        );
 
-        self.synchronized_prefill(dp_rank, slot, &req, cached_tokens, &kv_pages)?;
+        self.synchronized_prefill_batch(&planned, fleet_tokens)?;
         let results = self.recv_all_results("prefill")?;
 
-        let mut owner_report = None;
+        let mut reports = Vec::with_capacity(self.dp_world);
         for (rank, result) in results.into_iter().enumerate() {
             match result {
-                StepResult::Prefill(Ok(report)) => {
-                    if rank == dp_rank {
-                        owner_report = Some(report);
-                    }
-                }
+                StepResult::Prefill(Ok(report)) => reports.push(report),
                 StepResult::Prefill(Err(err)) => {
                     self.poisoned = true;
                     return Err(anyhow!(
@@ -516,71 +576,72 @@ impl DpCoordinator {
                 }
             }
         }
-        let report = owner_report.ok_or_else(|| {
-            self.poisoned = true;
-            anyhow!("Kimi-K2 DP rank {dp_rank} returned no prefill report")
-        })?;
 
-        let token_id = report.local_next_token_global_id;
-        if let Err(err) = kv.apply_prefill(token_id, &self.pools[dp_rank]) {
-            fail_or_retire(
-                id,
-                format!("Kimi-K2 prefill KV bookkeeping failed: {err:#}"),
+        for (dp_rank, (plan_opt, report)) in planned.into_iter().zip(reports).enumerate() {
+            let Some(mut plan) = plan_opt else {
+                continue;
+            };
+            let token_id = report.local_next_token_global_id;
+            if let Err(err) = plan.kv.apply_prefill(token_id, &self.pools[dp_rank]) {
+                fail_or_retire(
+                    plan.id,
+                    format!("Kimi-K2 prefill KV bookkeeping failed: {err:#}"),
+                    ledger,
+                );
+                continue;
+            }
+            if emit_generated_token(
+                plan.id,
+                token_id,
+                report.logprob,
+                &plan.req.stop_policy,
+                &self.stop_token_ids,
+                plan.req.max_tokens,
                 ledger,
-            );
-            return Ok(());
-        }
-        if emit_generated_token(
-            id,
-            token_id,
-            report.logprob,
-            &req.stop_policy,
-            &self.stop_token_ids,
-            req.max_tokens,
-            ledger,
-        ) {
-            return Ok(());
-        }
+            ) {
+                continue;
+            }
 
-        let options = row_options(&req);
-        self.ranks[dp_rank].slots[slot] = Some(RequestState {
-            id,
-            prompt_len,
-            completion_tokens: ledger.completion_tokens(id),
-            max_tokens: req.max_tokens,
-            last_token: token_id,
-            stop_policy: req.stop_policy,
-            options,
-            kv,
-        });
+            let options = row_options(&plan.req);
+            self.ranks[dp_rank].slots[plan.slot] = Some(RequestState {
+                id: plan.id,
+                prompt_len: plan.req.prompt_tokens.len(),
+                completion_tokens: ledger.completion_tokens(plan.id),
+                max_tokens: plan.req.max_tokens,
+                last_token: token_id,
+                stop_policy: plan.req.stop_policy,
+                options,
+                kv: plan.kv,
+            });
+        }
         Ok(())
     }
 
-    /// Run the lock-step prefill. The owning rank processes the uncached
-    /// suffix; every padding rank forwards one dummy token into the padding
-    /// page with `slot = 0`, so a full rank never blocks another rank's
-    /// prefill.
-    fn synchronized_prefill(
+    fn free_slot_lists(&self) -> Vec<Vec<usize>> {
+        self.ranks.iter().map(DpRankState::free_slots).collect()
+    }
+
+    /// Run one lock-step collective prefill across all DP ranks. Ranks with a
+    /// planned request process their uncached suffix; unassigned ranks forward
+    /// one dummy token into their padding page at `slot = 0`, so a full or idle
+    /// rank never blocks peer prefills.
+    fn synchronized_prefill_batch(
         &mut self,
-        owning_rank: usize,
-        owning_slot: usize,
-        req: &Request,
-        cached_tokens: usize,
-        kv_pages: &KimiKvStepPages,
+        planned: &[Option<PlannedPrefill>],
+        ep_recv_tokens: usize,
     ) -> Result<()> {
-        let suffix = &req.prompt_tokens[cached_tokens..];
-        let ep_max_seq_len = suffix.len();
-        for dp_rank in 0..self.dp_world {
+        for (dp_rank, plan_opt) in planned.iter().enumerate() {
             let seed = self.next_step_seed();
-            let cmd = if dp_rank == owning_rank {
+            let cmd = if let Some(plan) = plan_opt {
+                let suffix = &plan.req.prompt_tokens[plan.cached_tokens..];
                 StepCommand::Prefill {
                     input_ids: suffix.to_vec(),
-                    slot: owning_slot,
+                    slot: plan.slot,
                     decode_batch_size: MAX_BATCH_PER_DP,
-                    cached_tokens,
-                    ep_max_seq_len,
-                    kv_pages: kv_pages.clone(),
-                    row: row_options(req),
+                    cached_tokens: plan.cached_tokens,
+                    ep_recv_tokens,
+                    kv_pages: plan.kv_pages.clone(),
+                    row: row_options(&plan.req),
                     seed,
                 }
             } else {
@@ -593,7 +654,7 @@ impl DpCoordinator {
                     slot: 0,
                     decode_batch_size: MAX_BATCH_PER_DP,
                     cached_tokens: 0,
-                    ep_max_seq_len,
+                    ep_recv_tokens,
                     kv_pages: KimiKvStepPages::single(vec![padding_page], padding_page),
                     row: KimiRowOptions::default(),
                     seed,
@@ -985,7 +1046,7 @@ impl Scheduler for DpCoordinator {
         if self.admit_decode_admissions(ledger)? {
             return Ok(());
         }
-        self.admit_prefill_head(ledger)?;
+        self.admit_prefill_batch(ledger)?;
 
         self.prune_aborted_slots(ledger);
         if self.global_active_count() > 0 {
@@ -1141,7 +1202,7 @@ fn rank_forward_loop(
                 slot,
                 decode_batch_size,
                 cached_tokens,
-                ep_max_seq_len,
+                ep_recv_tokens,
                 kv_pages,
                 row,
                 seed,
@@ -1151,7 +1212,7 @@ fn rank_forward_loop(
                     slot,
                     decode_batch_size,
                     cached_tokens,
-                    ep_max_seq_len,
+                    ep_recv_tokens,
                     &kv_pages,
                     row,
                     seed,
@@ -1199,6 +1260,7 @@ mod tests {
             input_ids: Vec<u32>,
             slot: usize,
             cached_tokens: usize,
+            ep_recv_tokens: usize,
             pages: Vec<i32>,
         },
         Decode {
@@ -1274,7 +1336,7 @@ mod tests {
             slot: usize,
             _decode_batch_size: usize,
             cached_tokens: usize,
-            _ep_max_seq_len: usize,
+            ep_recv_tokens: usize,
             kv_pages: &KimiKvStepPages,
             _row: KimiRowOptions,
             _seed: u64,
@@ -1287,6 +1349,7 @@ mod tests {
                     input_ids: input_ids.to_vec(),
                     slot,
                     cached_tokens,
+                    ep_recv_tokens,
                     pages: kv_pages.row(0).expect("prefill row").to_vec(),
                 });
             Ok(report(self.rank, slot, 1))
@@ -1553,8 +1616,20 @@ mod tests {
             coordinator.pools[1].padding_block_id(),
         );
 
+        let planned = vec![
+            None,
+            Some(PlannedPrefill {
+                slot: 3,
+                id: RequestId::new(1),
+                req,
+                cached_tokens: 0,
+                kv_pages: pages,
+                kv,
+            }),
+        ];
+
         coordinator
-            .synchronized_prefill(1, 3, &req, 0, &pages)
+            .synchronized_prefill_batch(&planned, 4)
             .expect("prefill commands");
         coordinator
             .recv_all_results("prefill")
@@ -1572,6 +1647,7 @@ mod tests {
                 input_ids: vec![0],
                 slot: 0,
                 cached_tokens: 0,
+                ep_recv_tokens: 4,
                 pages: vec![padding_page],
             }
         );
@@ -1586,6 +1662,7 @@ mod tests {
                 input_ids: vec![11, 12, 13],
                 slot: 3,
                 cached_tokens: 0,
+                ep_recv_tokens: 4,
                 pages: vec![1],
             }
         );
@@ -1611,7 +1688,10 @@ mod tests {
         }
 
         let lb = DpLoadBalancer::new(2);
-        assert_eq!(lb.pick_rank(&[rank0, rank1], &[1, 100], 2), Some(1));
+        assert_eq!(
+            lb.pick_prefill_rank(&[rank0, rank1], &[1, 100], &[0, 0], &[false, false], 2),
+            Some(1)
+        );
 
         let mut rank0 = DpRankState {
             slots: (0..MAX_BATCH_PER_DP).map(|_| None).collect(),
@@ -1625,7 +1705,285 @@ mod tests {
         for slot in 0..6 {
             rank1.slots[slot] = Some(dummy_state(&pool, 4, 1, 16, 100 + slot as u32));
         }
-        assert_eq!(lb.pick_rank(&[rank0, rank1], &[100, 100], 2), Some(0));
+        assert_eq!(
+            lb.pick_prefill_rank(&[rank0, rank1], &[100, 100], &[0, 0], &[false, false], 2),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn load_balancer_prefers_prefix_hit_within_skew_and_spills_past_skew() {
+        let pool = test_pool();
+        let make_rank = |occupied: usize, base: u32| {
+            let mut rank = DpRankState {
+                slots: (0..MAX_BATCH_PER_DP).map(|_| None).collect(),
+            };
+            for slot in 0..occupied {
+                rank.slots[slot] = Some(dummy_state(&pool, 4, 1, 16, base + slot as u32));
+            }
+            rank
+        };
+        let lb = DpLoadBalancer::new(2);
+
+        // Rank 1 has 1 fewer free slot than rank 0 (skew == 1), so a warm
+        // prefix hit on rank 1 still wins.
+        let ranks_skew1 = [make_rank(0, 0), make_rank(1, 100)];
+        assert_eq!(
+            lb.pick_prefill_rank(&ranks_skew1, &[100, 100], &[0, 32], &[false, false], 2),
+            Some(1)
+        );
+        // Once rank 1 is already assigned in the current prefill wave, pick rank 0.
+        assert_eq!(
+            lb.pick_prefill_rank(&ranks_skew1, &[100, 100], &[0, 32], &[false, true], 2),
+            Some(0)
+        );
+
+        // Rank 1 has 2 fewer free slots than rank 0 (skew == 2 > 1), so
+        // routing spills to the less loaded peer instead of hotspotting.
+        let ranks_skew2 = [make_rank(0, 0), make_rank(2, 100)];
+        assert_eq!(
+            lb.pick_prefill_rank(&ranks_skew2, &[100, 100], &[0, 64], &[false, false], 2),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn parallel_prefill_packs_distinct_ranks_into_one_collective_step() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(DecodeGate::default());
+        let executors: Vec<Box<dyn ForwardExecutor + Send>> = vec![
+            Box::new(TestExecutor::new(0, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
+            Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
+        ];
+        let pools = vec![test_pool(), test_pool()];
+        let coordinator =
+            DpCoordinator::new(executors, Vec::new(), 23, pools, DpLoadBalancer::new(2));
+        let mut harness = Harness::spawn(coordinator);
+
+        // Hold the scheduler inside a decode step so both burst requests are
+        // queued before the next step() drains them into `pending`.
+        let (_w_ctrl, w) = harness.submit(request(vec![1, 2], 2));
+        wait_until(|| decode_call_count(&calls) >= 2);
+        calls.lock().expect("calls").clear();
+
+        let (_a_ctrl, a) = harness.submit(request(vec![10, 11, 12, 13], 1));
+        let (_b_ctrl, b) = harness.submit(request(vec![20, 21, 22, 23, 24], 3));
+        gate.release();
+
+        let (_, w_term) = harness.collect(w);
+        assert!(matches!(w_term, Terminal::Finished { .. }));
+        let (a_tokens, a_term) = harness.collect(a);
+        assert_eq!(a_tokens, vec![1]);
+        assert!(matches!(
+            a_term,
+            Terminal::Finished {
+                completion_tokens: 1,
+                ..
+            }
+        ));
+        let (b_tokens, b_term) = harness.collect(b);
+        assert_eq!(b_tokens, vec![1, 2, 2]);
+        assert!(matches!(
+            b_term,
+            Terminal::Finished {
+                completion_tokens: 3,
+                ..
+            }
+        ));
+
+        let prefill_calls: Vec<ForwardCall> = calls
+            .lock()
+            .expect("calls")
+            .iter()
+            .filter(|call| matches!(call, ForwardCall::Prefill { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            prefill_calls.len(),
+            2,
+            "both prompts must share one collective prefill step"
+        );
+        let mut seen_inputs: Vec<(Vec<u32>, usize)> = prefill_calls
+            .iter()
+            .map(|call| match call {
+                ForwardCall::Prefill {
+                    input_ids,
+                    ep_recv_tokens,
+                    ..
+                } => (input_ids.clone(), *ep_recv_tokens),
+                ForwardCall::Decode { .. } => unreachable!(),
+            })
+            .collect();
+        seen_inputs.sort_by_key(|(ids, _)| ids.len());
+        assert_eq!(
+            seen_inputs,
+            vec![(vec![10, 11, 12, 13], 9), (vec![20, 21, 22, 23, 24], 9)]
+        );
+        harness.shutdown();
+    }
+
+    #[test]
+    fn parallel_prefill_splits_burst_at_fleet_recv_budget() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(DecodeGate::default());
+        let executors: Vec<Box<dyn ForwardExecutor + Send>> = vec![
+            Box::new(TestExecutor::new(0, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
+            Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
+        ];
+        // 300 blocks * 16 tokens = 4800 tokens per rank, plenty for 2048-token prompts.
+        let pools = vec![
+            BlockPool::new(16, 300).expect("pool 0"),
+            BlockPool::new(16, 300).expect("pool 1"),
+        ];
+        let coordinator =
+            DpCoordinator::new(executors, Vec::new(), 29, pools, DpLoadBalancer::new(2));
+        let mut harness = Harness::spawn(coordinator);
+
+        // Two 1200-token prompts exceed DEEPEP_PREFILL_MAX_RECV_TOKENS (2055)
+        // when combined (2400 > 2055), so they must split across two steps.
+        let (_w_ctrl, w) = harness.submit(request(vec![1, 2], 2));
+        wait_until(|| decode_call_count(&calls) >= 2);
+        calls.lock().expect("calls").clear();
+
+        let (_a_ctrl, a) = harness.submit(request((0..1200).collect(), 1));
+        let (_b_ctrl, b) = harness.submit(request((5000..6200).collect(), 1));
+        gate.release();
+
+        let _ = harness.collect(w);
+        let _ = harness.collect(a);
+        let _ = harness.collect(b);
+
+        {
+            let recorded = calls.lock().expect("calls");
+            let prefills: Vec<(usize, usize)> = recorded
+                .iter()
+                .filter_map(|call| match call {
+                    ForwardCall::Prefill {
+                        input_ids,
+                        ep_recv_tokens,
+                        ..
+                    } => Some((input_ids.len(), *ep_recv_tokens)),
+                    ForwardCall::Decode { .. } => None,
+                })
+                .collect();
+            assert_eq!(
+                prefills.len(),
+                4,
+                "two 1200-token prompts must span 2 steps"
+            );
+            let mut lens: Vec<usize> = prefills.iter().map(|(len, _)| *len).collect();
+            lens.sort_unstable();
+            assert_eq!(lens, vec![1, 1, 1200, 1200]);
+            assert!(prefills.iter().all(|(_, cap)| *cap == 1201));
+        }
+
+        // A single 2048-token prompt still fits alone (2048 + 1 dummy = 2049 <= 2055).
+        calls.lock().expect("calls").clear();
+        let (_c_ctrl, c) = harness.submit(request(
+            (10_000..10_000 + DEEPEP_MAX_DISPATCH_TOKENS as u32).collect(),
+            1,
+        ));
+        let _ = harness.collect(c);
+
+        let recorded = calls.lock().expect("calls");
+        let prefills: Vec<(usize, usize)> = recorded
+            .iter()
+            .filter_map(|call| match call {
+                ForwardCall::Prefill {
+                    input_ids,
+                    ep_recv_tokens,
+                    ..
+                } => Some((input_ids.len(), *ep_recv_tokens)),
+                ForwardCall::Decode { .. } => None,
+            })
+            .collect();
+        let mut lens: Vec<usize> = prefills.iter().map(|(len, _)| *len).collect();
+        lens.sort_unstable();
+        assert_eq!(lens, vec![1, DEEPEP_MAX_DISPATCH_TOKENS]);
+        assert!(
+            prefills
+                .iter()
+                .all(|(_, cap)| *cap == DEEPEP_MAX_DISPATCH_TOKENS + 1)
+        );
+        drop(recorded);
+        harness.shutdown();
+    }
+
+    #[test]
+    fn prefix_aware_routing_hits_warm_rank_in_inactive_pool() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let gate = Arc::new(DecodeGate::default());
+        let executors: Vec<Box<dyn ForwardExecutor + Send>> = vec![
+            Box::new(TestExecutor::new(0, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
+            Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
+        ];
+        let pools = vec![test_pool(), test_pool()];
+        let coordinator =
+            DpCoordinator::new(executors, Vec::new(), 31, pools, DpLoadBalancer::new(2));
+        let mut harness = Harness::spawn(coordinator);
+
+        // Hold one active request on the default tie-break rank (rank 1) while
+        // turn 1 is admitted so turn 1 lands on rank 0 and populates rank 0's
+        // inactive LRU pool.
+        let (_w_ctrl, w) = harness.submit(request(vec![1, 2], 3));
+        wait_until(|| decode_call_count(&calls) >= 2);
+
+        let prefix: Vec<u32> = (10..42).collect();
+        let mut turn1 = prefix.clone();
+        turn1.extend(100..104);
+        let (_t1_ctrl, t1) = harness.submit(request(turn1, 1));
+        // Unblock W: decode #1 leaves W active on rank 1 (2/3 tokens), so the
+        // next step routes turn 1 to rank 0; decode #2 then finishes W so both
+        // ranks return to equal idle load.
+        gate.release();
+        let _ = harness.collect(t1);
+        let _ = harness.collect(w);
+        wait_until(|| harness.live.handle.metrics().num_running_reqs == 0);
+        calls.lock().expect("calls").clear();
+
+        // Turn 2 shares the 32-token prefix; both ranks now have identical free
+        // slots (default tie-break would pick rank 1), so prefix-aware routing
+        // must pick rank 0 and reuse all 32 tokens.
+        let mut turn2 = prefix;
+        turn2.extend(200..208);
+        let (_t2_ctrl, t2) = harness.submit(request(turn2, 1));
+        let _ = harness.collect(t2);
+
+        let recorded = calls.lock().expect("calls");
+        let real_prefill = recorded
+            .iter()
+            .find(|call| {
+                matches!(
+                    call,
+                    ForwardCall::Prefill {
+                        cached_tokens,
+                        ..
+                    } if *cached_tokens > 0
+                )
+            })
+            .expect("turn 2 must hit rank 0's cached prefix");
+        assert!(matches!(
+            real_prefill,
+            ForwardCall::Prefill {
+                rank: 0,
+                cached_tokens: 32,
+                ep_recv_tokens: 9,
+                input_ids,
+                ..
+            } if input_ids.len() == 8
+        ));
+        assert_eq!(
+            harness
+                .live
+                .handle
+                .metrics()
+                .prefix_cache
+                .expect("prefix cache metrics")
+                .hits,
+            32
+        );
+        drop(recorded);
+        harness.shutdown();
     }
 
     #[test]

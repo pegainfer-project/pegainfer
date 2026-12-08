@@ -29,7 +29,7 @@ pub(super) trait ForwardExecutor {
         slot: usize,
         decode_batch_size: usize,
         cached_tokens: usize,
-        ep_max_seq_len: usize,
+        ep_recv_tokens: usize,
         kv_pages: &KimiKvStepPages,
         row: KimiRowOptions,
         seed: u64,

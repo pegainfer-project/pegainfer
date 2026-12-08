@@ -32,7 +32,7 @@ impl ForwardExecutor for Tp8Dp1ForwardExecutor {
         slot: usize,
         decode_batch_size: usize,
         cached_tokens: usize,
-        _ep_max_seq_len: usize,
+        _ep_recv_tokens: usize,
         kv_pages: &KimiKvStepPages,
         row: KimiRowOptions,
         _seed: u64,
