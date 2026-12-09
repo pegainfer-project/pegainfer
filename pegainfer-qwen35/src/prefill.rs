@@ -533,7 +533,7 @@ impl Qwen35Model {
         )?;
 
         recurrent.with_layer_conv_mut(*linear_idx, |conv_state| {
-            ops::conv1d_prefill_batch_slice_into(
+            ops::conv1d_prefill_batch_into(
                 &self.ctx,
                 &buffers.qkv,
                 &attn.conv1d_weight,

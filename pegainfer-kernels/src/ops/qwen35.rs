@@ -1051,7 +1051,7 @@ pub fn conv1d_decode_batch_into<'a>(
 /// `hidden_dim`. `conv_state` holds the previous `kernel_size - 1` inputs per
 /// channel, oldest first, and is updated in place to the last taps of `x_seq`.
 #[allow(clippy::too_many_arguments)]
-pub fn conv1d_prefill_batch_slice_into(
+pub fn conv1d_prefill_batch_into(
     ctx: &DeviceContext,
     x_seq: &HiddenStates,
     conv_weight: &DeviceVec,
@@ -1082,28 +1082,6 @@ pub fn conv1d_prefill_batch_slice_into(
             ctx.stream.cu_stream(),
         );
     }
-}
-
-/// Convenience wrapper around [`conv1d_prefill_batch_slice_into`] for a
-/// standalone [`DeviceVec`] conv state.
-#[allow(clippy::too_many_arguments)]
-pub fn conv1d_prefill_batch_into(
-    ctx: &DeviceContext,
-    x_seq: &HiddenStates,
-    conv_weight: &DeviceVec,
-    conv_state: &mut DeviceVec,
-    out_seq: &mut HiddenStates,
-    kernel_size: usize,
-) {
-    assert_eq!(conv_state.len, conv_state.data.len());
-    conv1d_prefill_batch_slice_into(
-        ctx,
-        x_seq,
-        conv_weight,
-        &mut conv_state.data,
-        out_seq,
-        kernel_size,
-    );
 }
 
 /// Scratch buffers for one chunk-wise GDR prefill call.
