@@ -377,7 +377,7 @@ impl KvStore {
 
         state.pinned.fetch_add(count, Ordering::AcqRel);
         self.stats.saves_submitted.fetch_add(1, Ordering::Relaxed);
-        let save = tier.save(ids, hashes, guards);
+        let save = tier.save(ids, hashes, Box::new(guards));
 
         let done_tx = if class == SaveClass::Handoff {
             let (tx, rx) = oneshot::channel();
@@ -488,12 +488,13 @@ const _: () = {
 
 #[cfg(test)]
 mod tests {
+    use std::any::Any;
+
     use pegaflow_core::QueryLeaseId;
     use tokio::sync::Notify;
 
     use super::*;
     use crate::BlockPool;
-    use crate::KvBlockGuard;
     use crate::NeverCancelled;
     use crate::tier::HostTier;
     use crate::tier::LeasedBlocks;
@@ -539,7 +540,7 @@ mod tests {
             &self,
             _block_ids: Vec<i32>,
             _block_hashes: Vec<Vec<u8>>,
-            _guards: Vec<KvBlockGuard>,
+            _guards: Box<dyn Any + Send>,
         ) -> TierFuture<anyhow::Result<()>> {
             Box::pin(std::future::ready(Ok(())))
         }
@@ -592,7 +593,7 @@ mod tests {
             &self,
             _block_ids: Vec<i32>,
             _block_hashes: Vec<Vec<u8>>,
-            _guards: Vec<KvBlockGuard>,
+            _guards: Box<dyn Any + Send>,
         ) -> TierFuture<anyhow::Result<()>> {
             Box::pin(std::future::ready(Ok(())))
         }

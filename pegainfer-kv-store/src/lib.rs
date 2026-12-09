@@ -82,6 +82,7 @@
 //!   over `TokenSink::is_closed`) observed between operations; a submitted
 //!   DMA is an uncancellable section.
 
+mod bounded;
 mod builder;
 mod host;
 mod policy;
@@ -92,6 +93,12 @@ mod tier;
 
 pub use pegainfer_frontend::engine::KvPrefix;
 
+pub use crate::bounded::BoundedSaveHandle;
+pub use crate::bounded::BoundedStore;
+pub use crate::bounded::BoundedStoreBuilder;
+pub use crate::bounded::ResolvedSlot;
+pub use crate::bounded::SlotGuard;
+pub use crate::bounded::SlotPool;
 pub use crate::builder::ArenaSpec;
 pub use crate::builder::KvStoreBuilder;
 pub use crate::builder::OffloadMirror;
