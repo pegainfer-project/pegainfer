@@ -349,7 +349,7 @@ fn validate_replica_launch(
     prefix_cache_mib: usize,
     snapshot_host_mib: usize,
     step_policy: StepPolicy,
-) -> Result<usize> {
+) -> Result<(usize, usize)> {
     check_launch(
         max_batch,
         max_prefill_tokens,
@@ -378,7 +378,7 @@ fn validate_replica_launch(
             "Qwen3.5 decode always captures CUDA Graphs; --cuda-graph=false is not supported"
         );
     }
-    Ok(prefix_snapshot_bytes)
+    Ok((prefix_snapshot_bytes, host_snapshot_bytes))
 }
 
 #[allow(clippy::needless_pass_by_value)]
@@ -563,7 +563,7 @@ fn start_engine_with_backend(
         ..
     } = options;
     let tensor_parallel = device_ordinals.len() > 1;
-    let prefix_snapshot_bytes = validate_replica_launch(
+    let (prefix_snapshot_bytes, host_snapshot_bytes) = validate_replica_launch(
         max_batch,
         max_prefill_tokens,
         tensor_parallel,
@@ -574,13 +574,6 @@ fn start_engine_with_backend(
         snapshot_host_mib,
         step_policy,
     )?;
-    let host_snapshot_bytes = snapshot_host_mib
-        .checked_mul(1024 * 1024)
-        .ok_or_else(|| anyhow!("Qwen3.5 host-snapshot MiB budget overflows usize"))?;
-    anyhow::ensure!(
-        host_snapshot_bytes == 0 || prefix_snapshot_bytes > 0,
-        "Qwen3.5 host snapshot budget requires --qwen35-prefix-cache-mib > 0"
-    );
     if tensor_parallel {
         let model_path = model_path
             .to_str()
@@ -625,13 +618,8 @@ fn start_engine_with_backend(
     )?;
     let snapshot_bytes_per_slot =
         crate::recurrent_state::bytes_per_request(model.config(), model.geometry);
-    let host_slot_count = host_snapshot_bytes / snapshot_bytes_per_slot;
-    anyhow::ensure!(
-        host_snapshot_bytes == 0 || host_slot_count > 0,
-        "Qwen3.5 host snapshot budget is {} MiB, but one recurrent/conv snapshot requires {:.3} MiB",
-        host_snapshot_bytes / (1024 * 1024),
-        snapshot_bytes_per_slot as f64 / 1024.0 / 1024.0,
-    );
+    let host_slot_count =
+        crate::recurrent_state::host_snapshot_slots(host_snapshot_bytes, snapshot_bytes_per_slot)?;
     scheduler::start_with_capacity_and_overlap(
         model,
         seed,

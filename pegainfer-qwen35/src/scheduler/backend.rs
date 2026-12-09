@@ -253,6 +253,7 @@ impl SingleGpuBackend {
         Some(PrefixCacheCounters {
             queries: stats.queries,
             hits: stats.joint_hit_tokens,
+            host_queries: stats.host_queries,
             host_hits: stats.host_hits,
             ..PrefixCacheCounters::default()
         })

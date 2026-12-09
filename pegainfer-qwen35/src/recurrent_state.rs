@@ -234,6 +234,17 @@ pub(crate) fn bytes_per_request(config: &Config35, geometry: LocalGeometry) -> u
             + conv_state_size * std::mem::size_of::<half::bf16>())
 }
 
+/// Whole host snapshot slots that fit in `host_bytes`; zero disables the tier.
+pub(crate) fn host_snapshot_slots(host_bytes: usize, bytes_per_slot: usize) -> Result<usize> {
+    anyhow::ensure!(
+        host_bytes == 0 || host_bytes >= bytes_per_slot,
+        "Qwen3.5 host snapshot budget is {} MiB, but one recurrent/conv snapshot requires {:.3} MiB",
+        host_bytes / (1024 * 1024),
+        bytes_per_slot as f64 / 1024.0 / 1024.0,
+    );
+    Ok(host_bytes / bytes_per_slot)
+}
+
 impl RecurrentState {
     pub(crate) fn allocation_bytes(config: &Config35, geometry: LocalGeometry) -> usize {
         bytes_per_request(config, geometry)

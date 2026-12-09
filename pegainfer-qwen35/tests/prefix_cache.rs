@@ -510,4 +510,20 @@ fn single_gpu_host_snapshot_spill_and_hit() {
         restored.tokens, first.tokens,
         "single-GPU host restore must reproduce the cold output"
     );
+    let counters = handle
+        .metrics()
+        .prefix_cache
+        .expect("host tier should publish prefix-cache counters");
+    assert!(
+        counters.host_queries >= PREFIX_BOUNDARY as u64,
+        "host queries should count the prompts that reached the tier: {counters:?}"
+    );
+    assert!(
+        counters.host_hits >= PREFIX_BOUNDARY as u64,
+        "host hits should report the restored boundary: {counters:?}"
+    );
+    assert!(
+        counters.host_hits <= counters.host_queries,
+        "host hits cannot exceed host queries: {counters:?}"
+    );
 }

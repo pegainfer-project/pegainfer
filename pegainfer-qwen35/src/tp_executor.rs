@@ -620,6 +620,7 @@ impl Qwen35TpExecutor {
         Some(PrefixCacheCounters {
             queries: stats.queries,
             hits: stats.joint_hit_tokens,
+            host_queries: stats.host_queries,
             host_hits: stats.host_hits,
             ..PrefixCacheCounters::default()
         })
@@ -812,13 +813,10 @@ impl Qwen35TpExecutor {
         let snapshot_slots = first.prefix_snapshot_slots();
         let snapshot_bytes_per_slot =
             crate::recurrent_state::bytes_per_request(first.config(), geometry);
-        let host_slot_count = host_snapshot_bytes / snapshot_bytes_per_slot;
-        anyhow::ensure!(
-            host_snapshot_bytes == 0 || host_slot_count > 0,
-            "Qwen3.5 host snapshot budget is {} MiB, but one recurrent/conv snapshot requires {:.3} MiB",
-            host_snapshot_bytes / (1024 * 1024),
-            snapshot_bytes_per_slot as f64 / 1024.0 / 1024.0,
-        );
+        let host_slot_count = crate::recurrent_state::host_snapshot_slots(
+            host_snapshot_bytes,
+            snapshot_bytes_per_slot,
+        )?;
         anyhow::ensure!(
             models
                 .iter()

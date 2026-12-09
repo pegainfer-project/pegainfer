@@ -2,7 +2,7 @@
 
 > **TL;DR:** Qwen3.5-4B uses a GPU-first, content-hashed joint prefix cache with an optional pinned-host tier: full-attention KV is reusable only with a matching complete recurrent/conv snapshot at the same 256-token boundary, otherwise the request is cold. Snapshots are taken only at budget-sized prefill step ends rounded down to 256 tokens plus one stop at the last boundary of `history_tokens` (or the prompt), so the cache no longer splits cold prefill every 256 tokens. KV stays in kvbm's reclaimable inactive pool, while `SnapshotCache` owns snapshot lookup, pinning, LRU, and publication. TP1/TP2 correctness and serving tests passed for #836; the tests #1077 changed have run on TP1 (Qwen3.5-2B and 4B) only so far. A 4,160-token shared prefix cuts warm TTFT by 94.3% (TP1) / 95.1% (TP2).
 >
-> **Last touched:** 2026-11
+> **Last touched:** 2026-12
 
 ## Preparation
 
@@ -77,7 +77,7 @@ The scheduler records the selected joint boundary with `RequestLedger::set_cache
 Qwen3.5 stores KV and recurrent snapshots separately, but a request may reuse a boundary `N` only when all of the following are true:
 
 1. Full-attention KV for `[0, N)` is registered and still on GPU.
-2. A complete recurrent snapshot for `[0, N)` is still on GPU.
+2. A complete recurrent snapshot for `[0, N)` is still resident in the GPU or pinned-host tier.
 3. Both use the same `SequenceHash`, which includes token lineage and adapter/LoRA salt.
 4. The KV position, snapshot position, recurrent `seq_len`, and scheduler cursor all equal `N`.
 
@@ -133,7 +133,7 @@ Snapshot bytes are reserved before KV capacity is finalized, so snapshot allocat
 
 Under TP the configured budget applies to each rank. Every rank must allocate the same number of physical slots.
 
-`--qwen35-snapshot-host-mib` adds a pinned-host slab of whole snapshots per rank. It defaults to zero and requires a non-zero GPU prefix-cache budget. A GPU slot reused for a new boundary spills its victim to host before the new copy; a free or LRU host slot is chosen first, and a request restores from host only when the directory says that tier holds the boundary. Before choosing a victim, the directory asks the KV pool whether the victim's lineage hash is still resident in the active or inactive pool; dead entries are dropped and their slots reused without any copy. D2H runs on a copy stream and records an event; the next save into that GPU slot, and every H2D restore, waits on that event. Spills, host evictions and host occupancy are logged with the existing prefix-cache summary. `host_hits` is reported through the existing prefix-cache counter as `source="host"`; there is no separate host metric family.
+`--qwen35-snapshot-host-mib` adds a pinned-host slab of whole snapshots per rank. It defaults to zero and requires a non-zero GPU prefix-cache budget. A GPU slot reused for a new boundary spills its victim to host before the new copy; a free or LRU host slot is chosen first, and a request restores from host only when the directory says that tier holds the boundary. Before choosing a victim, the directory asks the KV pool whether the victim's lineage hash is still resident in the active or inactive pool; dead entries are dropped and their slots reused without any copy. D2H runs on a copy stream and records an event; the next save into that GPU slot, and every H2D restore, waits on that event. Spills, host evictions and host occupancy are logged with the existing prefix-cache summary. `host_hits` is reported through the existing prefix-cache counter as `source="host"`, and `host_queries` counts the prompt tokens looked up while the host tier is enabled so the external-cache hit rate has a denominator; there is no separate host metric family.
 
 ## Cache ownership and pinning
 
@@ -371,7 +371,6 @@ These warm runs predate the step-end cuts (#1077). The cached lengths in the fir
 
 ## Deferred work
 
-- pinned-CPU snapshot offload and two-tier LRU;
 - request-end snapshots for non-aligned prompt lengths;
 - workload-adaptive or per-model snapshot stride;
 - a snapshot slot reserved for a shared system prompt (its own policy and issue if a workload needs it);

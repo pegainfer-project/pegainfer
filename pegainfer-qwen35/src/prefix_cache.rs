@@ -58,6 +58,8 @@ pub(crate) struct PrefixCacheStats {
     pub(crate) evictions: u64,
     /// Prompt tokens that reached an enabled prefix-cache lookup.
     pub(crate) queries: u64,
+    /// Prompt tokens looked up while the host tier is enabled; zero when it is disabled.
+    pub(crate) host_queries: u64,
     /// Of `joint_hit_tokens`, tokens restored from the pinned host tier.
     pub(crate) host_hits: u64,
     /// GPU -> host copies completed for a reused snapshot slot.
@@ -163,16 +165,19 @@ impl SnapshotCache {
         }
     }
 
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     fn capacity(&self) -> usize {
         self.gpu_slot_count
     }
 
     fn host_capacity(&self) -> usize {
         self.host_slot_count
+    }
+
+    fn gpu_len(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.tier == SnapshotTier::Gpu)
+            .count()
     }
 
     fn host_len(&self) -> usize {
@@ -702,9 +707,9 @@ impl Qwen35PrefixCache {
         self.snapshots.capacity()
     }
 
-    /// Number of snapshot slots that currently have a published key.
+    /// Number of GPU snapshot slots that currently have a published key.
     pub(crate) fn snapshot_occupancy(&self) -> usize {
-        self.snapshots.len()
+        self.snapshots.gpu_len()
     }
 
     pub(crate) fn snapshot_host_slots(&self) -> usize {
@@ -774,6 +779,9 @@ impl Qwen35PrefixCache {
             return Ok((request, None));
         }
         self.stats.queries += prompt_tokens.len() as u64;
+        if self.snapshots.host_capacity() > 0 {
+            self.stats.host_queries += prompt_tokens.len() as u64;
+        }
 
         let probe = self
             .kv
@@ -1173,6 +1181,20 @@ mod tests {
             state.lookup(key(2)).expect("new entry").tier(),
             SnapshotTier::Gpu
         );
+    }
+
+    #[test]
+    fn occupancy_counts_gpu_entries_only_after_a_spill() {
+        let mut state = SnapshotCache::new(1, 1);
+        for tag in [1, 2] {
+            let plan = state
+                .reserve(key(tag), hashes(tag), &live)
+                .expect("reserve");
+            state.commit_plan(&plan);
+            state.publish(plan.reservation());
+        }
+        assert_eq!(state.gpu_len(), 1);
+        assert_eq!(state.host_len(), 1);
     }
 
     #[test]

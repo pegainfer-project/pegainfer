@@ -156,11 +156,6 @@ impl ModelLine for Qwen35Line {
                 "--qwen35-snapshot-host-mib requires --qwen35-prefix-cache-mib > 0",
             ));
         }
-        if cli.qwen35_snapshot_host_mib > 0 && ctx.shared.no_prefix_cache {
-            return Err(CliError::rule(
-                "--qwen35-snapshot-host-mib and --no-prefix-cache are contradictory",
-            ));
-        }
         crate::check_launch(
             cli.max_batch.unwrap_or(crate::MAX_DECODE_BATCH),
             ctx.shared
@@ -340,6 +335,19 @@ mod tests {
         let error = validate_argv(&["pegainfer", "--qwen35-snapshot-host-mib", "64"])
             .unwrap_err()
             .to_string();
+        assert!(
+            error.contains("requires --qwen35-prefix-cache-mib"),
+            "{error}"
+        );
+
+        let error = validate_argv(&[
+            "pegainfer",
+            "--qwen35-snapshot-host-mib",
+            "64",
+            "--no-prefix-cache",
+        ])
+        .unwrap_err()
+        .to_string();
         assert!(
             error.contains("requires --qwen35-prefix-cache-mib"),
             "{error}"
