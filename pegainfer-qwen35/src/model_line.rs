@@ -15,6 +15,8 @@ use pegainfer_frontend::vllm::ParserSelection;
 use crate::Qwen35DecodeOverlap;
 use crate::Qwen35GdnBackend;
 use crate::Qwen35LaunchOptions;
+use crate::Qwen35OffloadOptions;
+use crate::Qwen35P2pOptions;
 use crate::StepPolicy;
 
 pub static MODEL_LINE: Qwen35Line = Qwen35Line;
@@ -67,8 +69,49 @@ fn resolve_dp_size(ctx: &LaunchContext<'_>) -> usize {
     ctx.shared.dp_size.unwrap_or(1)
 }
 
-fn launch_options_from_cli(ctx: &LaunchContext<'_>, cli: &Qwen35Cli) -> Qwen35LaunchOptions {
-    Qwen35LaunchOptions {
+fn offload_options_from_cli(
+    ctx: &LaunchContext<'_>,
+) -> Result<Option<Qwen35OffloadOptions>, CliError> {
+    let shared = ctx.shared;
+    if !shared.kv_offload {
+        return Ok(None);
+    }
+    if !shared.kv_offload_host_gib.is_finite() || shared.kv_offload_host_gib <= 0.0 {
+        return Err(CliError::rule(
+            "--kv-offload-host-gib must be finite and positive",
+        ));
+    }
+    let bytes_f64 = shared.kv_offload_host_gib * f64::from(1u32 << 30);
+    if !bytes_f64.is_finite() || bytes_f64 < 1.0 || bytes_f64 >= usize::MAX as f64 {
+        return Err(CliError::rule(
+            "--kv-offload-host-gib is out of valid byte range",
+        ));
+    }
+    let bytes = bytes_f64 as usize;
+    let mut offload =
+        Qwen35OffloadOptions::enabled(bytes).with_hugepages(shared.kv_offload_hugepages);
+    if let (Some(metaserver_addr), Some(advertise_addr)) = (
+        shared.kv_p2p_metaserver_addr.clone(),
+        shared.kv_p2p_advertise_addr.clone(),
+    ) {
+        offload = offload.with_p2p(Qwen35P2pOptions {
+            metaserver_addr,
+            advertise_addr,
+            rdma_nics: shared.kv_p2p_nics.clone(),
+        });
+    }
+    offload
+        .validate()
+        .map_err(|err| CliError::rule(err.to_string()))?;
+    Ok(Some(offload))
+}
+
+fn launch_options_from_cli(
+    ctx: &LaunchContext<'_>,
+    cli: &Qwen35Cli,
+    offload: Option<Qwen35OffloadOptions>,
+) -> Qwen35LaunchOptions {
+    let mut opts = Qwen35LaunchOptions {
         device_ordinal: ctx.shared.device_ordinal,
         tp_size: ctx.shared.tp_size,
         dp_size: resolve_dp_size(ctx),
@@ -82,11 +125,17 @@ fn launch_options_from_cli(ctx: &LaunchContext<'_>, cli: &Qwen35Cli) -> Qwen35La
             .max_prefill_tokens
             .unwrap_or(crate::DEFAULT_MAX_PREFILL_TOKENS),
         step_policy: resolve_step_policy(cli),
+        offload: None,
+    };
+    if let Some(offload) = offload {
+        opts = opts.with_offload(offload);
     }
+    opts
 }
 
 pub(crate) fn launch_options(ctx: &LaunchContext<'_>) -> Qwen35LaunchOptions {
-    launch_options_from_cli(ctx, &cli(ctx))
+    let offload = offload_options_from_cli(ctx).expect("validated offload CLI options");
+    launch_options_from_cli(ctx, &cli(ctx), offload)
 }
 
 fn resolve_decode_overlap(overlap: CliDecodeOverlap) -> Result<Qwen35DecodeOverlap, CliError> {
@@ -119,6 +168,12 @@ impl ModelLine for Qwen35Line {
             "dp_size",
             "cuda_graph",
             "no_prefix_cache",
+            "kv_offload",
+            "kv_offload_host_gib",
+            "kv_offload_hugepages",
+            "kv_p2p_metaserver_addr",
+            "kv_p2p_advertise_addr",
+            "kv_p2p_nics",
             "max_prefill_tokens",
             "decode_overlap",
             "decode_sm_pct",
@@ -137,7 +192,8 @@ impl ModelLine for Qwen35Line {
                 "--device-ordinal cannot be combined with --dp-size > 1; multi-replica launch uses devices 0..(tp_size * dp_size)",
             ));
         }
-        launch_options_from_cli(ctx, &cli)
+        let offload = offload_options_from_cli(ctx)?;
+        launch_options_from_cli(ctx, &cli, offload.clone())
             .replica_device_ordinals()
             .map_err(|error| CliError::rule(error.to_string()))?;
         let decode_overlap = resolve_decode_overlap(ctx.shared.decode_overlap)?;
@@ -155,6 +211,23 @@ impl ModelLine for Qwen35Line {
             return Err(CliError::rule(
                 "--qwen35-snapshot-host-mib requires --qwen35-prefix-cache-mib > 0",
             ));
+        }
+        if offload.is_some() {
+            if ctx.shared.no_prefix_cache {
+                return Err(CliError::rule(
+                    "--kv-offload and --no-prefix-cache are contradictory",
+                ));
+            }
+            if ctx.shared.tp_size > 1 {
+                return Err(CliError::rule(
+                    "Qwen3.5 --kv-offload currently requires --tp-size=1",
+                ));
+            }
+            if decode_overlap != Qwen35DecodeOverlap::Off {
+                return Err(CliError::rule(
+                    "Qwen3.5 --kv-offload currently requires --decode-overlap=off",
+                ));
+            }
         }
         crate::check_launch(
             cli.max_batch.unwrap_or(crate::MAX_DECODE_BATCH),
@@ -539,5 +612,76 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("Triton AOT device table bound"), "{err}");
+    }
+
+    #[test]
+    fn validates_and_parses_kv_offload_cli_flags() {
+        assert!(
+            validate_argv(&[
+                "pegainfer",
+                "--kv-offload",
+                "--kv-offload-host-gib",
+                "8",
+                "--dp-size",
+                "2",
+            ])
+            .is_ok()
+        );
+
+        let opts = resolved_launch_options(&[
+            "pegainfer",
+            "--kv-offload",
+            "--kv-offload-host-gib",
+            "4",
+            "--kv-offload-hugepages",
+            "--kv-p2p-metaserver-addr",
+            "http://127.0.0.1:50051",
+            "--kv-p2p-advertise-addr",
+            "10.0.0.1:9100",
+            "--kv-p2p-nics",
+            "mlx5_0,mlx5_1",
+        ]);
+        let offload = opts.offload.expect("offload enabled");
+        assert_eq!(offload.pinned_pool_bytes, 4 * (1 << 30));
+        assert!(offload.use_hugepages);
+        let p2p = offload.p2p.expect("p2p enabled");
+        assert_eq!(p2p.metaserver_addr, "http://127.0.0.1:50051");
+        assert_eq!(p2p.advertise_addr, "10.0.0.1:9100");
+        assert_eq!(p2p.rdma_nics, vec!["mlx5_0", "mlx5_1"]);
+
+        let err = validate_argv(&["pegainfer", "--kv-offload", "--tp-size", "2"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--tp-size=1"), "{err}");
+
+        let err = validate_argv(&["pegainfer", "--kv-offload", "--decode-overlap", "stream"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--decode-overlap=off"), "{err}");
+
+        let err = validate_argv(&["pegainfer", "--kv-offload", "--kv-offload-host-gib", "0"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--kv-offload-host-gib"), "{err}");
+
+        let err = validate_argv(&[
+            "pegainfer",
+            "--kv-offload",
+            "--kv-offload-host-gib",
+            "1e-12",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--kv-offload-host-gib"), "{err}");
+
+        let err = validate_argv(&["pegainfer", "--kv-offload", "--kv-offload-host-gib", "1e20"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--kv-offload-host-gib"), "{err}");
+
+        let err = validate_argv(&["pegainfer", "--kv-offload", "--no-prefix-cache"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--no-prefix-cache"), "{err}");
     }
 }

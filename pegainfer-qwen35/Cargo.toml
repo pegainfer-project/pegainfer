@@ -22,7 +22,7 @@ safetensors = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "time"] }
 
 [dev-dependencies]
 criterion = { workspace = true }
@@ -54,6 +54,10 @@ required-features = ["qwen35"]
 
 [[test]]
 name = "serving_dp"
+required-features = ["qwen35"]
+
+[[test]]
+name = "offload"
 required-features = ["qwen35"]
 
 [[bench]]

@@ -694,6 +694,11 @@ impl Qwen35PrefixCache {
         &self.pool
     }
 
+    /// Shared handle to the logical KV block pool for [`pegainfer_kv_store::KvStore`].
+    pub(crate) fn pool_arc(&self) -> Arc<BlockPool> {
+        Arc::clone(&self.pool)
+    }
+
     /// Rank-0 physical full-attention KV storage indexed by [`Self::pool`].
     pub(crate) fn buffer(&self) -> &KvBuffer {
         &self.buffer
@@ -835,6 +840,35 @@ impl Qwen35PrefixCache {
         Ok((request, None))
     }
 
+    /// Transactional [`Self::begin_request`] + [`Self::try_admit`]: rolls back
+    /// query/miss counters and releases the request if admission is denied so
+    /// deferred `Busy` retries never inflate metrics.
+    pub(crate) fn begin_request_admitted(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_output_tokens: usize,
+        lora_name: Option<&str>,
+        history_tokens: Option<usize>,
+        allow_match: bool,
+    ) -> Result<std::result::Result<(RequestKv, Option<SnapshotGuard>), pegainfer_kv_store::Denied>>
+    {
+        let stats_before = self.stats;
+        let (mut kv, restore) = self.begin_request(
+            prompt_tokens,
+            max_output_tokens,
+            lora_name,
+            history_tokens,
+            allow_match,
+        )?;
+        if let Err(denied) = self.try_admit(&mut kv) {
+            drop(restore);
+            let _ = self.release_request(&mut kv);
+            self.stats = stats_before;
+            return Ok(Err(denied));
+        }
+        Ok(Ok((kv, restore)))
+    }
+
     /// Finish a restore after the caller has enqueued the recurrent-state copy.
     ///
     /// `begin_request` performs lookup and KV attachment. The physical
@@ -907,6 +941,97 @@ impl Qwen35PrefixCache {
         }
         let boundary = request.kv_position();
         Ok(boundary)
+    }
+
+    /// Attach an externally restored prefix of `boundary_tokens` already pinned
+    /// in `self.pool` by a live [`pegainfer_kv_store::KvPrefix`].
+    ///
+    /// Returns `Ok(Some(request))` iff the exact `boundary_tokens` prefix
+    /// attached; releases the request and returns `Ok(None)` otherwise so the
+    /// caller can safely fall back to cold prefill.
+    pub(crate) fn attach_restored_prefix(
+        &mut self,
+        prompt_tokens: &[u32],
+        max_output_tokens: usize,
+        lora_name: Option<&str>,
+        boundary_tokens: usize,
+    ) -> Result<Option<RequestKv>> {
+        let block_size = self.pool.block_size();
+        if boundary_tokens == 0
+            || boundary_tokens >= prompt_tokens.len()
+            || !boundary_tokens.is_multiple_of(block_size)
+        {
+            return Ok(None);
+        }
+        let mut request =
+            self.pool
+                .new_request(prompt_tokens.to_vec(), max_output_tokens, lora_name);
+        let max_blocks = boundary_tokens / block_size;
+        let attached = match request.match_and_add_prefix_up_to(&self.pool, max_blocks) {
+            Ok(attached) => attached,
+            Err(error) => {
+                let _ = request.release();
+                return Err(error);
+            }
+        };
+        if attached != boundary_tokens {
+            let _ = request.release();
+            return Ok(None);
+        }
+        Ok(Some(request))
+    }
+
+    /// Register `request`'s remaining lifetime blocks into `BlockPool`'s
+    /// entitlement floor so concurrent off-thread `KvStore::resolve_prefix`
+    /// loads cannot steal blocks promised to already-admitted requests.
+    pub(crate) fn try_admit(
+        &self,
+        request: &mut RequestKv,
+    ) -> std::result::Result<(), pegainfer_kv_store::Denied> {
+        request.try_admit(&self.pool, 0)
+    }
+
+    /// Record an external offload miss when falling through to `begin_request`
+    /// so `queries` and `host_queries` count every request exactly once across
+    /// all combinations of local GPU snapshots, host snapshots, and `--kv-offload`.
+    pub(crate) fn record_external_miss(&mut self, prompt_tokens: usize) {
+        if !self.enabled() {
+            self.stats.queries += prompt_tokens as u64;
+            self.stats.host_queries += prompt_tokens as u64;
+        } else if self.snapshots.host_capacity() == 0 {
+            self.stats.host_queries += prompt_tokens as u64;
+        }
+    }
+
+    /// Record a successful hybrid restore served from external offload.
+    ///
+    /// Called on the early-return path that bypasses `begin_request`, so it
+    /// always accounts for both `queries` and `host_queries` once.
+    pub(crate) fn record_external_hit(&mut self, prompt_tokens: usize, boundary_tokens: usize) {
+        self.stats.queries += prompt_tokens as u64;
+        self.stats.host_queries += prompt_tokens as u64;
+        self.stats.joint_hits += 1;
+        self.stats.joint_hit_tokens += boundary_tokens as u64;
+        self.stats.host_hits += boundary_tokens as u64;
+    }
+
+    /// Content-addressed boundary key at `boundary` if it sits on a non-zero
+    /// [`SNAPSHOT_STRIDE_TOKENS`] boundary (independent of local GPU snapshot
+    /// capacity, so external offload works with `--qwen35-prefix-cache-mib 0`).
+    pub(crate) fn boundary_key(
+        request: &RequestKv,
+        boundary: usize,
+    ) -> Result<Option<PrefixBoundaryKey>> {
+        if boundary == 0 || !boundary.is_multiple_of(SNAPSHOT_STRIDE_TOKENS) {
+            return Ok(None);
+        }
+        let sequence_hash = request
+            .registered_boundary_hash(boundary)
+            .ok_or_else(|| anyhow::anyhow!("no registered KV hash at boundary {boundary}"))?;
+        Ok(Some(PrefixBoundaryKey {
+            sequence_hash,
+            boundary_tokens: boundary,
+        }))
     }
 
     /// Reserve a recurrent-state slot for an eligible applied boundary.
@@ -1044,7 +1169,10 @@ impl Qwen35PrefixCache {
 }
 
 /// Yield reusable snapshot boundaries from longest to shortest.
-fn eligible_boundaries(resident_tokens: usize, stride: usize) -> impl Iterator<Item = usize> {
+pub(crate) fn eligible_boundaries(
+    resident_tokens: usize,
+    stride: usize,
+) -> impl Iterator<Item = usize> {
     let highest = resident_tokens / stride * stride;
     (1..=highest / stride).rev().map(move |n| n * stride)
 }

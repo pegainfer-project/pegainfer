@@ -1,19 +1,23 @@
 //! Request-emission concerns: pruning closed requests, refusing unsupported
 //! request features, and delivering admission rejections to callers.
 
+use std::borrow::Borrow;
+
 use super::*;
 
-pub(super) fn prune_closed_requests<B>(
+pub(super) fn prune_closed_requests<B, P>(
     backend: &mut B,
     active: &mut Vec<ActiveRequest35>,
     prefilling: &mut Vec<PrefillingRequest35>,
-    pending: &mut Vec<QueuedRequest>,
+    pending: &mut Vec<P>,
     ledger: &mut RequestLedger,
 ) -> Result<()>
 where
     B: DecodeDispatchBackend + PrefillPromoteBackend,
+    P: Borrow<QueuedRequest>,
 {
-    pending.retain(|req| {
+    pending.retain(|item| {
+        let req = item.borrow();
         if ledger.is_aborted(req.id) {
             ledger.retire(req.id);
             false
@@ -29,7 +33,7 @@ where
                 ledger.completion_tokens(active[idx].id)
             );
             let removed = backend.take_active_request(active, idx);
-            backend.drop_active_state(&removed.backend_state)?;
+            backend.drop_active_state(removed.backend_state)?;
             ledger.retire(removed.id);
         }
     }
@@ -42,18 +46,19 @@ where
             );
             // Admission creates rank-local recurrent state, even on a cold miss.
             let expectation = DropExpectation::MustExist;
-            backend.drop_prefill_state(&removed.backend_state, expectation)?;
+            backend.drop_prefill_state(removed.backend_state, expectation)?;
             ledger.retire(removed.req.id);
         }
     }
     Ok(())
 }
 
-pub(super) fn reject_unsupported_prompt_logprobs(
-    pending: &mut Vec<QueuedRequest>,
+pub(super) fn reject_unsupported_prompt_logprobs<P: Borrow<QueuedRequest>>(
+    pending: &mut Vec<P>,
     ledger: &mut RequestLedger,
 ) {
-    pending.retain(|req| {
+    pending.retain(|item| {
+        let req = item.borrow();
         if req.request.prompt_logprobs.is_none() {
             return true;
         }

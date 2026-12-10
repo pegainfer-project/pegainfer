@@ -86,9 +86,7 @@ pub(crate) struct EngineHarness {
 
 #[allow(dead_code)]
 impl EngineHarness {
-    pub(crate) fn new(mut engine: Engine) -> Self {
-        assert_eq!(engine.schedulers.len(), 1);
-        let mut scheduler = engine.schedulers.pop().unwrap();
+    pub(crate) fn from_live(mut scheduler: pegainfer_frontend::engine::LiveScheduler) -> Self {
         Self {
             steps: scheduler
                 .handle
@@ -98,6 +96,15 @@ impl EngineHarness {
             join: Some(scheduler.join),
             pending: HashMap::new(),
         }
+    }
+
+    pub(crate) fn new(mut engine: Engine) -> Self {
+        assert_eq!(engine.schedulers.len(), 1);
+        Self::from_live(engine.schedulers.pop().unwrap())
+    }
+
+    pub(crate) fn from_replicas(engine: Engine) -> Vec<Self> {
+        engine.schedulers.into_iter().map(Self::from_live).collect()
     }
 
     pub(crate) fn submit(&self, request: Request) -> RequestGuard {

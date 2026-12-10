@@ -43,6 +43,8 @@ pub(crate) struct ModelRuntimeConfig {
     pub(crate) gdn_backend: crate::Qwen35GdnBackend,
     /// Per-rank GPU budget reserved for complete recurrent/conv snapshots.
     pub(crate) prefix_snapshot_bytes: usize,
+    /// Per-rank GPU staging slots reserved for external `BoundedStore` offload.
+    pub(crate) offload_staging_slots: usize,
 }
 
 impl Default for ModelRuntimeConfig {
@@ -53,6 +55,7 @@ impl Default for ModelRuntimeConfig {
             device_ordinal: 0,
             gdn_backend: crate::Qwen35GdnBackend::Triton,
             prefix_snapshot_bytes: 0,
+            offload_staging_slots: 0,
         }
     }
 }
@@ -421,12 +424,22 @@ impl Qwen35Model {
             snapshot_bytes_per_slot as f64 / 1024.0 / 1024.0,
         );
         let snapshot_reserve = snapshot_slots * snapshot_bytes_per_slot;
+        let offload_staging_reserve = runtime
+            .offload_staging_slots
+            .checked_mul(snapshot_bytes_per_slot)
+            .ok_or_else(|| anyhow::anyhow!("Qwen3.5 offload staging reserve overflows usize"))?;
         let min_kv_bytes = MIN_KV_PAGES * bytes_per_page;
         anyhow::ensure!(
-            free_bytes >= scratch_reserve + recurrent_reserve + snapshot_reserve + min_kv_bytes,
+            free_bytes
+                >= scratch_reserve
+                    + recurrent_reserve
+                    + snapshot_reserve
+                    + offload_staging_reserve
+                    + min_kv_bytes,
             "insufficient device memory for Qwen3.5: {} MB free, but prefill scratch needs {} MB, \
              recurrent state needs {} MB ({STATES_PER_DECODE_SLOT} x {max_batch} decode slots), \
-             prefix snapshots need {} MB ({} slots), and the minimal KV pool needs {} MB; \
+             prefix snapshots need {} MB ({} slots), offload staging needs {} MB ({} slots), \
+             and the minimal KV pool needs {} MB; \
              lower the decode batch capacity (--max-batch) or the prefix-cache budget \
              or use a smaller model",
             free_bytes / (1024 * 1024),
@@ -434,9 +447,15 @@ impl Qwen35Model {
             recurrent_reserve / (1024 * 1024),
             snapshot_reserve / (1024 * 1024),
             snapshot_slots,
+            offload_staging_reserve / (1024 * 1024),
+            runtime.offload_staging_slots,
             min_kv_bytes / (1024 * 1024),
         );
-        let available = free_bytes - scratch_reserve - recurrent_reserve - snapshot_reserve;
+        let available = free_bytes
+            - scratch_reserve
+            - recurrent_reserve
+            - snapshot_reserve
+            - offload_staging_reserve;
         let kv_budget = (available as f64 * 0.85) as usize;
         let num_pages = (kv_budget / bytes_per_page).max(MIN_KV_PAGES);
         let kv_mb = num_pages * bytes_per_page / (1024 * 1024);

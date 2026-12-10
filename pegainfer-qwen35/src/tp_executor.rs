@@ -765,6 +765,7 @@ impl Qwen35TpExecutor {
                     device_ordinal,
                     gdn_backend: crate::Qwen35GdnBackend::Triton,
                     prefix_snapshot_bytes,
+                    offload_staging_slots: 0,
                 },
                 max_batch,
             )?);
