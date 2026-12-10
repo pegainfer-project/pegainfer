@@ -22,6 +22,12 @@ pub(crate) enum ConfigError {
     UnknownLayerType(String),
     #[error("layer_types length {actual} != num_hidden_layers {expected}")]
     LayerTypeCountMismatch { actual: usize, expected: usize },
+    #[error(
+        "Qwen3.5 rope_parameters.rope_type {0} is not supported: only default RoPE is implemented"
+    )]
+    UnsupportedRopeType(String),
+    #[error("Qwen3.5 quantized checkpoints are not supported (quant_method {0})")]
+    QuantizedCheckpoint(String),
     #[error("Qwen3.5 rotary_dim must be positive")]
     ZeroRotaryDim,
     #[error("Qwen3.5 max_position_embeddings must be positive")]
