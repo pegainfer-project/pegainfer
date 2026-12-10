@@ -230,7 +230,13 @@ pub(crate) fn start_with_capacity_and_overlap(
     );
     // Static instance cap for the vLLM bridge's max_model_len. Live admission
     // still uses the current page budget inside the scheduler loop.
-    let backend = SingleGpuBackend::new(model, max_batch, decode_overlap, host_slot_count)?;
+    let backend = SingleGpuBackend::new(
+        model,
+        max_batch,
+        max_prefill_tokens,
+        decode_overlap,
+        host_slot_count,
+    )?;
     let total_blocks = backend.capacity_pages_for_requests();
     let block_size = backend.page_size();
     let servable = servable_len(

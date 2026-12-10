@@ -4,6 +4,8 @@ use pegainfer_frontend::engine::PrefixCacheCounters;
 
 use super::*;
 use crate::logprobs::LogprobSnapshot;
+use crate::prefill::PREFILL_CHUNK_LEN;
+use crate::prefill::PrefillWorkspace;
 use crate::tp_executor::TpBeginRequestError;
 
 pub(super) struct SingleGpuBackend {
@@ -11,6 +13,7 @@ pub(super) struct SingleGpuBackend {
     pub(super) kv_cache: Qwen35PrefixCache,
     recurrent_store: RecurrentStateStore,
     graph_state: BatchDecodeGraphState,
+    prefill_workspace: PrefillWorkspace,
     prefill_stream: Option<Arc<CudaStream>>,
 }
 
@@ -262,10 +265,15 @@ impl SingleGpuBackend {
     pub(super) fn new(
         model: Qwen35Model,
         max_batch: usize,
+        max_prefill_tokens: usize,
         decode_overlap: Qwen35DecodeOverlap,
         host_slot_count: usize,
     ) -> Result<Self> {
         anyhow::ensure!(max_batch > 0, "Qwen3.5 max_batch must be > 0");
+        anyhow::ensure!(
+            max_prefill_tokens > 0,
+            "Qwen3.5 max_prefill_tokens must be > 0"
+        );
         let kv_cache = Qwen35PrefixCache::new_with_host(
             model.kv_buffer().clone(),
             model.kv_buffer().num_blocks(),
@@ -285,6 +293,8 @@ impl SingleGpuBackend {
             graph_capacity,
             kv_cache.pool().padding_block_id(),
         )?;
+        let prefill_workspace =
+            model.create_prefill_workspace(max_prefill_tokens.min(PREFILL_CHUNK_LEN))?;
         let prefill_stream = match decode_overlap {
             Qwen35DecodeOverlap::Off => None,
             Qwen35DecodeOverlap::SharedSm => Some(
@@ -300,6 +310,7 @@ impl SingleGpuBackend {
             kv_cache,
             recurrent_store,
             graph_state,
+            prefill_workspace,
             prefill_stream,
         })
     }
@@ -407,7 +418,10 @@ impl SingleGpuBackend {
         )
     }
 
-    pub(super) fn batch_prefill_logits(&self, chunk: &mut ScheduledChunk) -> Result<HiddenStates> {
+    pub(super) fn batch_prefill_logits(
+        &mut self,
+        chunk: &mut ScheduledChunk,
+    ) -> Result<HiddenStates> {
         let window_refs: Vec<&[u32]> = chunk.windows.iter().map(Vec::as_slice).collect();
         let ScheduledChunkBackendState::Single { kvs, recs } = &mut chunk.backend_state else {
             anyhow::bail!("single-GPU prefill received TP chunk state");
@@ -419,6 +433,7 @@ impl SingleGpuBackend {
             &views,
             &mut rec_refs,
             self.kv_cache.buffer(),
+            &mut self.prefill_workspace,
         );
         if result.is_err() {
             self.kv_cache
@@ -458,6 +473,7 @@ impl SingleGpuBackend {
             &views,
             self.kv_cache.buffer(),
             &mut rec_refs,
+            &mut self.prefill_workspace,
         ) {
             Ok(logits) => logits,
             Err(err) => {
@@ -518,6 +534,7 @@ impl SingleGpuBackend {
             &decode_views,
             self.kv_cache.buffer(),
             &mut self.graph_state,
+            &mut self.prefill_workspace,
         );
         if result.is_err() {
             self.kv_cache
