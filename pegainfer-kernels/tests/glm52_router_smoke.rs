@@ -15,6 +15,7 @@ use pegainfer_kernels::ops::Glm52RouterBatch;
 use pegainfer_kernels::ops::Glm52RouterConfig;
 use pegainfer_kernels::ops::Glm52RouterOutput;
 use pegainfer_kernels::ops::glm52_router_noaux_tc_launch;
+use pegainfer_kernels::ops::glm52_router_select_launch;
 use pegainfer_kernels::tensor::DeviceContext;
 
 const HIDDEN: usize = 6144;
@@ -69,7 +70,12 @@ fn host_select(
         let scores: Vec<f32> = (0..EXPERTS)
             .map(|e| 1.0 / (1.0 + (-gpu_logits[t * EXPERTS + e]).exp()))
             .collect();
-        let choice: Vec<f32> = (0..EXPERTS).map(|e| scores[e] + bias[e]).collect();
+        let choice: Vec<f32> = (0..EXPERTS)
+            .map(|e| match scores[e] + bias[e] {
+                c if c.is_nan() => f32::NEG_INFINITY,
+                c => c,
+            })
+            .collect();
         let mut order: Vec<usize> = (0..EXPERTS).collect();
         order.sort_by(|&a, &b| choice[b].partial_cmp(&choice[a]).unwrap().then(a.cmp(&b)));
         let picks = &order[..TOPK];
@@ -179,6 +185,71 @@ fn router_gemv_and_select_match_host_reference() {
                 ref_weight[r]
             );
         }
+    }
+}
+
+/// A NaN choice ranks as -inf, so every slot still gets a distinct expert. Row
+/// 0 is all NaN and must pick experts 0..TOPK; the other rows carry one NaN
+/// expert that must never be picked. Slots start at -1 to catch unwritten ones.
+#[test]
+fn nan_choices_still_route_distinct_experts() {
+    let Ok(ctx) = DeviceContext::new() else {
+        eprintln!("skipping: no CUDA device");
+        return;
+    };
+    let mut rng = Lcg(0x4e41_4e52_2026_1210);
+    let bias: Vec<f32> = (0..EXPERTS).map(|_| rng.unit_f32() * 0.01).collect();
+    let bias_dev = ctx
+        .stream
+        .clone_htod(&as_bytes(&bias).to_vec())
+        .expect("bias H2D");
+    let (active, padded) = (5, 8);
+    let mut logits: Vec<f32> = (0..padded * EXPERTS)
+        .map(|_| rng.unit_f32() * 4.0)
+        .collect();
+    logits[..EXPERTS].fill(f32::NAN);
+    for t in 1..padded {
+        logits[t * EXPERTS + 37] = f32::NAN;
+    }
+    let logits_dev = ctx.stream.clone_htod(&logits).expect("logits H2D");
+    let mut weight_dev = ctx
+        .stream
+        .clone_htod(&vec![-1.0f32; active * TOPK])
+        .expect("weight H2D");
+    let mut idx_dev = ctx
+        .stream
+        .clone_htod(&vec![-1i32; active * TOPK])
+        .expect("idx H2D");
+    glm52_router_select_launch(
+        &ctx,
+        Glm52RouterConfig::glm52(),
+        Glm52RouterBatch {
+            active_tokens: active,
+            padded_tokens: padded,
+        },
+        &logits_dev,
+        &bias_dev,
+        &mut Glm52RouterOutput {
+            topk_weight: &mut weight_dev,
+            topk_idx: &mut idx_dev,
+        },
+    )
+    .expect("router select launch");
+    let idx = ctx.stream.clone_dtoh(&idx_dev).expect("idx D2H");
+    let weight = ctx.stream.clone_dtoh(&weight_dev).expect("weight D2H");
+
+    let (ref_idx, ref_weight) = host_select(
+        &logits,
+        &bias,
+        active,
+        Glm52RouterConfig::glm52().route_scale,
+    );
+    assert_eq!(idx, ref_idx, "topk_idx mismatch");
+    for (r, (&gpu, &host)) in weight.iter().zip(&ref_weight).enumerate() {
+        assert!(
+            (gpu - host).abs() < 1e-4 || (gpu.is_nan() && host.is_nan()),
+            "topk_weight[{r}] gpu {gpu} vs host {host}"
+        );
     }
 }
 

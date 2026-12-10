@@ -10,7 +10,7 @@
 //   biased[e] = scores[e] + bias[e]               (bias read in f32)
 //   TOPK rounds of argmax over `biased` with strict `<` comparison — the
 //     first index attaining the maximum wins, i.e. ties break to the lowest
-//     expert index; the winner's biased score is set to -1e30 and its
+//     expert index; the winner drops out of later rounds and its
 //     *un-biased* score joins the weight row and the denominator, in
 //     selection order;
 //   wts[t] = (wts[t] / (den + 1e-20)) * (float)rs  (division, then scale)
@@ -23,6 +23,10 @@
 // the index the serial first-match scan selects. All comparisons are on
 // identical f32 values, so no summation-order freedom exists anywhere.
 //
+// A NaN choice ranks as -inf, and a picked expert is marked NaN so the scan
+// skips it, so a row of NaN choices still picks TOPK distinct experts, lowest
+// index first. Choices above -1e30 pick as the retired kernel did.
+//
 // Deterministic and CUDA-graph safe: fixed reduction order, no allocation,
 // no host readback; grid is (b) with everything else read from device
 // tensors.
@@ -32,12 +36,12 @@
 
 #include <cuda.h>
 #include <cuda_bf16.h>
+#include <math_constants.h>
 
 namespace {
 
 constexpr int kThreads = 256;
 constexpr int kWarps = kThreads / WARP_SIZE;
-constexpr float kNeg = -1.0e30f;
 
 __global__ void router_topk_kernel(const float* __restrict__ s,
                                    const float* __restrict__ bias,
@@ -59,17 +63,21 @@ __global__ void router_topk_kernel(const float* __restrict__ s,
   for (int e = tid; e < num_experts; e += kThreads) {
     const float sig = 1.0f / (1.0f + expf(0.0f - srow[e]));
     scores[e] = sig;
-    biased[e] = sig + bias[e];
+    const float choice = sig + bias[e];
+    biased[e] = isnan(choice) ? -CUDART_INF_F : choice;
   }
   __syncthreads();
 
   float den = 0.0f;  // only thread 0's copy accumulates
   for (int t = 0; t < topk; ++t) {
-    float best = kNeg;
-    int bi = 0;
+    // Start from padding (index num_experts), which every unpicked expert
+    // beats, -inf included; picked experts hold NaN and never compare true.
+    float best = -CUDART_INF_F;
+    int bi = num_experts;
     for (int e = tid; e < num_experts; e += kThreads) {
-      if (best < biased[e]) {
-        best = biased[e];
+      const float v = biased[e];
+      if (best < v || (v == best && e < bi)) {
+        best = v;
         bi = e;
       }
     }
@@ -97,7 +105,7 @@ __global__ void router_topk_kernel(const float* __restrict__ s,
       }
       idx[(size_t)bb * topk + t] = bi;
       wts[(size_t)bb * topk + t] = scores[bi];
-      biased[bi] = kNeg;
+      biased[bi] = CUDART_NAN_F;
       den += scores[bi];
     }
     // The winner's knock-out (and red_* reuse) must land before the next scan.
