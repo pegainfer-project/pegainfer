@@ -146,23 +146,8 @@ impl BatchDecodeGraphState {
         } else {
             (&right[0], &mut left[lo])
         };
-        anyhow::ensure!(
-            src.layers.len() == dst.layers.len(),
-            "TP slot compaction layer count mismatch: {} vs {}",
-            src.layers.len(),
-            dst.layers.len()
-        );
-        for (src_layer, dst_layer) in src.layers.iter().zip(dst.layers.iter_mut()) {
-            ctx.stream
-                .memcpy_dtod(&src_layer.state, &mut dst_layer.state)
-                .map_err(|e| anyhow::anyhow!("move recurrent state slot {from} -> {to}: {e}"))?;
-            ctx.stream
-                .memcpy_dtod(&src_layer.conv_state.data, &mut dst_layer.conv_state.data)
-                .map_err(|e| anyhow::anyhow!("move conv state slot {from} -> {to}: {e}"))?;
-        }
-        let seq_len = src.seq_len;
-        let dst = &mut self.slot_states[to];
-        dst.seq_len = seq_len;
+        dst.copy_from(ctx, src)
+            .map_err(|e| anyhow::anyhow!("move recurrent state slot {from} -> {to}: {e}"))?;
         Ok(())
     }
 }

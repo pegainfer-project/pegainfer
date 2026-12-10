@@ -5,7 +5,7 @@
 //! and recurrent state.
 
 use anyhow::Result;
-use cudarc::driver::CudaSlice;
+use cudarc::driver::DevicePtrMut;
 use pegainfer_core::tensor::DeviceContext;
 use pegainfer_core::tensor::HiddenStates;
 use pegainfer_kernels::ops::Qwen35GdnAot;
@@ -76,7 +76,7 @@ impl FlashInferGdnChunkResources {
         &mut self,
         ctx: &DeviceContext,
         backend: &Qwen35GdnAot,
-        state: &mut CudaSlice<f32>,
+        state: &mut impl DevicePtrMut<f32>,
     ) -> Result<()> {
         backend.launch_in_place(
             ctx,

@@ -61,17 +61,27 @@ fn assert_recurrent_continuation(
     assert_eq!(unchunked.seq_len, 128);
     assert_eq!(chunked.seq_len, 128);
     assert_eq!(
-        unchunked.layers.len(),
-        chunked.layers.len(),
-        "linear recurrent layer count mismatch"
+        unchunked.layout(),
+        chunked.layout(),
+        "linear recurrent layout mismatch"
     );
 
     let ctx = model.device_ctx();
-    for (layer, (expected, actual)) in unchunked.layers.iter().zip(&chunked.layers).enumerate() {
-        let expected_state = ctx.stream.clone_dtoh(&expected.state)?;
-        let actual_state = ctx.stream.clone_dtoh(&actual.state)?;
-        let expected_conv = expected.conv_state.to_host(ctx)?;
-        let actual_conv = actual.conv_state.to_host(ctx)?;
+    for layer in 0..unchunked.layout().num_linear_layers {
+        let expected_state = ctx.stream.clone_dtoh(&unchunked.layer_state_view(layer))?;
+        let actual_state = ctx.stream.clone_dtoh(&chunked.layer_state_view(layer))?;
+        let expected_conv: Vec<f32> = ctx
+            .stream
+            .clone_dtoh(&unchunked.layer_conv_view(layer))?
+            .into_iter()
+            .map(half::bf16::to_f32)
+            .collect();
+        let actual_conv: Vec<f32> = ctx
+            .stream
+            .clone_dtoh(&chunked.layer_conv_view(layer))?
+            .into_iter()
+            .map(half::bf16::to_f32)
+            .collect();
         ctx.sync()?;
 
         assert_distribution_close(

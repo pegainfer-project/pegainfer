@@ -161,7 +161,7 @@ impl Qwen35GdnAot {
         v: &HiddenStates,
         alpha: &CudaSlice<f32>,
         beta: &CudaSlice<f32>,
-        state: &mut CudaSlice<f32>,
+        state: &mut impl DevicePtrMut<f32>,
         output: &mut HiddenStates,
         launch_workspace: &mut Qwen35GdnWorkspace,
     ) -> Result<()> {
@@ -185,7 +185,7 @@ impl Qwen35GdnAot {
                 output.data.context(),
                 alpha.context(),
                 beta.context(),
-                state.context(),
+                state.stream().context(),
                 launch_workspace.workspace.context(),
                 launch_workspace.cu_seqlens.context(),
             ]

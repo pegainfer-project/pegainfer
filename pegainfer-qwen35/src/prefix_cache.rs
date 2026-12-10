@@ -19,6 +19,7 @@ use pegainfer_kv_store::RequestKv;
 use crate::config::Config35;
 use crate::config::LocalGeometry;
 use crate::recurrent_state::RecurrentState;
+use crate::recurrent_state::RecurrentStateLayout;
 
 /// Token interval at which a complete recurrent/conv snapshot may be cached.
 pub(crate) const SNAPSHOT_STRIDE_TOKENS: usize = 256;
@@ -398,19 +399,15 @@ impl SnapshotReservation {
     }
 }
 
-/// Pinned-host backing for recurrent/conv snapshots.
+/// Pinned-host backing for recurrent/conv snapshots, matching
+/// [`RecurrentStateLayout`] so spill and restore are single contiguous transfers.
 pub(crate) struct HostSnapshotSlab {
-    state: PinnedHostSlice<f32>,
-    conv: PinnedHostSlice<half::bf16>,
+    data: PinnedHostSlice<u8>,
     copy_stream: Arc<CudaStream>,
     source_ready: CudaEvent,
     spill_events: Vec<CudaEvent>,
     slots: usize,
-    layers: usize,
-    state_per_layer: usize,
-    conv_per_layer: usize,
-    state_per_slot: usize,
-    conv_per_slot: usize,
+    layout: RecurrentStateLayout,
 }
 
 impl HostSnapshotSlab {
@@ -421,17 +418,12 @@ impl HostSnapshotSlab {
         slots: usize,
     ) -> Result<Self> {
         anyhow::ensure!(slots > 0, "host snapshot slab needs at least one slot");
-        let layers = config.num_hidden_layers - config.num_full_attention_layers();
-        let state_per_layer = geometry.local_linear_num_value_heads()
-            * config.linear_key_head_dim
-            * config.linear_value_head_dim;
-        let conv_per_layer = geometry.local_linear_qkv_dim() * (config.linear_conv_kernel_dim - 1);
-        let state_per_slot = layers * state_per_layer;
-        let conv_per_slot = layers * conv_per_layer;
-        let state = unsafe { ctx.ctx.alloc_pinned::<f32>(slots * state_per_slot) }
-            .map_err(|e| anyhow::anyhow!("allocate pinned recurrent slab: {e}"))?;
-        let conv = unsafe { ctx.ctx.alloc_pinned::<half::bf16>(slots * conv_per_slot) }
-            .map_err(|e| anyhow::anyhow!("allocate pinned conv slab: {e}"))?;
+        let layout = RecurrentStateLayout::new(config, geometry);
+        let total_bytes = slots
+            .checked_mul(layout.total_bytes)
+            .ok_or_else(|| anyhow::anyhow!("pinned host snapshot slab byte count overflow"))?;
+        let data = unsafe { ctx.ctx.alloc_pinned::<u8>(total_bytes) }
+            .map_err(|e| anyhow::anyhow!("allocate pinned recurrent snapshot slab: {e}"))?;
         let copy_stream = ctx
             .ctx
             .new_stream()
@@ -448,24 +440,19 @@ impl HostSnapshotSlab {
             })
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
-            state,
-            conv,
+            data,
             copy_stream,
             source_ready,
             spill_events,
             slots,
-            layers,
-            state_per_layer,
-            conv_per_layer,
-            state_per_slot,
-            conv_per_slot,
+            layout,
         })
     }
 
-    /// Enqueue D2H on the copy stream. The source event orders it after the
-    /// compute that produced `src`; the next save into the reused GPU slot
-    /// waits on the spill event. This is synchronization, not a throughput
-    /// overlap claim.
+    /// Enqueue a single contiguous D2H transfer on the copy stream. The source
+    /// event orders it after the compute that produced `src`; the next save
+    /// into the reused GPU slot waits on the spill event. This is
+    /// synchronization, not a throughput overlap claim.
     pub(crate) fn spill_from(
         &mut self,
         ctx: &DeviceContext,
@@ -474,33 +461,26 @@ impl HostSnapshotSlab {
     ) -> Result<()> {
         anyhow::ensure!(slot < self.slots, "host snapshot slot {slot} out of range");
         anyhow::ensure!(
-            src.layers.len() == self.layers,
-            "host snapshot layer mismatch: src={}, expected={}",
-            src.layers.len(),
-            self.layers
+            src.layout() == self.layout,
+            "host snapshot layout mismatch: src={:?}, expected={:?}",
+            src.layout(),
+            self.layout
         );
-        let state = self.state.as_mut_slice()?;
-        let conv = self.conv.as_mut_slice()?;
-        let state_base = slot * self.state_per_slot;
-        let conv_base = slot * self.conv_per_slot;
+        let data = self.data.as_mut_slice()?;
+        let base = slot * self.layout.total_bytes;
         self.source_ready.record(&ctx.stream)?;
         self.copy_stream.wait(&self.source_ready)?;
-        for layer in 0..self.layers {
-            let state_at = state_base + layer * self.state_per_layer;
-            self.copy_stream.memcpy_dtoh(
-                &src.layers[layer].state,
-                &mut state[state_at..state_at + self.state_per_layer],
-            )?;
-            let conv_at = conv_base + layer * self.conv_per_layer;
-            self.copy_stream.memcpy_dtoh(
-                &src.layers[layer].conv_state.data,
-                &mut conv[conv_at..conv_at + self.conv_per_layer],
-            )?;
-        }
+        self.copy_stream.memcpy_dtoh(
+            src.as_bytes(),
+            &mut data[base..base + self.layout.total_bytes],
+        )?;
         self.spill_events[slot].record(&self.copy_stream)?;
         Ok(())
     }
 
+    /// Enqueue a single contiguous H2D transfer from pinned host memory into
+    /// `dst`. Copies only the raw slab bytes; callers remain responsible for
+    /// restoring `dst.seq_len`.
     pub(crate) fn restore_into(
         &self,
         ctx: &DeviceContext,
@@ -509,28 +489,18 @@ impl HostSnapshotSlab {
     ) -> Result<()> {
         anyhow::ensure!(slot < self.slots, "host snapshot slot {slot} out of range");
         anyhow::ensure!(
-            dst.layers.len() == self.layers,
-            "host snapshot layer mismatch: dst={}, expected={}",
-            dst.layers.len(),
-            self.layers
+            dst.layout() == self.layout,
+            "host snapshot layout mismatch: dst={:?}, expected={:?}",
+            dst.layout(),
+            self.layout
         );
-        let state = self.state.as_slice()?;
-        let conv = self.conv.as_slice()?;
+        let data = self.data.as_slice()?;
+        let base = slot * self.layout.total_bytes;
         ctx.stream.wait(&self.spill_events[slot])?;
-        let state_base = slot * self.state_per_slot;
-        let conv_base = slot * self.conv_per_slot;
-        for layer in 0..self.layers {
-            let state_at = state_base + layer * self.state_per_layer;
-            ctx.stream.memcpy_htod(
-                &state[state_at..state_at + self.state_per_layer],
-                &mut dst.layers[layer].state,
-            )?;
-            let conv_at = conv_base + layer * self.conv_per_layer;
-            ctx.stream.memcpy_htod(
-                &conv[conv_at..conv_at + self.conv_per_layer],
-                &mut dst.layers[layer].conv_state.data,
-            )?;
-        }
+        ctx.stream.memcpy_htod(
+            &data[base..base + self.layout.total_bytes],
+            dst.as_bytes_mut(),
+        )?;
         Ok(())
     }
 
@@ -1306,14 +1276,11 @@ mod tests {
             let host_conv: Vec<half::bf16> = (0..conv_len)
                 .map(|i| half::bf16::from_f32((layer * 100 + i) as f32 * 0.25 - 3.0))
                 .collect();
-            ctx.stream
-                .memcpy_htod(&host_state, &mut store.slots[0].layers[layer].state)
+            store.slots[0]
+                .with_layer_state_mut(layer, |state| ctx.stream.memcpy_htod(&host_state, state))
                 .expect("fill recurrent");
-            ctx.stream
-                .memcpy_htod(
-                    &host_conv,
-                    &mut store.slots[0].layers[layer].conv_state.data,
-                )
+            store.slots[0]
+                .with_layer_conv_mut(layer, |conv| ctx.stream.memcpy_htod(&host_conv, conv))
                 .expect("fill conv");
         }
 
@@ -1332,14 +1299,14 @@ mod tests {
                 .collect();
             assert_eq!(
                 ctx.stream
-                    .clone_dtoh(&restored.layers[layer].state)
+                    .clone_dtoh(&restored.layer_state_view(layer))
                     .expect("read recurrent"),
                 expected_state,
                 "recurrent layer {layer}"
             );
             assert_eq!(
                 ctx.stream
-                    .clone_dtoh(&restored.layers[layer].conv_state.data)
+                    .clone_dtoh(&restored.layer_conv_view(layer))
                     .expect("read conv"),
                 expected_conv,
                 "conv layer {layer}"

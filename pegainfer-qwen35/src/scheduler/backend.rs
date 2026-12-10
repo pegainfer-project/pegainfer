@@ -620,31 +620,17 @@ impl SingleGpuBackend {
         };
         debug_assert_eq!(src_slot, compaction.moved_from);
 
-        let ctx = self.model.device_ctx();
-        let src = &self.graph_state.slot_states[compaction.moved_from];
-        for layer_idx in 0..src.layers.len() {
-            let (src_part, dst_part) = if compaction.moved_to < compaction.moved_from {
-                let (left, right) = self
-                    .graph_state
-                    .slot_states
-                    .split_at_mut(compaction.moved_from);
-                (
-                    &right[0].layers[layer_idx],
-                    &mut left[compaction.moved_to].layers[layer_idx],
-                )
-            } else {
-                unreachable!("idx < active.len() <= last");
-            };
-
-            ctx.stream
-                .memcpy_dtod(&src_part.state, &mut dst_part.state)
-                .expect("compact slot state copy failed");
-            ctx.stream
-                .memcpy_dtod(&src_part.conv_state.data, &mut dst_part.conv_state.data)
-                .expect("compact slot conv_state copy failed");
-        }
-        self.graph_state.slot_states[compaction.moved_to].seq_len =
-            self.graph_state.slot_states[compaction.moved_from].seq_len;
+        assert!(
+            compaction.moved_to < compaction.moved_from,
+            "idx < active.len() <= last"
+        );
+        self.graph_state
+            .move_slot_within(
+                self.model.device_ctx(),
+                compaction.moved_from,
+                compaction.moved_to,
+            )
+            .expect("compact slot state copy failed");
 
         match &mut active[compaction.moved_to].backend_state {
             ActiveBackendState::Single { graph_slot_idx, .. } => {

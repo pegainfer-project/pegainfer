@@ -1055,7 +1055,7 @@ pub fn conv1d_prefill_batch_into(
     ctx: &DeviceContext,
     x_seq: &HiddenStates,
     conv_weight: &DeviceVec,
-    conv_state: &mut DeviceVec,
+    conv_state: &mut impl DevicePtrMut<bf16>,
     out_seq: &mut HiddenStates,
     kernel_size: usize,
 ) {
@@ -1063,11 +1063,11 @@ pub fn conv1d_prefill_batch_into(
     assert_eq!(out_seq.hidden_dim, num_channels);
     assert_eq!(out_seq.seq_len, x_seq.seq_len);
     assert_eq!(conv_weight.len, num_channels * kernel_size);
-    assert_eq!(conv_state.len, num_channels * (kernel_size - 1));
+    assert_eq!(conv_state.len(), num_channels * (kernel_size - 1));
 
     let (x_ptr, _gx) = x_seq.data.device_ptr(&ctx.stream);
     let (w_ptr, _gw) = conv_weight.data.device_ptr(&ctx.stream);
-    let (s_ptr, _gs) = conv_state.data.device_ptr_mut(&ctx.stream);
+    let (s_ptr, _gs) = conv_state.device_ptr_mut(&ctx.stream);
     let (o_ptr, _go) = out_seq.data.device_ptr_mut(&ctx.stream);
 
     unsafe {
@@ -1337,7 +1337,7 @@ fn gated_delta_rule_prefill_chunk_state_stage_into(
     w: &HiddenStates,
     u: &HiddenStates,
     g_cumsum: &CudaSlice<f32>,
-    state: &mut CudaSlice<f32>,
+    state: &mut impl DevicePtrMut<f32>,
     chunk_state: &mut CudaSlice<f32>,
     v_new: &mut HiddenStates,
     num_value_heads: usize,
@@ -1441,7 +1441,7 @@ pub fn gated_delta_rule_prefill_chunkwise_into(
     a_proj: &HiddenStates,
     dt_bias: &DeviceVec,
     a_log: &CudaSlice<f32>,
-    state: &mut CudaSlice<f32>,
+    state: &mut impl DevicePtrMut<f32>,
     scratch: &mut GdrChunkwiseScratch35,
     output: &mut HiddenStates,
     num_key_heads: usize,
@@ -1449,6 +1449,7 @@ pub fn gated_delta_rule_prefill_chunkwise_into(
     key_dim: usize,
     val_dim: usize,
 ) -> Result<()> {
+    assert_eq!(state.len(), num_value_heads * key_dim * val_dim);
     assert_eq!(scratch.q_expanded.seq_len, qkv.seq_len);
     assert_eq!(scratch.k_expanded.seq_len, qkv.seq_len);
     assert_eq!(scratch.v_raw.seq_len, qkv.seq_len);

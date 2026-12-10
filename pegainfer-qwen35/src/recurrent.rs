@@ -212,7 +212,7 @@ mod tests {
             &ctx,
             &x_all,
             &conv_weight,
-            &mut state_all,
+            &mut state_all.data,
             &mut out_all,
             kernel_size,
         );
@@ -230,7 +230,7 @@ mod tests {
             &ctx,
             &x_prefix,
             &conv_weight,
-            &mut state_split,
+            &mut state_split.data,
             &mut out_prefix,
             kernel_size,
         );
@@ -248,7 +248,7 @@ mod tests {
                 &ctx,
                 &x_step,
                 &conv_weight,
-                &mut state_split,
+                &mut state_split.data,
                 &mut out_step,
                 kernel_size,
             );
@@ -282,7 +282,7 @@ mod tests {
             &ctx,
             &x_before_last,
             &conv_weight,
-            &mut state_last,
+            &mut state_last.data,
             &mut scratch_before_last,
             kernel_size,
         );
@@ -291,7 +291,7 @@ mod tests {
             &ctx,
             &x_last,
             &conv_weight,
-            &mut state_last,
+            &mut state_last.data,
             &mut out_last,
             kernel_size,
         );
