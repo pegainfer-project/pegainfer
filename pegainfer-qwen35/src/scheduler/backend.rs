@@ -266,10 +266,9 @@ impl SingleGpuBackend {
         host_slot_count: usize,
     ) -> Result<Self> {
         anyhow::ensure!(max_batch > 0, "Qwen3.5 max_batch must be > 0");
-        let manager =
-            KvCacheManager::from_buffer(model.kv_buffer().clone(), model.kv_buffer().num_blocks())?;
         let kv_cache = Qwen35PrefixCache::new_with_host(
-            manager,
+            model.kv_buffer().clone(),
+            model.kv_buffer().num_blocks(),
             model.prefix_snapshot_slots(),
             host_slot_count,
         )?;

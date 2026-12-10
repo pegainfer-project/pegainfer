@@ -117,7 +117,7 @@ pub use crate::pool::Denied;
 pub use crate::pool::KvBlockGuard;
 pub use crate::pool::LoadReservation;
 pub use crate::pool::PAD_TOKEN_ID;
-pub(crate) use crate::pool::PrefixProbe;
+pub use crate::pool::PrefixProbe;
 pub use crate::pool::RequestKv;
 pub use crate::pool::lifetime_blocks;
 pub use crate::pool::resolved_page_ids;

@@ -22,9 +22,8 @@ use std::time::Instant;
 use anyhow::Result;
 use pegainfer_frontend::engine::PrefixCacheCounters;
 use pegainfer_frontend::sampler::SamplingParams;
-use pegainfer_kv_cache::KvCacheManager;
 use pegainfer_kv_cache::KvView;
-use pegainfer_kv_cache::RequestKv;
+use pegainfer_kv_store::RequestKv;
 
 use crate::batch_decode::DecodeGraphUse;
 use crate::batch_decode_graph::BATCH_BUCKETS;
@@ -824,7 +823,8 @@ impl Qwen35TpExecutor {
             "TP snapshot slot counts differ"
         );
         let kv_cache = Qwen35PrefixCache::new_with_host(
-            KvCacheManager::from_buffer(first.kv_buffer().clone(), min_capacity_pages)?,
+            first.kv_buffer().clone(),
+            min_capacity_pages,
             snapshot_slots,
             host_slot_count,
         )?;
