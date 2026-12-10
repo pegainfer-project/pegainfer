@@ -56,8 +56,16 @@ pub(crate) struct PrefixCacheStats {
     pub(crate) inserts: u64,
     /// Published snapshots replaced by LRU insertion.
     pub(crate) evictions: u64,
+    /// Prompt tokens that reached an enabled prefix-cache lookup.
+    pub(crate) queries: u64,
+    /// Prompt tokens looked up while the host tier is enabled; zero when it is disabled.
+    pub(crate) host_queries: u64,
     /// Of `joint_hit_tokens`, tokens restored from the pinned host tier.
     pub(crate) host_hits: u64,
+    /// GPU -> host copies completed for a reused snapshot slot.
+    pub(crate) spills: u64,
+    /// Published host snapshots replaced by a new spill.
+    pub(crate) host_evictions: u64,
 }
 
 /// Which backing tier holds one published snapshot.
@@ -116,6 +124,7 @@ pub(crate) struct SnapshotSpill {
 pub(crate) struct SnapshotReservePlan {
     reservation: SnapshotReservation,
     spill: Option<SnapshotSpill>,
+    evicted_host: bool,
 }
 
 impl SnapshotReservePlan {
@@ -125,6 +134,10 @@ impl SnapshotReservePlan {
 
     pub(crate) fn spill(&self) -> Option<SnapshotSpill> {
         self.spill.clone()
+    }
+
+    pub(crate) fn evicted_host(&self) -> bool {
+        self.evicted_host
     }
 }
 
@@ -152,12 +165,26 @@ impl SnapshotCache {
         }
     }
 
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
     fn capacity(&self) -> usize {
         self.gpu_slot_count
+    }
+
+    fn host_capacity(&self) -> usize {
+        self.host_slot_count
+    }
+
+    fn gpu_len(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.tier == SnapshotTier::Gpu)
+            .count()
+    }
+
+    fn host_len(&self) -> usize {
+        self.entries
+            .values()
+            .filter(|entry| entry.tier == SnapshotTier::Host)
+            .count()
     }
 
     fn tick(&mut self) -> u64 {
@@ -247,13 +274,14 @@ impl SnapshotCache {
                     replaced: false,
                 },
                 spill: None,
+                evicted_host: false,
             });
         }
         let (victim_key, victim_slot, victim_hashes) =
             self.take_unpinned_victim(SnapshotTier::Gpu)?;
         if self.host_slot_count > 0 {
             self.drop_dead_unpinned(SnapshotTier::Host, is_live);
-            let (host_slot, replaced) = if let Some(slot) = self.free_host_slots.pop() {
+            let (host_slot, evicted_host) = if let Some(slot) = self.free_host_slots.pop() {
                 (slot, false)
             } else if let Some((_, slot, _)) = self.take_unpinned_victim(SnapshotTier::Host) {
                 (slot, true)
@@ -266,7 +294,7 @@ impl SnapshotCache {
                     key,
                     recurrent_slot: victim_slot,
                     prefix_hashes,
-                    replaced,
+                    replaced: evicted_host,
                 },
                 spill: Some(SnapshotSpill {
                     victim_key,
@@ -274,6 +302,7 @@ impl SnapshotCache {
                     host_slot,
                     prefix_hashes: victim_hashes,
                 }),
+                evicted_host,
             });
         }
         Some(SnapshotReservePlan {
@@ -284,6 +313,7 @@ impl SnapshotCache {
                 replaced: true,
             },
             spill: None,
+            evicted_host: false,
         })
     }
 
@@ -677,9 +707,17 @@ impl Qwen35PrefixCache {
         self.snapshots.capacity()
     }
 
-    /// Number of snapshot slots that currently have a published key.
+    /// Number of GPU snapshot slots that currently have a published key.
     pub(crate) fn snapshot_occupancy(&self) -> usize {
-        self.snapshots.len()
+        self.snapshots.gpu_len()
+    }
+
+    pub(crate) fn snapshot_host_slots(&self) -> usize {
+        self.snapshots.host_capacity()
+    }
+
+    pub(crate) fn snapshot_host_occupancy(&self) -> usize {
+        self.snapshots.host_len()
     }
 
     /// Return a point-in-time copy of cumulative cache metrics.
@@ -739,6 +777,10 @@ impl Qwen35PrefixCache {
                 .new_request(prompt_tokens.to_vec(), max_output_tokens, lora_name);
         if !self.enabled() || !allow_match {
             return Ok((request, None));
+        }
+        self.stats.queries += prompt_tokens.len() as u64;
+        if self.snapshots.host_capacity() > 0 {
+            self.stats.host_queries += prompt_tokens.len() as u64;
         }
 
         let probe = self
@@ -913,6 +955,12 @@ impl Qwen35PrefixCache {
     }
 
     pub(crate) fn commit_reserve_snapshot(&mut self, plan: &SnapshotReservePlan) {
+        if plan.spill().is_some() {
+            self.stats.spills += 1;
+        }
+        if plan.evicted_host() {
+            self.stats.host_evictions += 1;
+        }
         self.snapshots.commit_plan(plan);
     }
 
@@ -1133,6 +1181,35 @@ mod tests {
             state.lookup(key(2)).expect("new entry").tier(),
             SnapshotTier::Gpu
         );
+    }
+
+    #[test]
+    fn occupancy_counts_gpu_entries_only_after_a_spill() {
+        let mut state = SnapshotCache::new(1, 1);
+        for tag in [1, 2] {
+            let plan = state
+                .reserve(key(tag), hashes(tag), &live)
+                .expect("reserve");
+            state.commit_plan(&plan);
+            state.publish(plan.reservation());
+        }
+        assert_eq!(state.gpu_len(), 1);
+        assert_eq!(state.host_len(), 1);
+    }
+
+    #[test]
+    fn host_victim_is_counted_as_an_eviction() {
+        let mut state = SnapshotCache::new(1, 1);
+        for tag in [1, 2] {
+            let plan = state
+                .reserve(key(tag), hashes(tag), &live)
+                .expect("reserve");
+            state.commit_plan(&plan);
+            state.publish(plan.reservation());
+        }
+        let plan = state.reserve(key(3), hashes(3), &live).expect("host spill");
+        assert!(plan.evicted_host());
+        assert!(plan.reservation().was_replacement());
     }
 
     #[test]
