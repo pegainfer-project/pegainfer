@@ -1071,26 +1071,26 @@ mod tests {
 
     #[test]
     fn partial_bucket_selects_eager_and_full_bucket_selects_graph() {
-        let (_, arena) = super::super::decode_batch_bucket(3).expect("bs3 bucket");
-        assert_eq!(arena, 4);
+        let (_, arena) = super::super::decode_batch_bucket(9).expect("bs9 bucket");
+        assert_eq!(arena, 16);
         assert_eq!(
-            select_decode_execution_mode(true, false, 3, arena),
+            select_decode_execution_mode(true, false, 9, arena),
             DecodeExecutionMode::Eager
         );
         assert_eq!(
-            select_decode_execution_mode(true, false, 4, arena),
+            select_decode_execution_mode(true, false, 16, arena),
             DecodeExecutionMode::GraphSynchronized
         );
         assert_eq!(
-            select_decode_execution_mode(true, true, 3, arena),
+            select_decode_execution_mode(true, true, 9, arena),
             DecodeExecutionMode::Eager
         );
         assert_eq!(
-            select_decode_execution_mode(true, true, 4, arena),
+            select_decode_execution_mode(true, true, 16, arena),
             DecodeExecutionMode::GraphUnsynchronized
         );
         assert_eq!(
-            select_decode_execution_mode(false, false, 4, arena),
+            select_decode_execution_mode(false, false, 16, arena),
             DecodeExecutionMode::Eager
         );
     }
