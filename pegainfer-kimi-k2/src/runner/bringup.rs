@@ -46,6 +46,7 @@ use crate::runner::executor::Tp8Dp1ForwardExecutor;
 use crate::runner::load_balancer::DpLoadBalancer;
 use crate::runner::moe_deepep::DEEPEP_MARLIN_BLOCK;
 use crate::runner::moe_deepep::DEEPEP_MAX_DISPATCH_TOKENS;
+use crate::runner::moe_deepep::DEEPEP_PREFILL_MAX_RECV_TOKENS;
 use crate::runner::moe_deepep::deepep_prefill_expanded_capacity;
 use crate::runner::scheduler::KimiK2Scheduler;
 use crate::runner::scheduler::dp::DpCoordinator;
@@ -159,7 +160,7 @@ fn kimi_prefill_peak_bytes(dims: &KimiLocalDims, is_deepep: bool) -> Result<usiz
 
     if is_deepep {
         let (recv_capacity, expanded_capacity) =
-            deepep_prefill_expanded_capacity(DEEPEP_MAX_DISPATCH_TOKENS)?;
+            deepep_prefill_expanded_capacity(DEEPEP_PREFILL_MAX_RECV_TOKENS)?;
         peak += expanded_capacity * hidden * bf16;
         peak += expanded_capacity * f32_bytes;
         peak += recv_capacity * (KIMI_K2_TOPK + 2) * f32_bytes;
