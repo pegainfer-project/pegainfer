@@ -246,17 +246,7 @@ impl SingleGpuBackend {
     }
 
     pub(super) fn prefix_cache_counters(&self) -> Option<PrefixCacheCounters> {
-        if !self.kv_cache.enabled() {
-            return None;
-        }
-        let stats = self.kv_cache.stats();
-        Some(PrefixCacheCounters {
-            queries: stats.queries,
-            hits: stats.joint_hit_tokens,
-            host_queries: stats.host_queries,
-            host_hits: stats.host_hits,
-            ..PrefixCacheCounters::default()
-        })
+        self.kv_cache.prefix_cache_counters()
     }
 
     pub(super) fn new(
