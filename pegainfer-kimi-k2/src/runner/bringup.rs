@@ -354,6 +354,7 @@ fn start_engine_tp8_dp1(
                 block_size: KIMI_KV_PAGE_SIZE,
             }),
             servable_len: Some(KIMI_MAX_REQUEST_TOKENS as u32),
+            max_num_seqs: None,
         },
         lora: None,
     })
@@ -402,6 +403,7 @@ fn start_engine_tp1_dp8(
                 block_size: KIMI_KV_PAGE_SIZE,
             }),
             servable_len: Some(KIMI_MAX_REQUEST_TOKENS as u32),
+            max_num_seqs: None,
         },
         lora: None,
     })
