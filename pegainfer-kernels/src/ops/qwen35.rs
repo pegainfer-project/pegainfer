@@ -1084,12 +1084,15 @@ pub fn conv1d_prefill_batch_into(
     }
 }
 
-/// Scratch buffers for one chunk-wise GDR prefill call.
+/// Scratch buffers for chunk-wise GDR prefill.
 ///
 /// The chunk-wise path is a multi-stage pipeline rather than one opaque kernel
-/// launch, so its intermediates are explicit and pre-allocated: one scratch per
-/// pass length, batch size 1, forward only, chunk size 64.
+/// launch, so its intermediates are explicit and pre-allocated up to
+/// `max_seq_len` tokens (batch size 1, forward only, chunk size 64). Call
+/// [`Self::set_seq_len`] before each pass to reshape the logical token extent
+/// in place without reallocating device memory.
 pub struct GdrChunkwiseScratch35 {
+    max_seq_len: usize,
     /// Chunk-local cumulative gate, fp32: [seq_len, num_value_heads]
     g_cumsum: CudaSlice<f32>,
     /// Beta values, fp32: [seq_len, num_value_heads]
@@ -1128,6 +1131,7 @@ impl GdrChunkwiseScratch35 {
         value_dim: usize,
         seq_len: usize,
     ) -> Result<Self> {
+        anyhow::ensure!(seq_len > 0, "GdrChunkwiseScratch35 requires seq_len > 0");
         let kv_hidden_dim = num_value_heads * key_dim;
         let vv_hidden_dim = num_value_heads * value_dim;
         let num_chunks = seq_len.div_ceil(Self::CHUNK_SIZE);
@@ -1154,6 +1158,7 @@ impl GdrChunkwiseScratch35 {
             .map_err(|e| anyhow::anyhow!("Alloc chunk_state failed: {}", e))?;
 
         Ok(Self {
+            max_seq_len: seq_len,
             g_cumsum,
             beta,
             q_expanded: HiddenStates::zeros(ctx, kv_hidden_dim, seq_len)?,
@@ -1166,6 +1171,28 @@ impl GdrChunkwiseScratch35 {
             v_new: HiddenStates::zeros(ctx, vv_hidden_dim, seq_len)?,
             chunk_state,
         })
+    }
+
+    /// Reshape the logical token extent of this scratch for a chunk of `seq_len`
+    /// tokens without reallocating device buffers.
+    ///
+    /// `a_inv` is zero-initialized at allocation and `solve_tril` only writes
+    /// the lower-triangular 16x16 blocks of each 64-token tile (`row % 64` is
+    /// independent of `seq_len`), so the strictly upper-triangular blocks remain
+    /// zero across reused passes of any length up to `max_seq_len`.
+    pub fn set_seq_len(&mut self, seq_len: usize) -> Result<()> {
+        anyhow::ensure!(
+            seq_len > 0 && seq_len <= self.max_seq_len,
+            "GDR scratch seq_len {seq_len} out of range 1..={}",
+            self.max_seq_len
+        );
+        self.q_expanded.seq_len = seq_len;
+        self.k_expanded.seq_len = seq_len;
+        self.v_raw.seq_len = seq_len;
+        self.w.seq_len = seq_len;
+        self.u.seq_len = seq_len;
+        self.v_new.seq_len = seq_len;
+        Ok(())
     }
 
     pub fn num_chunks(seq_len: usize) -> usize {
@@ -1431,8 +1458,9 @@ fn gated_delta_rule_prefill_chunk_o_stage_into(
 /// state and updated in place. The head dims must be the baked-in ones
 /// ([`GDN_AOT_KEY_HEAD_DIM`], [`GDN_AOT_VALUE_HEAD_DIM`]); head counts are runtime
 /// arguments, and a key head serves the contiguous group of value heads
-/// `num_value_heads / num_key_heads` wide. The scratch must have been sized for
-/// exactly `qkv.seq_len` tokens.
+/// `num_value_heads / num_key_heads` wide. The scratch must have backing
+/// capacity for at least `qkv.seq_len` tokens and have its logical extent set
+/// to `qkv.seq_len` via [`GdrChunkwiseScratch35::set_seq_len`].
 #[allow(clippy::too_many_arguments)]
 pub fn gated_delta_rule_prefill_chunkwise_into(
     ctx: &DeviceContext,
@@ -1462,17 +1490,27 @@ pub fn gated_delta_rule_prefill_chunkwise_into(
     assert_eq!(scratch.w.hidden_dim, num_value_heads * key_dim);
     assert_eq!(scratch.u.hidden_dim, num_value_heads * val_dim);
     assert_eq!(scratch.v_new.hidden_dim, num_value_heads * val_dim);
+    scratch
+        .q_expanded
+        .checked_extent("GDR scratch q_expanded")?;
+    scratch
+        .k_expanded
+        .checked_extent("GDR scratch k_expanded")?;
+    scratch.v_raw.checked_extent("GDR scratch v_raw")?;
+    scratch.w.checked_extent("GDR scratch w")?;
+    scratch.u.checked_extent("GDR scratch u")?;
+    scratch.v_new.checked_extent("GDR scratch v_new")?;
 
     let expected_gate_len = qkv.seq_len * num_value_heads;
     let expected_chunk_a_len = qkv.seq_len * num_value_heads * GdrChunkwiseScratch35::CHUNK_SIZE;
     let expected_chunk_ai_len = expected_chunk_a_len;
     let expected_chunk_state_len =
         GdrChunkwiseScratch35::num_chunks(qkv.seq_len) * num_value_heads * val_dim * key_dim;
-    assert_eq!(scratch.g_cumsum.len(), expected_gate_len);
-    assert_eq!(scratch.beta.len(), expected_gate_len);
-    assert_eq!(scratch.a_tril.len(), expected_chunk_a_len);
-    assert_eq!(scratch.a_inv.len(), expected_chunk_ai_len);
-    assert_eq!(scratch.chunk_state.len(), expected_chunk_state_len);
+    assert!(scratch.g_cumsum.len() >= expected_gate_len);
+    assert!(scratch.beta.len() >= expected_gate_len);
+    assert!(scratch.a_tril.len() >= expected_chunk_a_len);
+    assert!(scratch.a_inv.len() >= expected_chunk_ai_len);
+    assert!(scratch.chunk_state.len() >= expected_chunk_state_len);
 
     gated_delta_rule_prefill_chunk_prepare_into(
         ctx,

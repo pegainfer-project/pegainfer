@@ -128,6 +128,17 @@ fn run_prefill_case(
     tokens: &[u32],
     split_at: Option<usize>,
 ) -> Result<(RequestKv, RecurrentState, Vec<f32>)> {
+    let mut workspace = model.create_prefill_workspace(tokens.len())?;
+    run_prefill_case_with_workspace(model, cache, tokens, split_at, &mut workspace)
+}
+
+fn run_prefill_case_with_workspace(
+    model: &Qwen35Model,
+    cache: &Qwen35PrefixCache,
+    tokens: &[u32],
+    split_at: Option<usize>,
+    workspace: &mut crate::prefill::PrefillWorkspace,
+) -> Result<(RequestKv, RecurrentState, Vec<f32>)> {
     let mut kv = cache.pool().new_request(tokens.to_vec(), 2, None);
     let mut recurrent = RecurrentState::new(model.device_ctx(), model.config(), model.geometry)?;
     let remaining = if let Some(split) = split_at {
@@ -137,6 +148,7 @@ fn run_prefill_case(
             &cache.prefill_view(&kv, split),
             cache.buffer(),
             &mut recurrent,
+            workspace,
         )?);
         cache.apply_prefill(&mut kv, None)?;
         assert_eq!(recurrent.seq_len, split);
@@ -150,6 +162,7 @@ fn run_prefill_case(
         &cache.prefill_view(&kv, remaining.len()),
         cache.buffer(),
         &mut recurrent,
+        workspace,
     )?;
     let mut logits = model
         .batch_last_hidden_logits(&[last])?
@@ -238,6 +251,82 @@ fn flashinfer_gdn_chunk_continuation_and_model_outputs_match() -> Result<()> {
         &unchunked_decode,
         &chunked_decode,
     );
+
+    Ok(())
+}
+
+/// Reusing one `PrefillWorkspace` across shrinking, growing, and non-64-aligned
+/// chunk lengths must match fresh per-pass workspaces bit-for-bit, proving no
+/// stale tail values leak through pass buffers or GDR scratch (`a_inv` upper
+/// triangle included).
+#[test]
+fn prefill_workspace_reuse_matches_fresh_across_varying_chunk_lengths() -> Result<()> {
+    let Some(model_path) = crate::test_fixture::model_path_or_skip(
+        "prefill_workspace_reuse_matches_fresh_across_varying_chunk_lengths",
+    ) else {
+        return Ok(());
+    };
+    let model = Qwen35Model::from_safetensors(&model_path, 0, 1, 0)?;
+    let cache =
+        Qwen35PrefixCache::new(model.kv_buffer().clone(), model.kv_buffer().num_blocks(), 0)?;
+
+    let mut shared_workspace = model.create_prefill_workspace(512)?;
+
+    // Start with a wide pass (300 tokens) to populate every buffer well past
+    // subsequent smaller/partial-tile lengths, then exercise 1, 17, 64, 131, 257.
+    let lengths = [300usize, 17, 131, 64, 1, 257, 45];
+    for (idx, &len) in lengths.iter().enumerate() {
+        let tokens: Vec<u32> = (0..len)
+            .map(|pos| 100 + ((pos * 31 + idx * 97) % 1000) as u32)
+            .collect();
+
+        let (mut reused_kv, reused_state, reused_logits) =
+            run_prefill_case_with_workspace(&model, &cache, &tokens, None, &mut shared_workspace)?;
+        cache.apply_prefill(&mut reused_kv, Some(0))?;
+        cache.release_request(&mut reused_kv)?;
+
+        let (mut fresh_kv, fresh_state, fresh_logits) =
+            run_prefill_case(&model, &cache, &tokens, None)?;
+        cache.apply_prefill(&mut fresh_kv, Some(0))?;
+        cache.release_request(&mut fresh_kv)?;
+
+        assert_eq!(
+            reused_logits, fresh_logits,
+            "reused workspace logits diverged from fresh workspace at len={len}"
+        );
+        let ctx = model.device_ctx();
+        for (layer_idx, (lhs, rhs)) in reused_state
+            .layers
+            .iter()
+            .zip(&fresh_state.layers)
+            .enumerate()
+        {
+            let lhs_state = ctx.stream.clone_dtoh(&lhs.state)?;
+            let rhs_state = ctx.stream.clone_dtoh(&rhs.state)?;
+            let lhs_conv = lhs.conv_state.to_host(ctx)?;
+            let rhs_conv = rhs.conv_state.to_host(ctx)?;
+            ctx.sync()?;
+            assert_eq!(
+                lhs_state, rhs_state,
+                "reused workspace recurrent state diverged at len={len}, layer={layer_idx}"
+            );
+            assert_eq!(
+                lhs_conv, rhs_conv,
+                "reused workspace conv state diverged at len={len}, layer={layer_idx}"
+            );
+        }
+    }
+
+    // Also verify a prompt longer than workspace capacity chunks cleanly through
+    // the same workspace without reallocating.
+    let mut small_workspace = model.create_prefill_workspace(96)?;
+    let long_tokens: Vec<u32> = (0..220).map(|pos| 200 + (pos * 13 % 900) as u32).collect();
+    let (mut long_kv, long_state, long_logits) =
+        run_prefill_case_with_workspace(&model, &cache, &long_tokens, None, &mut small_workspace)?;
+    assert_eq!(long_state.seq_len, long_tokens.len());
+    assert!(long_logits.iter().all(|v| v.is_finite()));
+    cache.apply_prefill(&mut long_kv, Some(0))?;
+    cache.release_request(&mut long_kv)?;
 
     Ok(())
 }

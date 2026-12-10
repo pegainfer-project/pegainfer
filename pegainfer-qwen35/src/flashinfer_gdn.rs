@@ -72,6 +72,22 @@ impl FlashInferGdnChunkResources {
         })
     }
 
+    pub(crate) fn prepare_for_tokens(&mut self, ctx: &DeviceContext, tokens: usize) -> Result<()> {
+        self.prepare.set_seq_len(tokens)?;
+        let output_elems = self
+            .output
+            .hidden_dim
+            .checked_mul(tokens)
+            .ok_or_else(|| anyhow::anyhow!("FlashInfer GDN output extent overflow"))?;
+        anyhow::ensure!(
+            output_elems <= self.output.data.len(),
+            "FlashInfer GDN output extent {output_elems} exceeds backing buffer {}",
+            self.output.data.len()
+        );
+        self.output.seq_len = tokens;
+        self.launch.set_tokens(ctx, tokens)
+    }
+
     pub(crate) fn launch_in_place(
         &mut self,
         ctx: &DeviceContext,

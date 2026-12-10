@@ -112,11 +112,11 @@ pub(crate) fn gated_delta_rule_prefill_native_prepare_into(
         "native GDN V output shape mismatch"
     );
     anyhow::ensure!(
-        scratch.alpha.len() == qkv.seq_len * geometry.h_v,
+        scratch.alpha.len() >= qkv.seq_len * geometry.h_v,
         "native GDN alpha output length mismatch"
     );
     anyhow::ensure!(
-        scratch.beta.len() == qkv.seq_len * geometry.h_v,
+        scratch.beta.len() >= qkv.seq_len * geometry.h_v,
         "native GDN beta output length mismatch"
     );
     let tokens: i32 = qkv

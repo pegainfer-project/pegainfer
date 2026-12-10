@@ -2,6 +2,7 @@
 //! gating, the NCCL startup watchdog, and the per-rank command loop.
 
 use super::*;
+use crate::prefill::PrefillWorkspace;
 
 const TP_NCCL_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const TP_WORKER_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -216,6 +217,7 @@ pub(super) struct TpWorkerState {
     /// Empty in eager mode.
     slot_map: Vec<Option<RequestId>>,
     decode_buffers: BatchDecodeBuffers35,
+    prefill_workspace: PrefillWorkspace,
     /// Eager decode GDR pointer tables: allocated once at capacity, refilled
     /// with the live rows every step.
     decode_pointer_tables: LinearStatePointerTables,
@@ -232,6 +234,7 @@ struct TpWorkerPrepared {
     model: Qwen35Model,
     padding_block_id: i32,
     decode_buffers: BatchDecodeBuffers35,
+    prefill_workspace: PrefillWorkspace,
     sample_scratch: pegainfer_sample::SampleScratch,
     cublas_guard: CublasThreadGuard,
 }
@@ -345,6 +348,7 @@ impl TpWorkerPrepared {
         );
         let decode_buffers =
             model.create_batch_decode_buffers_with_capacity(max_batch, padding_block_id)?;
+        let prefill_workspace = model.create_prefill_workspace(prefill_scratch_tokens)?;
         let sample_scratch = pegainfer_sample::SampleScratch::with_selection_width(
             model.device_ctx(),
             model.config().selection_vocab,
@@ -360,6 +364,7 @@ impl TpWorkerPrepared {
                 model,
                 padding_block_id,
                 decode_buffers,
+                prefill_workspace,
                 sample_scratch,
                 cublas_guard,
             },
@@ -382,6 +387,7 @@ impl TpWorkerPrepared {
             mut model,
             padding_block_id,
             decode_buffers,
+            prefill_workspace,
             sample_scratch,
             cublas_guard,
         } = self;
@@ -425,6 +431,7 @@ impl TpWorkerPrepared {
             requests: Vec::new(),
             slot_map,
             decode_buffers,
+            prefill_workspace,
             decode_pointer_tables,
             sample_scratch,
             _cublas_guard: cublas_guard,
@@ -761,6 +768,7 @@ impl TpWorkerState {
                 std::slice::from_ref(&kv_views[row_idx]),
                 &mut recurrent_refs,
                 self.model.kv_buffer(),
+                &mut self.prefill_workspace,
             )?;
 
             if chunk.finish_prefill {

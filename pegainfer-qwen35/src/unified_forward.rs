@@ -20,6 +20,7 @@ use pegainfer_kv_cache::KvBuffer;
 use pegainfer_kv_cache::KvView;
 
 use super::batch_decode_graph::BatchDecodeGraphState;
+use super::prefill::PrefillWorkspace;
 use super::recurrent_state::RecurrentState;
 use super::weights::Qwen35Model;
 use crate::batch_decode::DecodeGraphUse;
@@ -40,6 +41,7 @@ impl Qwen35Model {
         views: &[KvView],
         recurrent_states: &mut [&mut RecurrentState],
         kv_buffer: &KvBuffer,
+        workspace: &mut PrefillWorkspace,
     ) -> Result<HiddenStates> {
         let n = prompts.len();
         anyhow::ensure!(n > 0, "batch prefill requires prompts");
@@ -55,14 +57,15 @@ impl Qwen35Model {
                 &views[i],
                 kv_buffer,
                 recurrent_states[i],
+                workspace,
             )?);
         }
         self.batch_last_hidden_logits(&last_hiddens)
     }
 
-    /// Run the complete prefill path on `stream`, including allocations, copies,
-    /// kernels, and stream-ordered frees. The model is scheduler-thread owned, so
-    /// the temporary context swap cannot race another host caller.
+    /// Run the complete prefill path on `stream`, including copies, kernels,
+    /// and workspace reuse. The model is scheduler-thread owned, so the
+    /// temporary context swap cannot race another host caller.
     pub(crate) fn batch_prefill_logits_on_stream(
         &mut self,
         stream: Arc<CudaStream>,
@@ -70,12 +73,13 @@ impl Qwen35Model {
         views: &[KvView],
         kv_buffer: &KvBuffer,
         recurrent_states: &mut [&mut RecurrentState],
+        workspace: &mut PrefillWorkspace,
     ) -> Result<HiddenStates> {
         let cu_stream = stream.cu_stream();
         let original_stream = std::mem::replace(&mut self.ctx.stream, stream);
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _stream_override = unsafe { StreamOverrideGuard::activate_prefill(cu_stream) };
-            self.batch_prefill_logits(prompts, views, recurrent_states, kv_buffer)
+            self.batch_prefill_logits(prompts, views, recurrent_states, kv_buffer, workspace)
         }));
         self.ctx.stream = original_stream;
 
@@ -98,6 +102,7 @@ impl Qwen35Model {
     /// Prefill logits are returned as `[selection_vocab, n_prefill]` in request order.
     /// Decode logits remain in `graph_state.buffers.logits`; callers sample from
     /// that batched buffer directly to avoid per-request extraction.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn unified_step(
         &self,
         prefill_prompts: &[&[u32]],
@@ -107,6 +112,7 @@ impl Qwen35Model {
         decode_views: &[KvView],
         kv_buffer: &KvBuffer,
         graph_state: &mut BatchDecodeGraphState,
+        prefill_workspace: &mut PrefillWorkspace,
     ) -> Result<UnifiedStepOutput> {
         anyhow::ensure!(
             !prefill_prompts.is_empty() || !decode_tokens.is_empty(),
@@ -122,6 +128,7 @@ impl Qwen35Model {
                 prefill_views,
                 prefill_recurrent_states,
                 kv_buffer,
+                prefill_workspace,
             )?)
         };
 
@@ -218,8 +225,15 @@ mod tests {
         let mut rec_states =
             [RecurrentState::new(&model.ctx, &model.config, model.geometry).unwrap()];
         let mut rec_refs: Vec<&mut RecurrentState> = rec_states.iter_mut().collect();
+        let mut workspace = model.create_prefill_workspace(prompt.len()).unwrap();
         let prefill_logits = model
-            .batch_prefill_logits(&prompt_refs, &views, &mut rec_refs, cache.buffer())
+            .batch_prefill_logits(
+                &prompt_refs,
+                &views,
+                &mut rec_refs,
+                cache.buffer(),
+                &mut workspace,
+            )
             .unwrap();
         pad_tail_is_suppressed(&prefill_logits, "prefill");
 
@@ -275,6 +289,9 @@ mod tests {
         let mut gs = model
             .create_batch_decode_graph_state(cache.pool().padding_block_id())
             .unwrap();
+        let mut workspace = model
+            .create_prefill_workspace(prompt_a.len().max(prompt_b.len()))
+            .unwrap();
         let first_logits = if unified {
             model
                 .unified_step(
@@ -285,13 +302,20 @@ mod tests {
                     &[],
                     cache.buffer(),
                     &mut gs,
+                    &mut workspace,
                 )
                 .unwrap()
                 .prefill_logits
                 .unwrap()
         } else {
             model
-                .batch_prefill_logits(&prompts, &views, &mut rec_refs, cache.buffer())
+                .batch_prefill_logits(
+                    &prompts,
+                    &views,
+                    &mut rec_refs,
+                    cache.buffer(),
+                    &mut workspace,
+                )
                 .unwrap()
         };
         let first = greedy_sample_batch(model, &first_logits, 2);
@@ -315,7 +339,16 @@ mod tests {
             let tids = [*tokens_a.last().unwrap(), *tokens_b.last().unwrap()];
             if unified {
                 model
-                    .unified_step(&[], &[], &mut [], &tids, &views, cache.buffer(), &mut gs)
+                    .unified_step(
+                        &[],
+                        &[],
+                        &mut [],
+                        &tids,
+                        &views,
+                        cache.buffer(),
+                        &mut gs,
+                        &mut workspace,
+                    )
                     .unwrap();
             } else {
                 model

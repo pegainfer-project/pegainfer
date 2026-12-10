@@ -2,6 +2,7 @@ use std::mem::size_of;
 
 use anyhow::Context;
 use anyhow::Result;
+use cudarc::driver::CudaSlice;
 use half::bf16;
 
 /// Sequence length used for conservative prefill scratch reservation.
@@ -20,6 +21,7 @@ pub(crate) const SCRATCH_ESTIMATE_SEQ: usize = 20_000;
 /// so the reservation in `weights.rs` covers exactly one chunk.
 pub(crate) const PREFILL_CHUNK_LEN: usize = SCRATCH_ESTIMATE_SEQ;
 
+use pegainfer_core::tensor::DeviceContext;
 use pegainfer_core::tensor::DeviceVec;
 use pegainfer_core::tensor::HiddenStates;
 use pegainfer_kernels::ops::GdrChunkwiseScratch35;
@@ -68,12 +70,12 @@ fn checked_prefill_end_pos(
     Ok(end_pos)
 }
 
-/// Device buffers one prefill pass allocates once and reuses for every layer.
+/// Device buffers shared across every layer of a prefill pass and reused across
+/// steps via [`PrefillWorkspace`].
 ///
-/// Layers of the same kind need the same tensor shapes, so one buffer per role
-/// replaces the per-layer allocation of every intermediate tensor. A 1024-token
-/// pass previously issued roughly 460 `cudaMallocAsync` calls, one per
-/// intermediate tensor of every layer; the pass now issues one per role.
+/// Layers of the same kind share tensor widths, so one buffer per role replaces
+/// per-layer allocations. Calling [`Self::set_seq_len`] updates the logical
+/// token count in place for any chunk up to the allocated capacity.
 pub(crate) struct PrefillPassBuffers {
     normed: HiddenStates,
     q: HiddenStates,
@@ -99,7 +101,7 @@ impl PrefillPassBuffers {
     /// Every role is allocated once and lives for the whole pass, so the full
     /// attention, linear attention and MLP buffers all exist at the same time.
     /// The two hidden blocks the chunk loop ping-pongs are counted here too;
-    /// `prefill_last_hidden` allocates them next to this set.
+    /// [`PrefillWorkspace`] owns them next to this set.
     pub(crate) fn estimate_bytes(
         config: &Config35,
         geometry: LocalGeometry,
@@ -124,15 +126,110 @@ impl PrefillPassBuffers {
 
         (full_attn + linear + mlp + hidden_roles) * seq_len * size_of::<bf16>()
     }
+
+    fn set_seq_len(&mut self, seq_len: usize) {
+        debug_assert!(
+            seq_len > 0 && seq_len * self.normed.hidden_dim <= self.normed.data.len(),
+            "PrefillPassBuffers::set_seq_len({seq_len}) exceeds allocated capacity"
+        );
+        self.normed.seq_len = seq_len;
+        self.q.seq_len = seq_len;
+        self.k.seq_len = seq_len;
+        self.v.seq_len = seq_len;
+        self.q_prepped.seq_len = seq_len;
+        self.attn_out.seq_len = seq_len;
+        self.qkv.seq_len = seq_len;
+        self.z.seq_len = seq_len;
+        self.b.seq_len = seq_len;
+        self.a.seq_len = seq_len;
+        self.conv.seq_len = seq_len;
+        self.gdr.seq_len = seq_len;
+        self.normed_out.seq_len = seq_len;
+        self.gate_up.seq_len = seq_len;
+        self.act.seq_len = seq_len;
+        self.projected.seq_len = seq_len;
+    }
+}
+
+/// Reusable device scratch owned by one execution lane for Qwen3.5 prefill.
+///
+/// Allocated once for up to `capacity` tokens (`1..=PREFILL_CHUNK_LEN`), then
+/// reshaped in place for each chunk so steady-state chunked prefill eliminates
+/// per-chunk hidden-state, layer pass-buffer, GDN scratch, and token-id device
+/// allocations (per-chunk paged-attention plan metadata and per-request logit
+/// extraction remain separate).
+pub(crate) struct PrefillWorkspace {
+    capacity: usize,
+    hidden: HiddenStates,
+    next: HiddenStates,
+    pass_buffers: PrefillPassBuffers,
+    gdn_scratch: GdnPrefillChunkScratch,
+    token_ids: CudaSlice<u32>,
+}
+
+impl PrefillWorkspace {
+    pub(crate) fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn prepare_chunk(&mut self, ctx: &DeviceContext, chunk: &[u32]) -> Result<()> {
+        let chunk_len = chunk.len();
+        anyhow::ensure!(
+            chunk_len > 0 && chunk_len <= self.capacity,
+            "prefill chunk length {chunk_len} out of workspace capacity 1..={}",
+            self.capacity
+        );
+        self.hidden.seq_len = chunk_len;
+        self.next.seq_len = chunk_len;
+        self.pass_buffers.set_seq_len(chunk_len);
+        match &mut self.gdn_scratch {
+            GdnPrefillChunkScratch::Triton(scratch) => scratch.set_seq_len(chunk_len)?,
+            GdnPrefillChunkScratch::FlashInfer(resources) => {
+                resources.prepare_for_tokens(ctx, chunk_len)?;
+            }
+        }
+        let mut token_ids_view = self.token_ids.slice_mut(0..chunk_len);
+        ctx.stream
+            .memcpy_htod(chunk, &mut token_ids_view)
+            .map_err(|e| anyhow::anyhow!("H2D copy failed: {e}"))?;
+        Ok(())
+    }
 }
 
 impl Qwen35Model {
+    /// Allocate a reusable prefill workspace sized for up to `capacity` tokens
+    /// per chunk (`1..=PREFILL_CHUNK_LEN`).
+    pub(crate) fn create_prefill_workspace(&self, capacity: usize) -> Result<PrefillWorkspace> {
+        anyhow::ensure!(
+            capacity > 0 && capacity <= PREFILL_CHUNK_LEN,
+            "prefill workspace capacity {capacity} out of range 1..={PREFILL_CHUNK_LEN}"
+        );
+        let hidden = HiddenStates::zeros(&self.ctx, self.config.hidden_size, capacity)?;
+        let next = HiddenStates::zeros(&self.ctx, self.config.hidden_size, capacity)?;
+        let pass_buffers = self.prefill_pass_buffers(capacity)?;
+        let gdn_scratch = self.gdn_prefill_chunk_scratch(capacity)?;
+        let token_ids = self
+            .ctx
+            .stream
+            .alloc_zeros(capacity)
+            .map_err(|e| anyhow::anyhow!("Alloc prefill token_ids failed: {e}"))?;
+        Ok(PrefillWorkspace {
+            capacity,
+            hidden,
+            next,
+            pass_buffers,
+            gdn_scratch,
+            token_ids,
+        })
+    }
+
     pub(super) fn prefill_last_hidden(
         &self,
         token_ids: &[u32],
         full_view: &KvView,
         kv_buffer: &KvBuffer,
         recurrent: &mut RecurrentState,
+        workspace: &mut PrefillWorkspace,
     ) -> Result<DeviceVec> {
         anyhow::ensure!(
             !token_ids.is_empty(),
@@ -154,27 +251,23 @@ impl Qwen35Model {
         );
         self.ensure_rope_cache_covers(end_pos)?;
 
-        // Run prefill in serial chunks of at most `PREFILL_CHUNK_LEN` tokens. Each
+        // Run prefill in serial chunks bounded by `workspace.capacity()`. Each
         // chunk advances the paged KV and linear-attention recurrent/conv state in
-        // place, so the next chunk continues from the previous one. This caps the
-        // per-pass GDR scratch (which grows with the pass length) at the budget
-        // reserved at startup, so prompts longer than one chunk prefill without OOM.
+        // place, so prompts longer than the workspace capacity reuse the same
+        // preallocated buffers without exceeding the startup memory budget.
         let page_size = kv_buffer.layout().page_size;
-        let mut hidden_batch = None;
+        let chunk_cap = workspace.capacity();
         let mut offset = 0usize;
-        for chunk in token_ids.chunks(PREFILL_CHUNK_LEN) {
-            // Free the previous chunk's hidden states before allocating the next
-            // chunk's scratch so peak memory stays within one chunk's reservation.
-            drop(hidden_batch.take());
+        for chunk in token_ids.chunks(chunk_cap) {
             let chunk_len = chunk.len();
-            let mut chunk_hidden =
-                HiddenStates::zeros(&self.ctx, self.config.hidden_size, chunk_len)?;
-            self.embed_prefill_chunk(chunk, &mut chunk_hidden)?;
-            let mut chunk_next =
-                HiddenStates::zeros(&self.ctx, self.config.hidden_size, chunk_len)?;
-            let mut chunk_scratch = self.gdn_prefill_chunk_scratch(chunk_len)?;
-            let mut pass_buffers = self.prefill_pass_buffers(chunk_len)?;
-            let chunk_end = base_pos + offset + chunk.len();
+            workspace.prepare_chunk(&self.ctx, chunk)?;
+            ops::embedding_batch(
+                &self.ctx,
+                &self.embed_tokens,
+                &workspace.token_ids,
+                &mut workspace.hidden,
+            )?;
+            let chunk_end = base_pos + offset + chunk_len;
             let page_count = chunk_end.div_ceil(page_size);
             let chunk_view = KvView::new(
                 full_view.page_indices()[..page_count].to_vec(),
@@ -187,7 +280,7 @@ impl Qwen35Model {
                 &page_indices,
                 &[chunk_view.last_page_len()],
                 &[base_pos + offset],
-                &[chunk.len()],
+                &[chunk_len],
                 self.geometry.local_num_attention_heads(),
                 self.geometry.local_num_key_value_heads(),
                 self.config.head_dim,
@@ -205,21 +298,18 @@ impl Qwen35Model {
                 base_pos: base_pos + offset,
             };
             self.prefill_chunk_forward(
-                &mut chunk_hidden,
-                &mut chunk_next,
-                &mut pass_buffers,
-                &mut chunk_scratch,
+                &mut workspace.hidden,
+                &mut workspace.next,
+                &mut workspace.pass_buffers,
+                &mut workspace.gdn_scratch,
                 &access,
                 recurrent,
             )?;
-            hidden_batch = Some(chunk_hidden);
-            offset += chunk.len();
+            offset += chunk_len;
         }
-        // `seq_len > 0` guarantees at least one chunk produced hidden states.
-        let hidden_batch = hidden_batch.expect("non-empty prefill produced no chunk");
 
         // Last-token logic runs once, on the final chunk's output.
-        ops::extract_vec(&self.ctx, &hidden_batch, hidden_batch.seq_len - 1)
+        ops::extract_vec(&self.ctx, &workspace.hidden, workspace.hidden.seq_len - 1)
     }
 
     pub(super) fn batch_last_hidden_logits(
@@ -309,16 +399,6 @@ impl Qwen35Model {
                 FlashInferGdnChunkResources::new(&self.ctx, backend, seq_len)?,
             )),
         })
-    }
-
-    /// Embed one prefill chunk into a caller-allocated buffer.
-    fn embed_prefill_chunk(&self, token_ids: &[u32], hidden: &mut HiddenStates) -> Result<()> {
-        let token_ids_gpu = self
-            .ctx
-            .stream
-            .clone_htod(token_ids)
-            .map_err(|e| anyhow::anyhow!("H2D copy failed: {e}"))?;
-        ops::embedding_batch(&self.ctx, &self.embed_tokens, &token_ids_gpu, hidden)
     }
 
     /// Run the layer stack of one chunk.
