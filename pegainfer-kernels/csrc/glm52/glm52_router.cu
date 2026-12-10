@@ -38,7 +38,8 @@ __global__ void router_scores_topk_normalize_kernel(
   if (expert < n_experts) {
     float score = 1.0f / (1.0f + expf(-logits[token * n_experts + expert]));
     scores[tid] = score;
-    choice_scores[tid] = score + e_score_correction_bias[expert];
+    const float choice = score + e_score_correction_bias[expert];
+    choice_scores[tid] = isnan(choice) ? -CUDART_INF_F : choice;
   } else {
     scores[tid] = 0.0f;
     choice_scores[tid] = -CUDART_INF_F;
@@ -47,8 +48,8 @@ __global__ void router_scores_topk_normalize_kernel(
   __syncthreads();
 
   // Single-pass rank-count selection. `better_router_choice` is a strict total order over
-  // (value desc, index asc) — `choice_scores` is always finite here (sigmoid in (0,1) plus a
-  // finite bias), so no NaN can break the ordering — and expert indices are unique, so each
+  // (value desc, index asc) — a NaN choice is stored as -inf above, so no NaN can break the
+  // ordering — and expert indices are unique, so each
   // expert's rank — the count of strictly-better experts — is a bijection with the
   // sequential-argmax pick order. That makes
   // the selected idx/weight bit-identical to the old 8 masked full-block reductions (the
