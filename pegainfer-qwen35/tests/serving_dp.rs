@@ -47,6 +47,89 @@ async fn qwen35_tp2_dp2_serves_openai_completions_over_http() -> Result<()> {
     run_dp_serving_smoke("qwen35_tp2_dp2_serves_openai_completions_over_http", 2, 2).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires one CUDA device, Qwen3.5 weights, and real HTTP frontend startup"]
+async fn qwen35_prefix_cache_exports_prometheus_and_replica_metrics() -> Result<()> {
+    let test_name = "qwen35_prefix_cache_exports_prometheus_and_replica_metrics";
+    let Some(engine_model_path) = common::model_path_or_skip(test_name) else {
+        return Ok(());
+    };
+    let engine_model_path = PathBuf::from(engine_model_path);
+    let Some(frontend_model_path) =
+        common::model_fixture::frontend_model_path_or_skip(&engine_model_path, test_name)
+    else {
+        return Ok(());
+    };
+    let frontend_model_path = PathBuf::from(frontend_model_path);
+
+    let server =
+        spawn_ready_server_with_prefix_cache(engine_model_path, frontend_model_path, 1, 1, 128)
+            .await?;
+    let client = test_client()?;
+
+    assert_health_and_ready(&client, &server.base_url).await?;
+
+    let prompt_tokens: Vec<u32> = (0..320).map(|i| 1_000 + (i as u32 % 500)).collect();
+    let body = json!({
+        "model": MODEL_NAME,
+        "prompt": prompt_tokens,
+        "max_tokens": 4,
+        "temperature": 0.0,
+        "ignore_eos": true,
+        "stream": false
+    });
+    // First completion populates the 256-token joint prefix snapshot (cold miss).
+    let _ = post_completion(&client, &server.base_url, body.clone()).await?;
+    // Second identical completion hits the 256-token boundary.
+    let _ = post_completion(&client, &server.base_url, body).await?;
+
+    let metrics: Value = client
+        .get(format!("{}/pegainfer/metrics", server.base_url))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    let engines = metrics["engines"]
+        .as_array()
+        .ok_or_else(|| anyhow!("missing engines array in /pegainfer/metrics: {metrics}"))?;
+    anyhow::ensure!(
+        engines.len() == 1,
+        "expected 1 engine entry in /pegainfer/metrics, got {}",
+        engines.len()
+    );
+    let prefix = &engines[0]["prefix_cache"];
+    anyhow::ensure!(
+        prefix["queries"].as_u64() == Some(640) && prefix["hits"].as_u64() == Some(256),
+        "unexpected /pegainfer/metrics prefix_cache counters: {metrics}"
+    );
+    let hit_ratio = prefix["hit_ratio"]
+        .as_f64()
+        .ok_or_else(|| anyhow!("missing hit_ratio in {metrics}"))?;
+    anyhow::ensure!(
+        (hit_ratio - 0.4).abs() < 1e-6,
+        "expected hit_ratio 0.4, got {hit_ratio} in {metrics}"
+    );
+
+    let prom_body = client
+        .get(format!("{}/metrics", server.base_url))
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let prom_queries = prometheus_metric_value(&prom_body, "vllm:prefix_cache_queries_total")
+        .ok_or_else(|| anyhow!("missing vllm:prefix_cache_queries_total in /metrics"))?;
+    let prom_hits = prometheus_metric_value(&prom_body, "vllm:prefix_cache_hits_total")
+        .ok_or_else(|| anyhow!("missing vllm:prefix_cache_hits_total in /metrics"))?;
+    anyhow::ensure!(
+        (prom_queries - 640.0).abs() < 1e-6 && (prom_hits - 256.0).abs() < 1e-6,
+        "unexpected Prometheus prefix_cache counters: queries={prom_queries}, hits={prom_hits}"
+    );
+
+    server.shutdown().await
+}
+
 async fn run_dp_serving_smoke(test_name: &str, tp_size: usize, dp_size: usize) -> Result<()> {
     let Some(engine_model_path) = common::model_path_or_skip(test_name) else {
         return Ok(());
@@ -67,12 +150,12 @@ async fn run_dp_serving_smoke(test_name: &str, tp_size: usize, dp_size: usize) -
     assert_models_endpoint(&client, &server.base_url).await?;
     assert_concurrent_completions(&client, &server.base_url, dp_size * 4).await?;
     assert_streaming_completion(&client, &server.base_url).await?;
-    assert_clean_metrics(&client, &server.base_url).await?;
+    assert_clean_metrics(&client, &server.base_url, dp_size).await?;
 
     server.shutdown().await
 }
 
-async fn assert_clean_metrics(client: &Client, base_url: &str) -> Result<()> {
+async fn assert_clean_metrics(client: &Client, base_url: &str, dp_size: usize) -> Result<()> {
     let metrics: Value = client
         .get(format!("{base_url}/pegainfer/metrics"))
         .send()
@@ -90,7 +173,41 @@ async fn assert_clean_metrics(client: &Client, base_url: &str) -> Result<()> {
     {
         bail!("unexpected post-load /pegainfer/metrics payload: {metrics}");
     }
+    let engines = metrics["engines"]
+        .as_array()
+        .ok_or_else(|| anyhow!("missing engines array in /pegainfer/metrics: {metrics}"))?;
+    if engines.len() != dp_size {
+        bail!(
+            "expected {dp_size} engine entries in /pegainfer/metrics, got {}: {metrics}",
+            engines.len()
+        );
+    }
+    for (idx, engine) in engines.iter().enumerate() {
+        if engine["engine_index"].as_u64() != Some(idx as u64)
+            || engine["phase"] != "ready"
+            || !engine["failure"].is_null()
+            || engine["num_running_reqs"].as_u64() != Some(0)
+            || engine["num_waiting_reqs"].as_u64() != Some(0)
+            || engine["kv_used_blocks"].as_u64() != Some(0)
+            || engine["kv_total_blocks"].as_u64().unwrap_or(0) == 0
+            || !engine["prefix_cache"].is_null()
+        {
+            bail!("unexpected per-replica metrics for engine {idx}: {engine}");
+        }
+    }
     Ok(())
+}
+
+fn prometheus_metric_value(body: &str, name: &str) -> Option<f64> {
+    body.lines()
+        .filter(|line| !line.starts_with('#'))
+        .find_map(|line| {
+            let rest = line.strip_prefix(name)?;
+            if !rest.starts_with('{') && !rest.starts_with(' ') {
+                return None;
+            }
+            line.split_whitespace().last()?.parse::<f64>().ok()
+        })
 }
 
 async fn spawn_ready_server(
@@ -99,8 +216,26 @@ async fn spawn_ready_server(
     tp_size: usize,
     dp_size: usize,
 ) -> Result<Qwen35DpServer> {
+    spawn_ready_server_with_prefix_cache(
+        engine_model_path,
+        frontend_model_path,
+        tp_size,
+        dp_size,
+        0,
+    )
+    .await
+}
+
+async fn spawn_ready_server_with_prefix_cache(
+    engine_model_path: PathBuf,
+    frontend_model_path: PathBuf,
+    tp_size: usize,
+    dp_size: usize,
+    prefix_cache_mib: usize,
+) -> Result<Qwen35DpServer> {
     let engine = tokio::task::spawn_blocking(move || {
-        let options = Qwen35LaunchOptions::new(0, tp_size, true, 8, 1_024, 0).with_dp_size(dp_size);
+        let options = Qwen35LaunchOptions::new(0, tp_size, true, 8, 1_024, prefix_cache_mib)
+            .with_dp_size(dp_size);
         pegainfer_qwen35::launch_with_options(&engine_model_path, options, Qwen35DecodeOverlap::Off)
     })
     .await

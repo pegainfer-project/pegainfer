@@ -64,6 +64,18 @@ impl MetricsPublisher {
     }
 }
 
+/// Read-only view of one scheduler's metrics cell, safe to clone for HTTP
+/// scrape handlers and routers without holding the submit handle.
+#[derive(Clone, Debug)]
+pub struct MetricsReader(Arc<Mutex<SchedulerMetrics>>);
+
+impl MetricsReader {
+    /// Most recent metrics snapshot published by the scheduler.
+    pub fn snapshot(&self) -> SchedulerMetrics {
+        *self.0.lock().expect("metrics cell poisoned")
+    }
+}
+
 /// The frontend's end of one running scheduler.
 pub struct SchedulerHandle {
     submit_tx: crossbeam_channel::Sender<RequestEnvelope>,
@@ -122,6 +134,11 @@ impl SchedulerHandle {
     /// request, receiving a step, or serving a scrape.
     pub fn metrics(&self) -> SchedulerMetrics {
         *self.metrics.lock().expect("metrics cell poisoned")
+    }
+
+    /// Clone a read-only handle to this scheduler's metrics cell.
+    pub fn metrics_reader(&self) -> MetricsReader {
+        MetricsReader(Arc::clone(&self.metrics))
     }
 
     /// Resolves once the driver has returned, after a fatal step or a drained
@@ -188,6 +205,14 @@ impl Engine {
         self.schedulers
             .iter()
             .map(|scheduler| scheduler.health.clone())
+            .collect()
+    }
+
+    /// Read-only metrics handles, one per scheduler partition in index order.
+    pub fn metrics_readers(&self) -> Vec<MetricsReader> {
+        self.schedulers
+            .iter()
+            .map(|scheduler| scheduler.handle.metrics_reader())
             .collect()
     }
 }

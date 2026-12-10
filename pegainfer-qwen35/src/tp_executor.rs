@@ -612,17 +612,7 @@ impl Qwen35TpExecutor {
     }
 
     pub(crate) fn prefix_cache_counters(&self) -> Option<PrefixCacheCounters> {
-        if !self.prefix_cache_enabled() {
-            return None;
-        }
-        let stats = self.kv_cache.stats();
-        Some(PrefixCacheCounters {
-            queries: stats.queries,
-            hits: stats.joint_hit_tokens,
-            host_queries: stats.host_queries,
-            host_hits: stats.host_hits,
-            ..PrefixCacheCounters::default()
-        })
+        self.kv_cache.prefix_cache_counters()
     }
 
     pub(crate) fn log_prefix_cache_stats(&self) {

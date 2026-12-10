@@ -21,13 +21,34 @@ use tower::ServiceExt;
 
 use crate::engine::EngineHealth;
 use crate::engine::EnginePhase;
+use crate::engine::MetricsReader;
+use crate::engine::SchedulerMetrics;
 use crate::vllm::admission::Admission;
 
 pub(crate) type HealthSlot = Arc<RwLock<Option<Vec<EngineHealth>>>>;
 
+/// Read-only metrics feed for one served engine partition.
+#[derive(Clone)]
+pub(crate) enum PartitionMetrics {
+    Stepped(MetricsReader),
+    Watch(tokio::sync::watch::Receiver<SchedulerMetrics>),
+}
+
+impl PartitionMetrics {
+    fn snapshot(&self) -> SchedulerMetrics {
+        match self {
+            Self::Stepped(reader) => reader.snapshot(),
+            Self::Watch(rx) => *rx.borrow(),
+        }
+    }
+}
+
+pub(crate) type MetricsSlot = Arc<RwLock<Option<Vec<PartitionMetrics>>>>;
+
 #[derive(Clone)]
 struct HttpState {
     health: HealthSlot,
+    metrics: MetricsSlot,
     admission: Arc<Admission>,
     /// Models without managed health still forward vLLM's own /health.
     fallback: Router,
@@ -39,6 +60,14 @@ pub(crate) fn new_health_slot() -> HealthSlot {
 
 pub(crate) fn publish_health(slot: &HealthSlot, healths: Vec<EngineHealth>) {
     *slot.write().expect("health slot poisoned") = Some(healths);
+}
+
+pub(crate) fn new_metrics_slot() -> MetricsSlot {
+    Arc::new(RwLock::new(None))
+}
+
+pub(crate) fn publish_metrics(slot: &MetricsSlot, metrics: Vec<PartitionMetrics>) {
+    *slot.write().expect("metrics slot poisoned") = Some(metrics);
 }
 
 /// Worst phase across every scheduler, the first failure, and the oldest beat.
@@ -70,9 +99,15 @@ fn aggregate(healths: &[EngineHealth]) -> Aggregate {
     aggregate
 }
 
-pub(crate) fn routes(health: HealthSlot, admission: Arc<Admission>, vllm_router: Router) -> Router {
+pub(crate) fn routes(
+    health: HealthSlot,
+    metrics: MetricsSlot,
+    admission: Arc<Admission>,
+    vllm_router: Router,
+) -> Router {
     let state = HttpState {
         health,
+        metrics,
         admission: admission.clone(),
         fallback: vllm_router.clone(),
     };
@@ -159,8 +194,9 @@ async fn ready_handler(State(state): State<HttpState>) -> Response {
 
 async fn metrics_handler(State(state): State<HttpState>) -> Response {
     let healths = state.health.read().expect("health slot poisoned").clone();
-    let (phase, heartbeat_age_ms, failure) = if let Some(healths) = healths {
-        let aggregate = aggregate(&healths);
+    let partition_metrics = state.metrics.read().expect("metrics slot poisoned").clone();
+    let (phase, heartbeat_age_ms, failure) = if let Some(healths) = &healths {
+        let aggregate = aggregate(healths);
         (
             aggregate.phase.as_str(),
             aggregate.heartbeat_age.as_millis() as u64,
@@ -181,6 +217,61 @@ async fn metrics_handler(State(state): State<HttpState>) -> Response {
         };
         (phase, 0, None)
     };
+    let engine_count = healths
+        .as_ref()
+        .map_or(0, Vec::len)
+        .max(partition_metrics.as_ref().map_or(0, Vec::len));
+    let engines: Vec<serde_json::Value> = (0..engine_count)
+        .map(|engine_index| {
+            let (engine_phase, engine_heartbeat_age_ms, engine_failure) = healths
+                .as_ref()
+                .and_then(|hs| hs.get(engine_index))
+                .map_or((phase, heartbeat_age_ms, failure.clone()), |health| {
+                    (
+                        health.phase().as_str(),
+                        health.heartbeat_age().as_millis() as u64,
+                        health.failure(),
+                    )
+                });
+            let snapshot = partition_metrics
+                .as_ref()
+                .and_then(|ms| ms.get(engine_index))
+                .map(PartitionMetrics::snapshot)
+                .unwrap_or_default();
+            let kv_usage_ratio = if snapshot.kv_total_blocks > 0 {
+                snapshot.kv_used_blocks as f64 / snapshot.kv_total_blocks as f64
+            } else {
+                0.0
+            };
+            let prefix_cache = snapshot.prefix_cache.map(|pc| {
+                let hit_ratio = if pc.queries > 0 {
+                    pc.hits as f64 / pc.queries as f64
+                } else {
+                    0.0
+                };
+                json!({
+                    "queries": pc.queries,
+                    "hits": pc.hits,
+                    "host_queries": pc.host_queries,
+                    "host_hits": pc.host_hits,
+                    "external_unspecified_hits": pc.external_unspecified_hits,
+                    "hit_ratio": hit_ratio,
+                })
+            });
+            json!({
+                "engine_index": engine_index,
+                "phase": engine_phase,
+                "heartbeat_age_ms": engine_heartbeat_age_ms,
+                "failure": engine_failure,
+                "num_running_reqs": snapshot.num_running_reqs,
+                "num_waiting_reqs": snapshot.num_waiting_reqs,
+                "kv_used_blocks": snapshot.kv_used_blocks,
+                "kv_total_blocks": snapshot.kv_total_blocks,
+                "kv_usage_ratio": kv_usage_ratio,
+                "prefix_cache": prefix_cache,
+            })
+        })
+        .collect();
     axum::Json(json!({
         "phase": phase,
         "heartbeat_age_ms": heartbeat_age_ms,
@@ -191,6 +282,7 @@ async fn metrics_handler(State(state): State<HttpState>) -> Response {
         "admission_rejected_full": state.admission.rejected_full(),
         "admission_rejected_engine": state.admission.rejected_engine(),
         "admission_rejected_deadline": state.admission.rejected_deadline(),
+        "engines": engines,
     }))
     .into_response()
 }
@@ -290,7 +382,7 @@ mod tests {
         let admission = Admission::new();
         let engine = EngineHealth::new();
         publish_health(&health, vec![engine.clone()]);
-        let app = routes(health, admission, Router::new());
+        let app = routes(health, new_metrics_slot(), admission, Router::new());
 
         let response = app
             .clone()
@@ -344,7 +436,12 @@ mod tests {
     #[tokio::test]
     async fn ready_falls_back_to_transport_health() {
         let fallback = Router::new().route("/health", get(|| async { StatusCode::OK }));
-        let app = routes(new_health_slot(), Admission::new(), fallback);
+        let app = routes(
+            new_health_slot(),
+            new_metrics_slot(),
+            Admission::new(),
+            fallback,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -365,7 +462,7 @@ mod tests {
         let fallback = Router::new().route("/health", get(|| async { StatusCode::OK }));
         let admission = Admission::new();
         admission.stop_accepting();
-        let app = routes(new_health_slot(), admission, fallback);
+        let app = routes(new_health_slot(), new_metrics_slot(), admission, fallback);
         let response = app
             .oneshot(
                 Request::builder()
@@ -384,7 +481,12 @@ mod tests {
     #[tokio::test]
     async fn metrics_falls_back_to_transport_health() {
         let fallback = Router::new().route("/health", get(|| async { StatusCode::OK }));
-        let app = routes(new_health_slot(), Admission::new(), fallback);
+        let app = routes(
+            new_health_slot(),
+            new_metrics_slot(),
+            Admission::new(),
+            fallback,
+        );
         let response = app
             .oneshot(
                 Request::builder()
@@ -398,6 +500,7 @@ mod tests {
         let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
         let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["phase"], "ready");
+        assert_eq!(body["engines"], json!([]));
     }
 
     #[tokio::test]
@@ -408,7 +511,7 @@ mod tests {
         engine.mark_ready();
         engine.mark_failed("rank 0 prefill failed");
         publish_health(&health, vec![engine]);
-        let app = routes(health, admission, Router::new());
+        let app = routes(health, new_metrics_slot(), admission, Router::new());
 
         let response = app
             .oneshot(
@@ -435,7 +538,7 @@ mod tests {
         second.mark_ready();
         second.mark_failed("partition 1 failed");
         publish_health(&health, vec![first, second]);
-        let app = routes(health, Admission::new(), Router::new());
+        let app = routes(health, new_metrics_slot(), Admission::new(), Router::new());
 
         let response = app
             .clone()
@@ -462,5 +565,121 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn metrics_reports_per_replica_stepped_load_kv_health_and_prefix_cache() {
+        let health = new_health_slot();
+        let metrics = new_metrics_slot();
+
+        let h0 = EngineHealth::new();
+        h0.mark_ready();
+        let h1 = EngineHealth::new();
+        h1.mark_ready();
+        h1.mark_failed("replica 1 cuda error");
+        publish_health(&health, vec![h0, h1]);
+
+        let (handle0, backend0) = crate::engine::scheduler_pair();
+        backend0.metrics.publish(&SchedulerMetrics {
+            kv_used_blocks: 256,
+            kv_total_blocks: 1024,
+            num_running_reqs: 5,
+            num_waiting_reqs: 2,
+            spec_decode: None,
+            prefix_cache: Some(crate::engine::PrefixCacheCounters {
+                queries: 1000,
+                hits: 250,
+                ..crate::engine::PrefixCacheCounters::default()
+            }),
+        });
+        let (handle1, backend1) = crate::engine::scheduler_pair();
+        backend1.metrics.publish(&SchedulerMetrics {
+            kv_used_blocks: 0,
+            kv_total_blocks: 0,
+            num_running_reqs: 0,
+            num_waiting_reqs: 0,
+            spec_decode: None,
+            prefix_cache: None,
+        });
+        publish_metrics(
+            &metrics,
+            vec![
+                PartitionMetrics::Stepped(handle0.metrics_reader()),
+                PartitionMetrics::Stepped(handle1.metrics_reader()),
+            ],
+        );
+
+        let app = routes(health, metrics, Admission::new(), Router::new());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/pegainfer/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["phase"], "failed");
+        assert_eq!(body["failure"], "replica 1 cuda error");
+
+        let engines = body["engines"].as_array().expect("engines array");
+        assert_eq!(engines.len(), 2);
+
+        assert_eq!(engines[0]["engine_index"], 0);
+        assert_eq!(engines[0]["phase"], "ready");
+        assert_eq!(engines[0]["failure"], serde_json::Value::Null);
+        assert_eq!(engines[0]["num_running_reqs"], 5);
+        assert_eq!(engines[0]["num_waiting_reqs"], 2);
+        assert_eq!(engines[0]["kv_used_blocks"], 256);
+        assert_eq!(engines[0]["kv_total_blocks"], 1024);
+        assert_eq!(engines[0]["kv_usage_ratio"], 0.25);
+        assert_eq!(engines[0]["prefix_cache"]["queries"], 1000);
+        assert_eq!(engines[0]["prefix_cache"]["hits"], 250);
+        assert_eq!(engines[0]["prefix_cache"]["hit_ratio"], 0.25);
+
+        assert_eq!(engines[1]["engine_index"], 1);
+        assert_eq!(engines[1]["phase"], "failed");
+        assert_eq!(engines[1]["failure"], "replica 1 cuda error");
+        assert_eq!(engines[1]["kv_total_blocks"], 0);
+        assert_eq!(engines[1]["kv_usage_ratio"], 0.0);
+        assert_eq!(engines[1]["prefix_cache"], serde_json::Value::Null);
+    }
+
+    #[tokio::test]
+    async fn metrics_reports_legacy_watch_partitions_with_zero_denominator_safety() {
+        let fallback = Router::new().route("/health", get(|| async { StatusCode::OK }));
+        let metrics = new_metrics_slot();
+        let (_tx, rx) = tokio::sync::watch::channel(SchedulerMetrics {
+            kv_used_blocks: 10,
+            kv_total_blocks: 40,
+            num_running_reqs: 1,
+            num_waiting_reqs: 0,
+            spec_decode: None,
+            prefix_cache: Some(crate::engine::PrefixCacheCounters::default()),
+        });
+        publish_metrics(&metrics, vec![PartitionMetrics::Watch(rx)]);
+
+        let app = routes(new_health_slot(), metrics, Admission::new(), fallback);
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/pegainfer/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let engines = body["engines"].as_array().expect("engines array");
+        assert_eq!(engines.len(), 1);
+        assert_eq!(engines[0]["phase"], "ready");
+        assert_eq!(engines[0]["kv_usage_ratio"], 0.25);
+        assert_eq!(engines[0]["prefix_cache"]["queries"], 0);
+        assert_eq!(engines[0]["prefix_cache"]["hit_ratio"], 0.0);
     }
 }

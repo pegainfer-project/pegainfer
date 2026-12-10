@@ -291,6 +291,7 @@ where
     let output_listener_fd = UnixListener::bind(namespace.join("output.sock"))?.into_raw_fd();
 
     let health_slot = http::new_health_slot();
+    let metrics_slot = http::new_metrics_slot();
     let admission = admission::Admission::for_engine_count(engine_count);
 
     // The HTTP server runs concurrently with the engine load: vllm-server
@@ -316,6 +317,7 @@ where
         let input_address = input_address.clone();
         let output_address = output_address.clone();
         let health_slot = health_slot.clone();
+        let metrics_slot = metrics_slot.clone();
         let admission = admission.clone();
         async move {
             let launched = match engine.await {
@@ -341,6 +343,16 @@ where
                     }
                     let servable_limit = handle.servable_len().map(|cap| max_model_len.min(cap));
                     let max_model_len = servable_limit.unwrap_or(max_model_len);
+                    let partition_metrics: Vec<_> = (0..engine_count)
+                        .filter_map(|engine_index| {
+                            handle
+                                .metrics_watch_for(engine_index)
+                                .map(http::PartitionMetrics::Watch)
+                        })
+                        .collect();
+                    if partition_metrics.len() == engine_count {
+                        http::publish_metrics(&metrics_slot, partition_metrics);
+                    }
                     for engine_index in 0..engine_count {
                         let bridge = LocalEngineBridge {
                             input_address: input_address.clone(),
@@ -365,6 +377,14 @@ where
                             "frontend declared {engine_count} engines but the launched engine \
                              exposes {actual_schedulers} schedulers"
                         );
+                    }
+                    let readers: Vec<_> = engine
+                        .metrics_readers()
+                        .into_iter()
+                        .map(http::PartitionMetrics::Stepped)
+                        .collect();
+                    if !readers.is_empty() {
+                        http::publish_metrics(&metrics_slot, readers);
                     }
                     let healths = engine.healths();
                     if !healths.is_empty() {
@@ -488,13 +508,14 @@ where
     // layers stay outermost so the boundary sees the rendered template.
     let extension = {
         let health_slot = health_slot.clone();
+        let metrics_slot = metrics_slot.clone();
         let admission = admission.clone();
         move |router: Router| {
             let router = reasoning_effort::normalize_chat_requests(
                 history::mark_history(extend_router(router), boundary),
                 effort_aliases,
             );
-            http::routes(health_slot.clone(), admission, router)
+            http::routes(health_slot.clone(), metrics_slot, admission, router)
         }
     };
     http::start_watchdog(

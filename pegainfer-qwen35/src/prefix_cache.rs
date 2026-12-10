@@ -11,6 +11,7 @@ use cudarc::driver::CudaStream;
 use cudarc::driver::PinnedHostSlice;
 use cudarc::driver::sys::CUevent_flags;
 use pegainfer_core::tensor::DeviceContext;
+use pegainfer_frontend::engine::PrefixCacheCounters;
 use pegainfer_kv_cache::KvBuffer;
 use pegainfer_kv_cache::KvView;
 use pegainfer_kv_store::BlockPool;
@@ -74,6 +75,19 @@ pub(crate) struct PrefixCacheStats {
 pub(crate) enum SnapshotTier {
     Gpu,
     Host,
+}
+
+impl PrefixCacheStats {
+    /// Convert cumulative joint-cache counters into the engine metrics contract.
+    pub(crate) fn counters(self) -> PrefixCacheCounters {
+        PrefixCacheCounters {
+            queries: self.queries,
+            hits: self.joint_hit_tokens,
+            host_queries: self.host_queries,
+            host_hits: self.host_hits,
+            ..PrefixCacheCounters::default()
+        }
+    }
 }
 
 /// One recurrent snapshot indexed by a reusable prefix boundary.
@@ -713,6 +727,12 @@ impl Qwen35PrefixCache {
         self.stats
     }
 
+    /// Cumulative prefix-cache counters for [`pegainfer_frontend::engine::SchedulerMetrics`],
+    /// or `None` when joint prefix caching is disabled.
+    pub(crate) fn prefix_cache_counters(&self) -> Option<PrefixCacheCounters> {
+        self.enabled().then(|| self.stats.counters())
+    }
+
     /// Return the longest prefix with both active KV and a recurrent snapshot.
     /// Its KV pages are outside the available pool and may be shared.
     pub(crate) fn active_joint_prefix_pages(
@@ -1037,6 +1057,8 @@ mod tests {
     use super::DeviceContext;
     use super::LocalGeometry;
     use super::PrefixBoundaryKey;
+    use super::PrefixCacheCounters;
+    use super::PrefixCacheStats;
     use super::RecurrentState;
     use super::RecurrentStateStore;
     use super::SnapshotCache;
@@ -1312,5 +1334,27 @@ mod tests {
                 "conv layer {layer}"
             );
         }
+    }
+
+    #[test]
+    fn stats_counters_map_query_and_joint_hit_tokens() {
+        let stats = PrefixCacheStats {
+            queries: 640,
+            joint_hits: 1,
+            joint_hit_tokens: 256,
+            host_queries: 320,
+            host_hits: 128,
+            ..PrefixCacheStats::default()
+        };
+        assert_eq!(
+            stats.counters(),
+            PrefixCacheCounters {
+                queries: 640,
+                hits: 256,
+                host_queries: 320,
+                host_hits: 128,
+                ..PrefixCacheCounters::default()
+            }
+        );
     }
 }
