@@ -3622,7 +3622,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "tempfile",
- "tokio",
  "vllm-text",
 ]
 

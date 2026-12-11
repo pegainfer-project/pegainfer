@@ -29,7 +29,7 @@ impl ModelLine for DeepSeekV2LiteLine {
     }
 
     fn launch(&self, ctx: &LaunchContext<'_>) -> anyhow::Result<LaunchedEngine> {
-        crate::launch(ctx.model_path, ctx.shared.cuda_graph).map(LaunchedEngine::Handle)
+        crate::launch(ctx.model_path, ctx.shared.cuda_graph).map(LaunchedEngine::Stepped)
     }
 }
 

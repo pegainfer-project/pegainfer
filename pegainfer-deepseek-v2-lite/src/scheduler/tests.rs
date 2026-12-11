@@ -1,10 +1,13 @@
+use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU8;
 
-use pegainfer_frontend::engine::RequestAbortReason;
-use pegainfer_frontend::engine::RequestTag;
+use pegainfer_frontend::engine::EosPolicy;
+use pegainfer_frontend::engine::RequestUpdate;
+use pegainfer_frontend::engine::StopCause;
+use pegainfer_frontend::engine::Terminal;
+use pegainfer_frontend::engine::drive;
+use pegainfer_frontend::engine::scheduler_pair;
 use pegainfer_frontend::sampler::SamplingParams;
-use tokio::sync::mpsc;
 
 use super::grouping::DecodePositionGroupPlan;
 use super::grouping::common_decode_position;
@@ -12,33 +15,35 @@ use super::grouping::decode_position_groups_for_positions;
 use super::*;
 use crate::config::test_lite_config;
 
-fn request(
-    id: &str,
-    prompt_len: usize,
-    max_tokens: usize,
-) -> (
-    PendingRequest,
-    pegainfer_frontend::engine::TokenStreamReceiver,
-) {
-    let (token_tx, token_rx) = TokenSink::standalone();
-    (
-        PendingRequest {
-            request_id: Some(id.to_string()),
-            queued_at_unix_s: None,
-            prompt_tokens: vec![1; prompt_len],
-            params: SamplingParams::default(),
-            max_tokens,
-            lora_adapter: None,
-            token_tx,
-            logprobs: None,
-            prompt_logprobs: None,
-        },
-        token_rx,
-    )
+const EOS: u32 = 100_001;
+
+fn request(label: &str, prompt_len: usize, max_tokens: usize) -> Request {
+    Request {
+        prompt_tokens: vec![1; prompt_len],
+        params: SamplingParams::default(),
+        history_tokens: None,
+        history_marks: Vec::new(),
+        stop_policy: StopPolicy::default(),
+        max_tokens,
+        lora_adapter: None,
+        kv_transfer_params: None,
+        logprobs: None,
+        prompt_logprobs: None,
+        trace_parent: None,
+        client_label: Some(Arc::from(label)),
+    }
 }
 
-fn recv_event(rx: &mut pegainfer_frontend::engine::TokenStreamReceiver) -> TokenEvent {
-    rx.try_recv().expect("expected event").1
+fn pending(label: &str, prompt_len: usize, max_tokens: usize) -> PendingRequest {
+    PendingRequest {
+        id: RequestId::new(0),
+        queued_at_unix_s: 1.0,
+        request: request(label, prompt_len, max_tokens),
+    }
+}
+
+fn label(req: &PendingRequest) -> Option<&str> {
+    req.request.client_label.as_deref()
 }
 
 fn trace() -> RequestTrace {
@@ -46,23 +51,26 @@ fn trace() -> RequestTrace {
 }
 
 fn active_state(
-    id: &str,
-    token_tx: TokenSink,
-    prompt_len: usize,
+    id: RequestId,
+    request: Request,
     generated: usize,
     last_token: u32,
     config: &Config,
 ) -> ActiveRequestState {
     ActiveRequestState {
-        request_id: Some(id.to_string()),
-        token_tx,
-        prompt_len,
-        max_tokens: 8,
+        id,
+        label: request
+            .client_label
+            .as_deref()
+            .unwrap_or_default()
+            .to_string(),
+        prompt_len: request.prompt_tokens.len(),
+        max_tokens: request.max_tokens,
         generated,
         last_token,
         finish_policy: FinishPolicy {
             eos_token_ids: config.eos_token_ids.clone(),
-            ignore_eos: false,
+            stop: request.stop_policy,
         },
         cache: DecodeCache::new(config),
         stats: GenerationStats::default(),
@@ -70,430 +78,491 @@ fn active_state(
     }
 }
 
+/// An admitted row for one queued request, `generated` tokens into decode.
+fn admitted(
+    ledger: &mut RequestLedger,
+    queued: QueuedRequest,
+    generated: usize,
+    config: &Config,
+) -> ActiveRequestState {
+    ledger.admit(queued.id);
+    active_state(queued.id, queued.request, generated, 10, config)
+}
+
+/// What one request saw by the end of a test step.
+#[derive(Debug, Default)]
+struct Outcome {
+    tokens: Vec<u32>,
+    terminal: Option<Terminal>,
+}
+
+// The production driver owns registration and commit even in these tests.
+// An account the step leaves open is written off when the driver exits.
+fn run_step<F>(requests: Vec<Request>, aborted: &[usize], step: F) -> Vec<Outcome>
+where
+    F: FnOnce(Vec<QueuedRequest>, &mut RequestLedger) + Send,
+{
+    struct TestStep<F> {
+        queued: Vec<QueuedRequest>,
+        step: Option<F>,
+    }
+    impl<F> Scheduler for TestStep<F>
+    where
+        F: FnOnce(Vec<QueuedRequest>, &mut RequestLedger) + Send,
+    {
+        fn submit(&mut self, request: QueuedRequest) {
+            self.queued.push(request);
+        }
+        fn step(&mut self, ledger: &mut RequestLedger) -> Result<()> {
+            self.step.take().expect("one test step")(mem::take(&mut self.queued), ledger);
+            Ok(())
+        }
+        fn metrics(&self) -> SchedulerMetrics {
+            SchedulerMetrics::default()
+        }
+    }
+    let (mut handle, wiring) = scheduler_pair();
+    let mut steps = handle.take_steps().unwrap();
+    let controls: Vec<_> = requests
+        .into_iter()
+        .map(|request| handle.submit(request))
+        .collect();
+    for &index in aborted {
+        controls[index].abort();
+    }
+    drop(handle);
+    drive(
+        TestStep {
+            queued: Vec::new(),
+            step: Some(step),
+        },
+        wiring,
+    );
+    let mut outcomes: HashMap<RequestId, Outcome> = HashMap::new();
+    while let Ok(step) = steps.try_recv() {
+        for RequestUpdate {
+            id,
+            tokens,
+            terminal,
+            ..
+        } in step.updates
+        {
+            let outcome = outcomes.entry(id).or_default();
+            outcome.tokens.extend(tokens);
+            if terminal.is_some() {
+                assert!(outcome.terminal.is_none(), "{id} answered twice");
+                outcome.terminal = terminal;
+            }
+        }
+    }
+    controls
+        .iter()
+        .map(|control| outcomes.remove(&control.id()).unwrap_or_default())
+        .collect()
+}
+
+fn assert_stopped(outcome: &Outcome, tokens: &[u32], cause: StopCause) {
+    assert_eq!(outcome.tokens, tokens);
+    match &outcome.terminal {
+        Some(Terminal::Finished {
+            reason: FinishReason::Stop,
+            stop_cause: Some(got),
+            completion_tokens,
+            ..
+        }) => {
+            assert_eq!(*got, cause);
+            assert_eq!(*completion_tokens, tokens.len());
+        }
+        other => panic!("expected a stop finish on {cause:?}, got {other:?}"),
+    }
+}
+
+fn assert_failed(outcome: &Outcome, expected: &str) {
+    match &outcome.terminal {
+        Some(Terminal::Failed { message, .. }) => assert_eq!(message, expected),
+        other => panic!("expected a failure with {expected:?}, got {other:?}"),
+    }
+}
+
+fn assert_written_off(outcome: &Outcome) {
+    assert!(outcome.tokens.is_empty());
+    match &outcome.terminal {
+        Some(Terminal::Failed { message, .. }) => {
+            assert!(message.contains("dropped by the engine"), "{message}");
+        }
+        other => panic!("expected the driver's write-off, got {other:?}"),
+    }
+}
+
 #[test]
 fn admission_rejects_unsupported_shapes() {
     let context = 16;
+    let unsupported = |req: &PendingRequest, needle: &str| {
+        let AdmissionDecision::Reject(reason) = admission_decision(req, context) else {
+            panic!("expected a refusal naming {needle}");
+        };
+        assert!(
+            matches!(reason, RejectReason::Unsupported { .. }),
+            "{reason:?}"
+        );
+        assert!(reason.to_string().contains(needle), "{reason}");
+    };
 
-    let (mut sampling, _rx) = request("sampling", 1, 1);
-    sampling.params.temperature = 0.8;
-    assert!(matches!(
-        admission_decision(&sampling, context),
-        AdmissionDecision::Reject(message) if message.contains("greedy")
-    ));
+    let mut sampling = pending("sampling", 1, 1);
+    sampling.request.params.temperature = 0.8;
+    unsupported(&sampling, "greedily");
 
-    let (mut logprobs, _rx) = request("logprobs", 1, 1);
-    logprobs.logprobs = Some(1);
-    assert!(matches!(
-        admission_decision(&logprobs, context),
-        AdmissionDecision::Reject(message) if message.contains("logprobs")
-    ));
+    let mut logprobs = pending("logprobs", 1, 1);
+    logprobs.request.logprobs = Some(1);
+    unsupported(&logprobs, "logprobs");
 
-    let (mut lora, _rx) = request("lora", 1, 1);
-    lora.lora_adapter = Some("adapter-a".to_string());
-    assert!(matches!(
-        admission_decision(&lora, context),
-        AdmissionDecision::Reject(message) if message.contains("LoRA")
-    ));
+    let mut lora = pending("lora", 1, 1);
+    lora.request.lora_adapter = Some("adapter-a".to_string());
+    unsupported(&lora, "LoRA");
 
-    let (empty, _rx) = request("empty", 0, 1);
-    assert!(matches!(
-        admission_decision(&empty, context),
-        AdmissionDecision::Reject(message) if message.contains("non-empty prompt")
-    ));
+    let mut transfer = pending("transfer", 1, 1);
+    transfer.request.kv_transfer_params = Some(serde_json::json!({"do_remote_decode": true}));
+    unsupported(&transfer, "kv_transfer");
 
-    let (zero, _rx) = request("zero", 1, 0);
+    let mut null_transfer = pending("null-transfer", 1, 1);
+    null_transfer.request.kv_transfer_params = Some(serde_json::Value::Null);
     assert_eq!(
-        admission_decision(&zero, context),
+        admission_decision(&null_transfer, context),
+        AdmissionDecision::Admit
+    );
+
+    unsupported(&pending("empty", 0, 1), "empty prompt");
+
+    assert_eq!(
+        admission_decision(&pending("zero", 1, 0), context),
         AdmissionDecision::Finish(FinishReason::Length)
     );
 }
 
 #[test]
 fn context_overflow_is_rejected() {
-    let (req, _rx) = request("too-long", 12, 5);
-
+    assert_eq!(
+        admission_decision(&pending("too-long", 12, 5), 16),
+        AdmissionDecision::Reject(RejectReason::ContextLength {
+            prompt_tokens: 12,
+            max_tokens: 5,
+            limit: 16,
+        })
+    );
     assert!(matches!(
-        admission_decision(&req, 16),
-        AdmissionDecision::Reject(message)
-            if message.contains("context") && message.contains("total=17")
+        admission_decision(&pending("overflow", 12, usize::MAX), 16),
+        AdmissionDecision::Reject(RejectReason::ContextLength { .. })
     ));
 }
 
 #[test]
 fn active_cap_defers_in_fcfs_order() {
-    let mut pending = VecDeque::new();
-    pending.push_back(request("first", 2, 1).0);
-    pending.push_back(request("second", 2, 1).0);
-    pending.push_back(request("third", 2, 1).0);
+    let mut queue = VecDeque::new();
+    queue.push_back(pending("first", 2, 1));
+    queue.push_back(pending("second", 2, 1));
+    queue.push_back(pending("third", 2, 1));
 
-    let batch = take_admission_batch(&mut pending, 1, 3, 16);
+    let batch = take_admission_batch(&mut queue, 1, 3, 16);
 
     assert_eq!(
-        batch
-            .admitted
-            .iter()
-            .map(|req| req.request_id.as_deref())
-            .collect::<Vec<_>>(),
+        batch.admitted.iter().map(label).collect::<Vec<_>>(),
         vec![Some("first"), Some("second")]
     );
     assert!(batch.rejected.is_empty());
     assert!(batch.finished.is_empty());
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].request_id.as_deref(), Some("third"));
+    assert_eq!(queue.len(), 1);
+    assert_eq!(label(&queue[0]), Some("third"));
 }
 
 #[test]
 fn terminal_requests_do_not_wait_for_active_capacity() {
-    let mut pending = VecDeque::new();
-    pending.push_back(request("zero", 2, 0).0);
-    let (mut invalid, _rx) = request("invalid", 2, 1);
-    invalid.logprobs = Some(1);
-    pending.push_back(invalid);
-    pending.push_back(request("valid", 2, 1).0);
+    let mut queue = VecDeque::new();
+    queue.push_back(pending("zero", 2, 0));
+    let mut invalid = pending("invalid", 2, 1);
+    invalid.request.logprobs = Some(1);
+    queue.push_back(invalid);
+    queue.push_back(pending("valid", 2, 1));
 
-    let batch = take_admission_batch(&mut pending, 8, 8, 16);
+    let batch = take_admission_batch(&mut queue, 8, 8, 16);
 
     assert!(batch.admitted.is_empty());
     assert_eq!(batch.finished.len(), 1);
-    assert_eq!(batch.finished[0].request_id.as_deref(), Some("zero"));
+    assert_eq!(label(&batch.finished[0]), Some("zero"));
     assert_eq!(batch.rejected.len(), 1);
-    assert_eq!(batch.rejected[0].0.request_id.as_deref(), Some("invalid"));
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].request_id.as_deref(), Some("valid"));
+    assert_eq!(label(&batch.rejected[0].0), Some("invalid"));
+    assert_eq!(queue.len(), 1);
+    assert_eq!(label(&queue[0]), Some("valid"));
 }
 
 #[test]
 fn invalid_request_does_not_block_later_admission_when_cap_has_room() {
-    let mut pending = VecDeque::new();
-    let (mut invalid, _rx) = request("invalid", 2, 1);
-    invalid.logprobs = Some(1);
-    pending.push_back(invalid);
-    pending.push_back(request("valid", 2, 1).0);
+    let mut queue = VecDeque::new();
+    let mut invalid = pending("invalid", 2, 1);
+    invalid.request.logprobs = Some(1);
+    queue.push_back(invalid);
+    queue.push_back(pending("valid", 2, 1));
 
-    let batch = take_admission_batch(&mut pending, 0, 2, 16);
+    let batch = take_admission_batch(&mut queue, 0, 2, 16);
 
     assert_eq!(batch.rejected.len(), 1);
-    assert_eq!(batch.rejected[0].0.request_id.as_deref(), Some("invalid"));
+    assert_eq!(label(&batch.rejected[0].0), Some("invalid"));
     assert_eq!(batch.admitted.len(), 1);
-    assert_eq!(batch.admitted[0].request_id.as_deref(), Some("valid"));
-    assert!(pending.is_empty());
-}
-
-#[test]
-fn terminal_admission_events_keep_scheduler_contract() {
-    let (zero, mut zero_rx) = request("zero", 2, 0);
-    assert!(send_scheduled(&zero).is_ok());
-    let _ = zero.token_tx.send(TokenEvent::Finished {
-        finish_reason: FinishReason::Length,
-        prompt_tokens: zero.prompt_tokens.len(),
-        completion_tokens: 0,
-    });
-
-    assert!(matches!(
-        recv_event(&mut zero_rx),
-        TokenEvent::Scheduled { .. }
-    ));
-    assert!(matches!(
-        recv_event(&mut zero_rx),
-        TokenEvent::Finished {
-            finish_reason: FinishReason::Length,
-            completion_tokens: 0,
-            ..
-        }
-    ));
-
-    let (rejected, mut rejected_rx) = request("rejected", 2, 1);
-    assert!(send_scheduled(&rejected).is_ok());
-    let _ = rejected.token_tx.send(TokenEvent::Rejected {
-        message: "nope".to_string(),
-        prompt_tokens: rejected.prompt_tokens.len(),
-        completion_tokens: 0,
-    });
-
-    assert!(matches!(
-        recv_event(&mut rejected_rx),
-        TokenEvent::Scheduled { .. }
-    ));
-    assert!(matches!(
-        recv_event(&mut rejected_rx),
-        TokenEvent::Rejected {
-            completion_tokens: 0,
-            ..
-        }
-    ));
+    assert_eq!(label(&batch.admitted[0]), Some("valid"));
+    assert!(queue.is_empty());
 }
 
 #[test]
 fn immediate_prefill_finish_reports_existing_active_count() {
     let config = test_lite_config();
-    let (token_tx, mut token_rx) = TokenSink::standalone();
-    let mut state = active_state("one-token", token_tx, 3, 0, 11, &config);
-    state.max_tokens = 1;
+    let mut payload = None;
+    let outcomes = run_step(vec![request("one-token", 3, 1)], &[], |queued, ledger| {
+        let mut state = admitted(ledger, queued.into_iter().next().unwrap(), 0, &config);
+        assert!(state.emit_token_or_finish(ledger, 12, 2, 1));
+        payload = Some(http_trace_payload(
+            "one-token",
+            &state.trace,
+            state.prompt_len,
+            state.generated,
+            FinishReason::Length,
+            None,
+        ));
+    });
 
-    assert!(state.emit_token_or_finish(12, 2, 1));
-
-    match recv_event(&mut token_rx) {
-        TokenEvent::Token { id, .. } => assert_eq!(id, 12),
-        _ => panic!("expected first generated token"),
-    }
-    match recv_event(&mut token_rx) {
-        TokenEvent::Finished {
-            finish_reason,
-            completion_tokens,
+    assert_eq!(outcomes[0].tokens, [12]);
+    assert!(matches!(
+        outcomes[0].terminal,
+        Some(Terminal::Finished {
+            reason: FinishReason::Length,
+            stop_cause: None,
+            completion_tokens: 1,
             ..
-        } => {
-            assert_eq!(finish_reason, FinishReason::Length);
-            assert_eq!(completion_tokens, 1);
-        }
-        _ => panic!("expected terminal length event"),
-    }
-
-    let payload = http_trace_payload(
-        "one-token",
-        &state.trace,
-        state.prompt_len,
-        state.generated,
-        FinishReason::Length,
-        None,
-    );
+        })
+    ));
+    let payload = payload.unwrap();
     assert_eq!(payload["active_set_size_at_terminal"], 2);
     assert_eq!(payload["pending_queue_size_at_terminal"], 1);
     assert_eq!(payload["healthy_baseline_after_terminal"], false);
 }
 
 #[test]
-fn send_scheduled_returns_trace_when_client_is_closed() {
-    let (pending, rx) = request("closed-before-schedule", 2, 1);
-    drop(rx);
-
-    let scheduled = send_scheduled(&pending).expect_err("send should fail");
-
-    assert_eq!(
-        scheduled.queued_at_unix_s.to_bits(),
-        pending
-            .queued_at_unix_s
-            .unwrap_or(scheduled.scheduled_at_unix_s)
-            .to_bits()
-    );
-    assert!(scheduled.scheduled_at_unix_s > 0.0);
-}
-
-#[test]
-fn trace_request_id_falls_back_to_sink_tag() {
-    let (sink, _rx) = TokenSink::standalone();
-
-    assert_eq!(trace_request_id(None, &sink), sink.tag().as_ref());
-    assert_eq!(trace_request_id(Some("explicit"), &sink), "explicit");
+fn trace_request_id_falls_back_to_the_request_id() {
+    let mut req = pending("explicit", 1, 1);
+    assert_eq!(trace_request_id(&req), "explicit");
+    req.request.client_label = None;
+    req.id = RequestId::new(7);
+    assert_eq!(trace_request_id(&req), "req-7");
 }
 
 #[test]
 fn eos_retirement_is_independent_per_request() {
     let config = test_lite_config();
-    let (tx_stop, mut rx_stop) = TokenSink::standalone();
-    let (tx_live, mut rx_live) = TokenSink::standalone();
-    let mut stop_state = active_state("stop", tx_stop, 3, 1, 10, &config);
-    let mut live_state = active_state("live", tx_live, 2, 1, 11, &config);
+    let outcomes = run_step(
+        vec![request("stop", 3, 8), request("live", 2, 8)],
+        &[],
+        |queued, ledger| {
+            let mut queued = queued.into_iter();
+            let mut stop = admitted(ledger, queued.next().unwrap(), 1, &config);
+            let mut live = admitted(ledger, queued.next().unwrap(), 1, &config);
+            assert!(stop.emit_token_or_finish(ledger, EOS, 2, 0));
+            assert!(!live.emit_token_or_finish(ledger, 12, 2, 0));
+        },
+    );
 
-    assert!(stop_state.emit_token_or_finish(config.eos_token_ids[0], 2, 0));
-    assert!(!live_state.emit_token_or_finish(12, 2, 0));
+    assert_stopped(&outcomes[0], &[EOS], StopCause::Eos(EOS));
+    assert_eq!(outcomes[1].tokens, [12]);
+}
 
-    match recv_event(&mut rx_stop) {
-        TokenEvent::Finished {
-            finish_reason,
-            completion_tokens,
-            ..
-        } => {
-            assert_eq!(finish_reason, FinishReason::Stop);
-            assert_eq!(completion_tokens, 1);
-        }
-        _ => panic!("EOS request should finish without emitting EOS"),
-    }
-    match recv_event(&mut rx_live) {
-        TokenEvent::Token { id, .. } => assert_eq!(id, 12),
-        _ => panic!("live request should receive its own token"),
-    }
-    assert!(rx_live.try_recv().is_err());
+#[test]
+fn explicit_stop_tokens_end_the_request() {
+    let config = test_lite_config();
+    let mut stop_ids = request("stop-ids", 2, 8);
+    stop_ids.stop_policy = StopPolicy::new(EosPolicy::ModelDefault, vec![42]);
+    let mut ignore_eos = request("ignore-eos", 2, 8);
+    ignore_eos.stop_policy = StopPolicy::new(EosPolicy::Ignore, vec![42]);
+    let outcomes = run_step(vec![stop_ids, ignore_eos], &[], |queued, ledger| {
+        let mut queued = queued.into_iter();
+        let mut stop_ids = admitted(ledger, queued.next().unwrap(), 1, &config);
+        let mut ignore_eos = admitted(ledger, queued.next().unwrap(), 1, &config);
+        assert!(!stop_ids.emit_token_or_finish(ledger, 12, 2, 0));
+        assert!(stop_ids.emit_token_or_finish(ledger, 42, 2, 0));
+        assert!(!ignore_eos.emit_token_or_finish(ledger, EOS, 1, 0));
+        assert!(ignore_eos.emit_token_or_finish(ledger, 42, 1, 0));
+    });
+
+    assert_stopped(&outcomes[0], &[12, 42], StopCause::Token(42));
+    assert_stopped(&outcomes[1], &[EOS, 42], StopCause::Token(42));
 }
 
 #[test]
 fn batch_decoded_tokens_retire_eos_independently() {
     let config = test_lite_config();
-    let (tx_stop, mut rx_stop) = TokenSink::standalone();
-    let (tx_live, mut rx_live) = TokenSink::standalone();
-    let stop_state = active_state("stop", tx_stop, 3, 1, 10, &config);
-    let live_state = active_state("live", tx_live, 3, 1, 11, &config);
-
-    let mut active_remaining = 2;
-    let survivors = apply_decoded_tokens_to_rows(
-        vec![0, 1],
-        vec![stop_state, live_state],
-        vec![config.eos_token_ids[0], 12],
-        &mut active_remaining,
-        0,
+    let mut survivors = Vec::new();
+    let outcomes = run_step(
+        vec![request("stop", 3, 8), request("live", 3, 8)],
+        &[],
+        |queued, ledger| {
+            let states: Vec<_> = queued
+                .into_iter()
+                .map(|queued| admitted(ledger, queued, 1, &config))
+                .collect();
+            let mut active_remaining = 2;
+            survivors = apply_decoded_tokens_to_rows(
+                ledger,
+                vec![0, 1],
+                states,
+                vec![EOS, 12],
+                &mut active_remaining,
+                0,
+            );
+            assert_eq!(active_remaining, 1);
+        },
     );
 
-    assert_eq!(active_remaining, 1);
     assert_eq!(survivors.len(), 1);
     assert_eq!(survivors[0].0, 1);
-    assert_eq!(survivors[0].1.request_id.as_deref(), Some("live"));
+    assert_eq!(survivors[0].1.label, "live");
     assert_eq!(survivors[0].1.generated, 2);
-    match recv_event(&mut rx_stop) {
-        TokenEvent::Finished {
-            finish_reason,
-            completion_tokens,
-            ..
-        } => {
-            assert_eq!(finish_reason, FinishReason::Stop);
-            assert_eq!(completion_tokens, 1);
-        }
-        _ => panic!("EOS row should finish without emitting EOS"),
-    }
-    match recv_event(&mut rx_live) {
-        TokenEvent::Token { id, .. } => assert_eq!(id, 12),
-        _ => panic!("live row should receive its decoded token"),
-    }
+    assert_stopped(&outcomes[0], &[EOS], StopCause::Eos(EOS));
+    assert_eq!(outcomes[1].tokens, [12]);
 }
 
 #[test]
-fn cancelled_token_sink_retires_request() {
+fn aborted_requests_retire_without_an_answer() {
     let config = test_lite_config();
-    let (stream_tx, mut stream_rx) = mpsc::unbounded_channel();
-    let cancelled = Arc::new(AtomicU8::new(RequestAbortReason::Cancelled as u8));
-    let sink = TokenSink::new(
-        RequestTag::from("cancelled"),
-        stream_tx,
-        Arc::clone(&cancelled),
+    let mut left = (0, 0);
+    let outcomes = run_step(
+        vec![
+            request("queued-aborted", 2, 4),
+            request("queued-live", 2, 4),
+            request("running-aborted", 2, 4),
+            request("running-live", 2, 4),
+        ],
+        &[0, 2],
+        |queued, ledger| {
+            let mut queued = queued.into_iter();
+            let mut queue: VecDeque<_> = queued
+                .by_ref()
+                .take(2)
+                .map(|queued| PendingRequest {
+                    id: queued.id,
+                    queued_at_unix_s: 1.0,
+                    request: queued.request,
+                })
+                .collect();
+            let mut active: Vec<_> = queued
+                .map(|queued| admitted(ledger, queued, 1, &config))
+                .collect();
+            retire_aborted(ledger, &mut queue, &mut active);
+            assert_eq!(label(&queue[0]), Some("queued-live"));
+            assert_eq!(active[0].label, "running-live");
+            left = (queue.len(), active.len());
+        },
     );
-    let mut state = active_state("cancelled", sink, 2, 1, 11, &config);
 
-    assert!(state.emit_token_or_finish(12, 1, 0));
-    assert!(stream_rx.try_recv().is_err());
-}
-
-#[test]
-fn closed_token_sink_retires_request() {
-    let config = test_lite_config();
-    let (sink, rx) = TokenSink::standalone();
-    drop(rx);
-    let mut state = active_state("closed", sink, 2, 1, 11, &config);
-
-    assert!(state.emit_token_or_finish(12, 1, 0));
+    assert_eq!(left, (1, 1));
+    for retired in [&outcomes[0], &outcomes[2]] {
+        assert!(retired.tokens.is_empty());
+        assert!(retired.terminal.is_none(), "{:?}", retired.terminal);
+    }
+    assert_written_off(&outcomes[1]);
+    assert_written_off(&outcomes[3]);
 }
 
 #[test]
 fn batch_decode_error_retires_all_active_requests() {
     let config = test_lite_config();
-    let (first_tx, mut first_rx) = TokenSink::standalone();
-    let (second_tx, mut second_rx) = TokenSink::standalone();
-    let active = vec![
-        active_state("first", first_tx, 3, 2, 11, &config),
-        active_state("second", second_tx, 4, 1, 12, &config),
-    ];
+    let outcomes = run_step(
+        vec![request("first", 3, 8), request("second", 4, 8)],
+        &[],
+        |queued, ledger| {
+            let states: Vec<_> = queued
+                .into_iter()
+                .map(|queued| admitted(ledger, queued, 1, &config))
+                .collect();
+            let mut active_remaining = 2;
+            retire_rows_with_error(ledger, states, "batch failed", &mut active_remaining, 0);
+            assert_eq!(active_remaining, 0);
+        },
+    );
 
-    let mut active_remaining = 2;
-    retire_rows_with_error(active, "batch failed", &mut active_remaining, 0);
-    assert_eq!(active_remaining, 0);
-
-    match recv_event(&mut first_rx) {
-        TokenEvent::Error {
-            message,
-            prompt_tokens,
-            completion_tokens,
-        } => {
-            assert_eq!(message, "batch failed");
-            assert_eq!(prompt_tokens, 3);
-            assert_eq!(completion_tokens, 2);
-        }
-        _ => panic!("first active request should receive batch error"),
-    }
-    match recv_event(&mut second_rx) {
-        TokenEvent::Error {
-            message,
-            prompt_tokens,
-            completion_tokens,
-        } => {
-            assert_eq!(message, "batch failed");
-            assert_eq!(prompt_tokens, 4);
-            assert_eq!(completion_tokens, 1);
-        }
-        _ => panic!("second active request should receive batch error"),
+    for (outcome, prompt) in outcomes.iter().zip([3, 4]) {
+        assert!(matches!(
+            &outcome.terminal,
+            Some(Terminal::Failed { message, prompt_tokens, .. })
+                if message == "batch failed" && *prompt_tokens == prompt
+        ));
     }
 }
 
 #[test]
 fn subgroup_decode_error_retires_only_group_rows() {
     let config = test_lite_config();
-    let (first_tx, mut first_rx) = TokenSink::standalone();
-    let (second_tx, mut second_rx) = TokenSink::standalone();
-    let (third_tx, mut third_rx) = TokenSink::standalone();
-    let first = active_state("first", first_tx, 3, 2, 11, &config);
-    let _untouched = active_state("second", second_tx, 4, 1, 12, &config);
-    let third = active_state("third", third_tx, 3, 2, 13, &config);
+    let outcomes = run_step(
+        vec![
+            request("first", 3, 8),
+            request("second", 4, 8),
+            request("third", 3, 8),
+        ],
+        &[],
+        |queued, ledger| {
+            let mut rows: Vec<_> = queued
+                .into_iter()
+                .map(|queued| admitted(ledger, queued, 2, &config))
+                .collect();
+            let third = rows.pop().unwrap();
+            let first = rows.remove(0);
+            let mut active_remaining = 3;
+            retire_rows_with_error(
+                ledger,
+                vec![first, third],
+                "group failed",
+                &mut active_remaining,
+                0,
+            );
+            assert_eq!(active_remaining, 1);
+        },
+    );
 
-    let mut active_remaining = 3;
-    retire_rows_with_error(vec![first, third], "group failed", &mut active_remaining, 0);
-    assert_eq!(active_remaining, 1);
-
-    match recv_event(&mut first_rx) {
-        TokenEvent::Error { message, .. } => assert_eq!(message, "group failed"),
-        _ => panic!("first subgroup row should receive decode error"),
-    }
-    assert!(second_rx.try_recv().is_err());
-    match recv_event(&mut third_rx) {
-        TokenEvent::Error { message, .. } => assert_eq!(message, "group failed"),
-        _ => panic!("third subgroup row should receive decode error"),
-    }
+    assert_failed(&outcomes[0], "group failed");
+    assert_written_off(&outcomes[1]);
+    assert_failed(&outcomes[2], "group failed");
 }
 
 #[test]
 fn cross_group_terminal_accounting_uses_shared_active_remaining() {
     let config = test_lite_config();
-    let (first_tx, mut first_rx) = TokenSink::standalone();
-    let (second_tx, mut second_rx) = TokenSink::standalone();
-    let (third_tx, mut third_rx) = TokenSink::standalone();
-    let first = active_state("first", first_tx, 3, 2, 11, &config);
-    let second = active_state("second", second_tx, 3, 2, 12, &config);
-    let mut third = active_state("third", third_tx, 3, 1, 13, &config);
-
-    let mut active_remaining = 3;
-    retire_rows_with_error(
-        vec![first, second],
-        "group failed",
-        &mut active_remaining,
-        0,
+    let outcomes = run_step(
+        vec![
+            request("first", 3, 8),
+            request("second", 3, 8),
+            request("third", 3, 8),
+        ],
+        &[],
+        |queued, ledger| {
+            let mut rows: Vec<_> = queued
+                .into_iter()
+                .map(|queued| admitted(ledger, queued, 2, &config))
+                .collect();
+            let mut third = rows.pop().unwrap();
+            let mut active_remaining = 3;
+            retire_rows_with_error(ledger, rows, "group failed", &mut active_remaining, 0);
+            assert_eq!(active_remaining, 1);
+            assert!(third.emit_token_or_finish(ledger, EOS, active_remaining.saturating_sub(1), 0));
+        },
     );
-    assert_eq!(active_remaining, 1);
 
-    assert!(third.emit_token_or_finish(
-        config.eos_token_ids[0],
-        active_remaining.saturating_sub(1),
-        0
-    ));
-    active_remaining = active_remaining.saturating_sub(1);
-    assert_eq!(active_remaining, 0);
-
-    let first_payload = match recv_event(&mut first_rx) {
-        TokenEvent::Error { .. } => http_trace_payload(
-            "first",
-            &trace(),
-            3,
-            2,
-            FinishReason::Error,
-            Some("group failed"),
-        ),
-        _ => panic!("first subgroup row should receive decode error"),
-    };
-    assert_eq!(first_payload["terminal_reason"], "error");
-    match recv_event(&mut second_rx) {
-        TokenEvent::Error { message, .. } => assert_eq!(message, "group failed"),
-        _ => panic!("second subgroup row should receive decode error"),
-    }
-    match recv_event(&mut third_rx) {
-        TokenEvent::Finished { finish_reason, .. } => {
-            assert_eq!(finish_reason, FinishReason::Stop);
-        }
-        _ => panic!("third row should finish independently"),
-    }
+    assert_failed(&outcomes[0], "group failed");
+    assert_failed(&outcomes[1], "group failed");
+    assert_stopped(&outcomes[2], &[EOS], StopCause::Eos(EOS));
+    let payload = http_trace_payload(
+        "first",
+        &trace(),
+        3,
+        2,
+        FinishReason::Error,
+        Some("group failed"),
+    );
+    assert_eq!(payload["terminal_reason"], "error");
 }
 
 #[test]
@@ -555,62 +624,38 @@ fn http_trace_payload_counts_total_and_batched_decode_steps() {
 #[test]
 fn terminal_reason_labels_are_machine_readable() {
     let trace = trace();
+    let label = |error: &str| {
+        http_trace_payload("req", &trace, 2, 1, FinishReason::Error, Some(error))["terminal_reason"]
+            .clone()
+    };
 
-    let cancelled = http_trace_payload(
-        "cancelled",
-        &trace,
-        2,
-        1,
-        FinishReason::Error,
-        Some("client cancelled before token emit"),
-    );
-    assert_eq!(cancelled["terminal_reason"], "cancelled");
-
-    let disconnected = http_trace_payload(
-        "disconnected",
-        &trace,
-        2,
-        1,
-        FinishReason::Error,
-        Some("client disconnected before token emit"),
-    );
-    assert_eq!(disconnected["terminal_reason"], "disconnected");
-
-    let rejected = http_trace_payload(
-        "rejected",
-        &trace,
-        2,
-        0,
-        FinishReason::Error,
-        Some(
-            "DeepSeek-V2-Lite EP=2 mixed serving gate does not return completion or prompt logprobs yet",
-        ),
-    );
-    assert_eq!(rejected["terminal_reason"], "rejected");
+    assert_eq!(label(&abort_message(1, "token emit")), "cancelled");
+    assert_eq!(label(&abort_message(0, "token emit")), "disconnected");
+    let unsupported = RejectReason::Unsupported {
+        feature: "completion or prompt logprobs".to_string(),
+    };
+    assert_eq!(label(&unsupported.to_string()), "rejected");
+    let context = RejectReason::ContextLength {
+        prompt_tokens: 12,
+        max_tokens: 5,
+        limit: 16,
+    };
+    assert_eq!(label(&context.to_string()), "rejected");
+    assert_eq!(label("batch failed"), "error");
 
     let length = http_trace_payload("length", &trace, 2, 1, FinishReason::Length, None);
     assert_eq!(length["terminal_reason"], "completed_length");
 }
 
 #[test]
-fn terminal_send_failure_message_distinguishes_cancel_from_disconnect() {
-    let (stream_tx, _stream_rx) = mpsc::unbounded_channel();
-    let cancelled_flag = Arc::new(AtomicU8::new(RequestAbortReason::Cancelled as u8));
-    let cancelled = TokenSink::new(
-        RequestTag::from("cancelled"),
-        stream_tx,
-        Arc::clone(&cancelled_flag),
-    );
+fn abort_message_splits_cancel_from_disconnect() {
     assert_eq!(
-        terminal_send_failure_message(&cancelled, "token emit"),
+        abort_message(1, "token emit"),
         "client cancelled before token emit"
     );
-
-    let (closed, closed_rx) = TokenSink::standalone();
-    drop(closed_rx);
     assert_eq!(
-        terminal_send_failure_message(&closed, "token emit"),
-        "client disconnected before token emit"
+        abort_message(0, "scheduled event"),
+        "client disconnected before scheduled event"
     );
 }
 
@@ -650,36 +695,34 @@ fn decode_grouping_batches_same_position_subgroups() {
     );
 }
 
+fn row(label: &str, prompt_len: usize, generated: usize, config: &Config) -> ActiveRequestState {
+    active_state(
+        RequestId::new(0),
+        request(label, prompt_len, 8),
+        generated,
+        10,
+        config,
+    )
+}
+
 #[test]
 fn common_decode_position_detects_only_uniform_positions() {
     let config = test_lite_config();
-    let (a_tx, _a_rx) = TokenSink::standalone();
-    let (b_tx, _b_rx) = TokenSink::standalone();
-    let (c_tx, _c_rx) = TokenSink::standalone();
 
-    let uniform = vec![
-        active_state("a", a_tx, 4, 1, 10, &config),
-        active_state("b", b_tx, 3, 2, 11, &config),
-    ];
+    let uniform = vec![row("a", 4, 1, &config), row("b", 3, 2, &config)];
     assert_eq!(common_decode_position(&uniform), Some(4));
 
-    let mixed = vec![
-        active_state("a", c_tx, 4, 1, 10, &config),
-        active_state("b", TokenSink::standalone().0, 5, 1, 11, &config),
-    ];
+    let mixed = vec![row("a", 4, 1, &config), row("b", 5, 1, &config)];
     assert_eq!(common_decode_position(&mixed), None);
 }
 
 #[test]
 fn take_decode_position_groups_preserves_original_indices() {
     let config = test_lite_config();
-    let (a_tx, _a_rx) = TokenSink::standalone();
-    let (b_tx, _b_rx) = TokenSink::standalone();
-    let (c_tx, _c_rx) = TokenSink::standalone();
     let mut active = vec![
-        active_state("a", a_tx, 4, 1, 10, &config), // position 4
-        active_state("b", b_tx, 4, 2, 11, &config), // position 5
-        active_state("c", c_tx, 2, 3, 12, &config), // position 4
+        row("a", 4, 1, &config), // position 4
+        row("b", 4, 2, &config), // position 5
+        row("c", 2, 3, &config), // position 4
     ];
 
     let groups = take_decode_position_groups(&mut active);
@@ -714,13 +757,10 @@ fn take_decode_position_groups_preserves_original_indices() {
 #[test]
 fn restore_surviving_rows_keeps_original_active_order() {
     let config = test_lite_config();
-    let (a_tx, _a_rx) = TokenSink::standalone();
-    let (b_tx, _b_rx) = TokenSink::standalone();
-    let (d_tx, _d_rx) = TokenSink::standalone();
     let survivors = vec![
-        (3, active_state("d", d_tx, 5, 1, 13, &config)),
-        (1, active_state("b", b_tx, 4, 1, 11, &config)),
-        (0, active_state("a", a_tx, 3, 1, 10, &config)),
+        (3, row("d", 5, 1, &config)),
+        (1, row("b", 4, 1, &config)),
+        (0, row("a", 3, 1, &config)),
     ];
 
     let restored = restore_surviving_rows(survivors);
@@ -728,8 +768,8 @@ fn restore_surviving_rows_keeps_original_active_order() {
     assert_eq!(
         restored
             .iter()
-            .map(|state| state.request_id.as_deref())
+            .map(|state| state.label.as_str())
             .collect::<Vec<_>>(),
-        vec![Some("a"), Some("b"), Some("d")]
+        vec!["a", "b", "d"]
     );
 }
