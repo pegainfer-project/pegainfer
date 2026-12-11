@@ -160,10 +160,10 @@ impl OwnedTensor {
         Self::build(shape, dtype, ptr, true)
     }
 
-    /// A descriptor whose handle is owned by a tensor list; only the backing
-    /// shape/stride arrays are owned here.
-    pub(crate) fn list_member(shape: &[i64], dtype: u32, ptr: *mut c_void) -> Result<Self> {
-        Self::build(shape, dtype, ptr, false)
+    /// Transfer ownership of the tensor handle to the list that now contains
+    /// it. The shape/stride arrays remain owned here and must outlive the list.
+    pub(crate) fn yield_to_list(&mut self) {
+        self.destroy_tensor = false;
     }
 
     fn build(shape: &[i64], dtype: u32, ptr: *mut c_void, destroy_tensor: bool) -> Result<Self> {
@@ -211,9 +211,19 @@ unsafe impl Sync for OwnedTensor {}
 pub(crate) struct OwnedTensorList(*mut sys::aclTensorList);
 
 impl OwnedTensorList {
-    pub(crate) fn new(members: &[*const sys::aclTensor]) -> Result<Self> {
-        let list = sys::aclCreateTensorList(members.as_ptr(), members.len());
+    /// Create a list and transfer ownership of each member's tensor handle to
+    /// it. If list creation fails, the members still own their handles and
+    /// release them on drop.
+    pub(crate) fn adopt(members: &mut [OwnedTensor]) -> Result<Self> {
+        let ptrs: Vec<*const sys::aclTensor> = members
+            .iter()
+            .map(|member| member.as_ptr().cast_const())
+            .collect();
+        let list = sys::aclCreateTensorList(ptrs.as_ptr(), ptrs.len());
         ensure!(!list.is_null(), "aclCreateTensorList returned null");
+        for member in members {
+            member.yield_to_list();
+        }
         Ok(Self(list))
     }
 

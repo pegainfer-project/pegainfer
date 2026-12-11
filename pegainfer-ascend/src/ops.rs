@@ -778,12 +778,12 @@ pub fn attention(
                 sys::ACL_BF16,
                 q_ptr as *mut c_void,
             )?;
-            let tc = OwnedTensor::list_member(
+            let mut tc = OwnedTensor::new(
                 &[1, s.kv_heads as i64, s.context as i64, s.dim as i64],
                 sys::ACL_BF16,
                 keys_ptr as *mut c_void,
             )?;
-            let tv = OwnedTensor::list_member(
+            let mut tv = OwnedTensor::new(
                 &[1, s.kv_heads as i64, s.context as i64, s.dim as i64],
                 sys::ACL_BF16,
                 values_ptr as *mut c_void,
@@ -793,10 +793,11 @@ pub fn attention(
                 sys::ACL_BF16,
                 out_ptr as *mut c_void,
             )?;
-            let karr = [tc.as_ptr().cast_const()];
-            let varr = [tv.as_ptr().cast_const()];
-            let klist = OwnedTensorList::new(&karr)?;
-            let vlist = OwnedTensorList::new(&varr)?;
+            // Each K/V descriptor owns its handle until its list exists; only
+            // then does the list take it over. A failure before that point frees
+            // the handle through `OwnedTensor`, so a partial build cannot leak.
+            let klist = OwnedTensorList::adopt(std::slice::from_mut(&mut tc))?;
+            let vlist = OwnedTensorList::adopt(std::slice::from_mut(&mut tv))?;
             // CANN 9.2.1 double-frees when a tensor list and a tensor it
             // contains are both destroyed, so `lists` owns the K/V handles,
             // `members` keeps their arrays alive, and `tensors` owns the
