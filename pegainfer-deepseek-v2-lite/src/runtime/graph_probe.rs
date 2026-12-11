@@ -171,6 +171,7 @@ impl DeepSeekV2LiteEp2Generator {
         trace_graph_probe("run probe prefill");
         let first_token = self.prefill_next_token(
             prompt_tokens,
+            0,
             &mut prefill_cache,
             &mut stats,
             &mut attribution,

@@ -2,7 +2,7 @@
 
 > **TL;DR:** DeepSeek-V2-Lite has single-node EP2 correctness, request-lifecycle reliability, direct diagnostics, retained HTTP SLO reporting, and a retained #465 short-shape soak baseline. Production readiness still requires bounded device KV ownership, long-prefill scheduling, ratified budgets, and explicit deployment limits.
 >
-> Last touched: 2026-07
+> Last touched: 2026-12
 
 ## Product Boundary
 
@@ -74,7 +74,7 @@ Primary issue: #635. Done for NCCL steady decode; see `device-attention.md`.
 
 Primary issue: #452.
 
-- Add bounded prefill work per scheduler step and protect active decode from starvation.
+- Bounded prefill per scheduler step is in place: a step prefills a fixed number of prompt attention pairs and running requests decode between a long prompt's chunks. Prefill attention still runs on one host core and grows with the square of the prompt, so a long prompt's time to first token stays high.
 - Reserve capacity before admission and reject impossible contexts explicitly.
 - Use #466 mixed and long rows as regression evidence, then add issue-specific long-context gates where needed.
 

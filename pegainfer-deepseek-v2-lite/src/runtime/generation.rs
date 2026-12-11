@@ -325,8 +325,13 @@ impl DeepSeekV2LiteEp2Generator {
         let mut prefill_next_token_us = Vec::with_capacity(batch_size);
 
         for row in 0..batch_size {
-            let next =
-                self.prefill_next_token(prompt_tokens, &mut caches[row], &mut stats, attribution)?;
+            let next = self.prefill_next_token(
+                prompt_tokens,
+                0,
+                &mut caches[row],
+                &mut stats,
+                attribution,
+            )?;
             self.attach_device_kv(&mut caches[row])?;
             prefill_next_token_us.push(duration_micros(generation_start.elapsed()));
             generated[row].push(next);
@@ -404,7 +409,7 @@ impl DeepSeekV2LiteEp2Generator {
         let mut generated = Vec::with_capacity(max_new_tokens);
         let prefill_start = Instant::now();
         let mut next =
-            self.prefill_next_token(prompt_tokens, &mut cache, &mut stats, attribution)?;
+            self.prefill_next_token(prompt_tokens, 0, &mut cache, &mut stats, attribution)?;
         self.attach_device_kv(&mut cache)?;
         attribution.set_prefill_next_token(prefill_start.elapsed());
         let mut finish_reason = FinishReason::Length;
@@ -443,9 +448,12 @@ impl DeepSeekV2LiteEp2Generator {
         })
     }
 
+    /// Extend `cache` with `prompt_tokens`, the prompt from `start_pos` on,
+    /// and return the greedy token after them.
     pub(crate) fn prefill_next_token(
         &mut self,
         prompt_tokens: &[u32],
+        start_pos: usize,
         cache: &mut DecodeCache,
         stats: &mut GenerationStats,
         attribution: &mut DecodeAttributionProfile,
@@ -458,7 +466,15 @@ impl DeepSeekV2LiteEp2Generator {
             None,
             || self.embed_tokens(prompt_tokens),
         )?;
-        hidden = self.forward_layers(hidden, 0, cache, stats, attribution, "prefill", Some(0))?;
+        hidden = self.forward_layers(
+            hidden,
+            start_pos,
+            cache,
+            stats,
+            attribution,
+            "prefill",
+            Some(0),
+        )?;
         attribution.record_result(
             "prefill",
             "sample_last_token",

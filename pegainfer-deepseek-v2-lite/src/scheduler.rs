@@ -40,11 +40,30 @@ use crate::runtime::GenerationStats;
 
 pub(crate) const DEFAULT_MAX_ACTIVE_REQUESTS: usize = 8;
 
+/// Prompt attention pairs one step prefills. Prefill attention runs on the
+/// host, one query against each position up to its own, so its cost grows
+/// with these pairs. Bounding them keeps every step well inside the
+/// frontend's heartbeat timeout: a short prompt prefills whole, a long one a
+/// chunk per step that shrinks as it goes deeper, and running requests decode
+/// between its chunks.
+pub(crate) const PREFILL_PAIRS_PER_STEP: usize = 1 << 16;
+
 pub(crate) struct MixedRequestScheduler {
     generator: DeepSeekV2LiteEp2Generator,
     pending: VecDeque<PendingRequest>,
+    prefilling: Option<PrefillingRequest>,
     active: Vec<ActiveRequestState>,
     max_active_requests: usize,
+}
+
+/// An admitted request whose prompt has more chunks to prefill.
+struct PrefillingRequest {
+    pending: PendingRequest,
+    scheduled: ScheduledTrace,
+    started: Instant,
+    cache: DecodeCache,
+    stats: GenerationStats,
+    prefilled: usize,
 }
 
 struct PendingRequest {
@@ -96,8 +115,19 @@ impl Scheduler for MixedRequestScheduler {
     }
 
     fn step(&mut self, ledger: &mut RequestLedger) -> Result<()> {
-        retire_aborted(ledger, &mut self.pending, &mut self.active);
-        self.admit_ready_requests(ledger);
+        retire_aborted(
+            ledger,
+            &mut self.pending,
+            &mut self.prefilling,
+            &mut self.active,
+        );
+        let budget = match self.prefilling.take() {
+            Some(prefilling) => {
+                PREFILL_PAIRS_PER_STEP.saturating_sub(self.prefill_chunk(prefilling, ledger))
+            }
+            None => PREFILL_PAIRS_PER_STEP,
+        };
+        self.admit_ready_requests(ledger, budget);
         if !self.active.is_empty() {
             self.decode_round(ledger);
         }
@@ -106,7 +136,7 @@ impl Scheduler for MixedRequestScheduler {
 
     fn metrics(&self) -> SchedulerMetrics {
         SchedulerMetrics {
-            num_running_reqs: self.active.len() as u64,
+            num_running_reqs: (self.active.len() + usize::from(self.prefilling.is_some())) as u64,
             num_waiting_reqs: self.pending.len() as u64,
             ..SchedulerMetrics::default()
         }
@@ -123,18 +153,21 @@ impl MixedRequestScheduler {
         Self {
             generator,
             pending: VecDeque::new(),
+            prefilling: None,
             active: Vec::new(),
             max_active_requests: DEFAULT_MAX_ACTIVE_REQUESTS,
         }
     }
 
-    fn admit_ready_requests(&mut self, ledger: &mut RequestLedger) {
+    fn admit_ready_requests(&mut self, ledger: &mut RequestLedger, budget: usize) {
         let supported_context = self.generator.config().supported_plain_rope_context();
         let batch = take_admission_batch(
             &mut self.pending,
-            self.active.len(),
+            self.active.len() + usize::from(self.prefilling.is_some()),
             self.max_active_requests,
             supported_context,
+            budget,
+            PREFILL_PAIRS_PER_STEP,
         );
 
         for (pending, reason) in batch.rejected {
@@ -169,55 +202,92 @@ impl MixedRequestScheduler {
                 self.pending.push_front(pending);
                 break;
             }
-            if let Some(active) = self.prefill_request(pending, ledger) {
-                self.active.push(active);
+            // The frontend may abort a request while an earlier one prefills.
+            if ledger.is_aborted(pending.id) {
+                log_schedule_disconnect_trace(
+                    &pending,
+                    &scheduled_trace(&pending),
+                    self.active.len(),
+                    self.pending.len(),
+                );
+                ledger.retire(pending.id);
+                continue;
             }
+            let scheduled = scheduled_trace(&pending);
+            ledger.admit(pending.id);
+            let prefilling = PrefillingRequest {
+                cache: DecodeCache::new(self.generator.config()),
+                stats: self
+                    .generator
+                    .new_generation_stats(pending.request.prompt_tokens.len()),
+                started: Instant::now(),
+                prefilled: 0,
+                scheduled,
+                pending,
+            };
+            self.prefill_chunk(prefilling, ledger);
         }
     }
 
-    fn prefill_request(
+    /// Prefill the request's next chunk and return its attention pairs. A request
+    /// whose prompt ends here ships its first token and joins the active set;
+    /// one with more prompt left waits for the next step.
+    fn prefill_chunk(
         &mut self,
-        pending: PendingRequest,
+        mut prefilling: PrefillingRequest,
         ledger: &mut RequestLedger,
-    ) -> Option<ActiveRequestState> {
-        let prompt_len = pending.request.prompt_tokens.len();
-        let scheduled = scheduled_trace(&pending);
-        ledger.admit(pending.id);
-
-        let prefill_start = Instant::now();
-        let mut cache = DecodeCache::new(self.generator.config());
-        let mut stats = self.generator.new_generation_stats(prompt_len);
+    ) -> usize {
+        let prompt = &prefilling.pending.request.prompt_tokens;
+        let start = prefilling.prefilled;
+        let end = start + prefill_chunk_len(start, prompt.len() - start, PREFILL_PAIRS_PER_STEP);
         let mut attribution = DecodeAttributionProfile::disabled();
-        let next = match self
+        let next = self
             .generator
             .prefill_next_token(
-                &pending.request.prompt_tokens,
-                &mut cache,
-                &mut stats,
+                &prompt[start..end],
+                start,
+                &mut prefilling.cache,
+                &mut prefilling.stats,
                 &mut attribution,
             )
             .and_then(|token| {
-                self.generator.attach_device_kv(&mut cache)?;
+                if end == prompt.len() {
+                    self.generator.attach_device_kv(&mut prefilling.cache)?;
+                }
                 Ok(token)
-            }) {
+            });
+        let next = match next {
+            Ok(_) if end < prompt.len() => {
+                prefilling.prefilled = end;
+                self.prefilling = Some(prefilling);
+                return prefill_pairs(start, end - start);
+            }
             Ok(token) => token,
             Err(err) => {
                 let message = err.to_string();
                 log_prefill_error_trace(
-                    &pending,
-                    &scheduled,
-                    prompt_len,
-                    prefill_start.elapsed().as_secs_f64() * 1000.0,
+                    &prefilling.pending,
+                    &prefilling.scheduled,
+                    prompt.len(),
+                    prefilling.started.elapsed().as_secs_f64() * 1000.0,
                     &message,
                     self.active.len(),
                     self.pending.len(),
                 );
-                ledger.fail(pending.id, message);
-                return None;
+                ledger.fail(prefilling.pending.id, message);
+                return prefill_pairs(start, end - start);
             }
         };
         let prefill_done_unix_s = unix_now_s();
-        let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+        let prefill_ms = prefilling.started.elapsed().as_secs_f64() * 1000.0;
+        let PrefillingRequest {
+            pending,
+            scheduled,
+            cache,
+            stats,
+            ..
+        } = prefilling;
+        let prompt_len = pending.request.prompt_tokens.len();
 
         let mut active = ActiveRequestState {
             id: pending.id,
@@ -243,10 +313,10 @@ impl MixedRequestScheduler {
             .trace
             .note_scheduler_state(self.active.len() + 1, self.pending.len());
 
-        if active.emit_token_or_finish(ledger, next, self.active.len(), self.pending.len()) {
-            return None;
+        if !active.emit_token_or_finish(ledger, next, self.active.len(), self.pending.len()) {
+            self.active.push(active);
         }
-        Some(active)
+        prefill_pairs(start, end - start)
     }
 
     fn decode_round(&mut self, ledger: &mut RequestLedger) {
@@ -471,6 +541,7 @@ impl MixedRequestScheduler {
 fn retire_aborted(
     ledger: &mut RequestLedger,
     pending: &mut VecDeque<PendingRequest>,
+    prefilling: &mut Option<PrefillingRequest>,
     active: &mut Vec<ActiveRequestState>,
 ) {
     let mut queued = pending.len();
@@ -483,6 +554,19 @@ fn retire_aborted(
         ledger.retire(req.id);
         false
     });
+
+    if let Some(req) = prefilling.take_if(|req| ledger.is_aborted(req.pending.id)) {
+        log_pending_terminal_trace(
+            &req.pending,
+            &req.scheduled,
+            FinishReason::Error,
+            0,
+            Some(&abort_message(0, "the end of its prefill")),
+            active.len(),
+            pending.len(),
+        );
+        ledger.retire(req.pending.id);
+    }
 
     let mut active_remaining = active.len();
     active.retain_mut(|state| {
@@ -574,6 +658,19 @@ impl ActiveRequestState {
         active_set_size_at_terminal: usize,
         pending_queue_size_at_terminal: usize,
     ) -> bool {
+        // An abort that lands during this step's prefill or decode retires the
+        // request before anything ships, as one that lands between steps does.
+        if ledger.is_aborted(self.id) {
+            let message = abort_message(self.generated, "token emit");
+            self.log_http_trace(
+                FinishReason::Error,
+                Some(&message),
+                active_set_size_at_terminal,
+                pending_queue_size_at_terminal,
+            );
+            ledger.retire(self.id);
+            return true;
+        }
         self.last_token = token;
         ledger.push_tokens(self.id, &[token], &[]);
         self.trace
@@ -743,11 +840,32 @@ fn log_http_trace(
     info!("pegainfer_http_trace {payload}");
 }
 
+/// Attention pairs of prefilling `len` prompt tokens from position `start`.
+fn prefill_pairs(start: usize, len: usize) -> usize {
+    len * start + len * (len + 1) / 2
+}
+
+/// Prompt tokens from position `start`, at least one and at most `remaining`,
+/// whose prefill fits `pairs`.
+fn prefill_chunk_len(start: usize, remaining: usize, pairs: usize) -> usize {
+    let mut len = 1;
+    while len < remaining && prefill_pairs(start, len + 1) <= pairs {
+        len += 1;
+    }
+    len
+}
+
+/// Take the queue's head in order while slots and the step's prefill
+/// `budget` of attention pairs last. A prompt that fits `per_step` prefills
+/// whole in this step. A longer one starts only on an untouched budget, so its
+/// chunks fall on the same boundaries however the steps around it run.
 fn take_admission_batch(
     pending: &mut VecDeque<PendingRequest>,
     active_len: usize,
     max_active_requests: usize,
     supported_context: usize,
+    mut budget: usize,
+    per_step: usize,
 ) -> AdmissionBatch {
     let mut batch = AdmissionBatch {
         admitted: Vec::new(),
@@ -756,9 +874,18 @@ fn take_admission_batch(
     };
 
     while let Some(pending_req) = pending.pop_front() {
-        let can_admit = active_len + batch.admitted.len() < max_active_requests;
+        let pairs = prefill_pairs(0, pending_req.request.prompt_tokens.len());
+        let fits = if pairs <= per_step {
+            pairs <= budget
+        } else {
+            budget == per_step
+        };
+        let can_admit = active_len + batch.admitted.len() < max_active_requests && fits;
         match admission_decision(&pending_req, supported_context) {
-            AdmissionDecision::Admit if can_admit => batch.admitted.push(pending_req),
+            AdmissionDecision::Admit if can_admit => {
+                budget = budget.saturating_sub(pairs);
+                batch.admitted.push(pending_req);
+            }
             AdmissionDecision::Admit => {
                 pending.push_front(pending_req);
                 break;
