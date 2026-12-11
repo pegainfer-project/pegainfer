@@ -43,6 +43,7 @@ mod bridge;
 mod history;
 mod http;
 mod lora;
+mod qwen3_thinking;
 mod reasoning_effort;
 mod request_contract;
 pub use request_contract::greedy_text_routes;
@@ -486,9 +487,11 @@ where
     // The two request-shaping layers read the served checkpoint's template and
     // tokenizer, loaded once here; the server loads its own afterwards and
     // reports its own error if the model is genuinely broken.
+    let chat_template = qwen3_thinking::chat_template(&model_id).await;
     let backends = match load_model_backends(
         &model_id,
         LoadModelBackendsOptions {
+            chat_template: chat_template.clone(),
             language_model_only: true,
             ..Default::default()
         },
@@ -503,6 +506,7 @@ where
     };
     let effort_aliases = reasoning_effort::probe_effort_aliases(&model_id, backends.as_ref());
     let boundary = backends.map(|b| Arc::new(history::Boundary::new(&b)));
+    let prefill_thinking = chat_template.is_some();
 
     // Compose the caller's router extension (e.g. LoRA) underneath the
     // health/ready/metrics routes and the admission gate. The request-shaping
@@ -513,7 +517,7 @@ where
         let admission = admission.clone();
         move |router: Router| {
             let router = reasoning_effort::normalize_chat_requests(
-                history::mark_history(extend_router(router), boundary),
+                history::mark_history(extend_router(router), boundary, prefill_thinking),
                 effort_aliases,
             );
             http::routes(health_slot.clone(), metrics_slot, admission, router)
@@ -561,7 +565,7 @@ where
         tool_strict_level: None,
         structured_outputs_backend: StructuredOutputBackend::default(),
         renderer: RendererSelection::default(),
-        chat_template: None,
+        chat_template,
         default_chat_template_kwargs: None,
         reasoning_effort_map: HashMap::new(),
         // As in Python vLLM, a request that brings its own template is refused.
