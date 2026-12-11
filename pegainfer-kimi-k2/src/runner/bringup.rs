@@ -113,8 +113,11 @@ fn kimi_vram_reserve_bytes_override() -> Result<Option<usize>> {
 
 /// Worst-case transient prefill peak, mirroring `prefill_buffers.rs` and
 /// `moe_deepep.rs` buffer by buffer. TP8 runs an 8192-token NCCL MoE prefill;
-/// DP8 runs a 2048-token DeepEP prefill, with a conservative cached-prefix
-/// allowance on top of the 2048-token KV span.
+/// DP8 chunks prompts into <= 2048-token DeepEP steps across a context up to
+/// `KIMI_MAX_REQUEST_TOKENS` (8192). Because per-token `seq_len` scratch
+/// (~197 KiB) dominates `cached_tokens` gather/decompress scratch (~34 KiB),
+/// the worst-case vertex over `seq_len <= 2048, cached + seq <= 8192` is
+/// `(seq_len = 2048, cached_tokens = 6144, kv_len = 8192)`.
 fn kimi_prefill_peak_bytes(dims: &KimiLocalDims, is_deepep: bool) -> Result<usize> {
     let bf16 = std::mem::size_of::<half::bf16>();
     let f32_bytes = std::mem::size_of::<f32>();
@@ -122,8 +125,8 @@ fn kimi_prefill_peak_bytes(dims: &KimiLocalDims, is_deepep: bool) -> Result<usiz
     let (seq_len, kv_len, cached_tokens, block_size) = if is_deepep {
         (
             DEEPEP_MAX_DISPATCH_TOKENS,
-            DEEPEP_MAX_DISPATCH_TOKENS,
-            DEEPEP_MAX_DISPATCH_TOKENS,
+            KIMI_MAX_REQUEST_TOKENS,
+            KIMI_MAX_REQUEST_TOKENS - DEEPEP_MAX_DISPATCH_TOKENS,
             DEEPEP_MARLIN_BLOCK,
         )
     } else {
@@ -495,12 +498,7 @@ fn allocate_measured_kv_pool(
         Some(bytes) => bytes,
         None => kimi_default_vram_reserve_bytes(local_dims, is_deepep)?,
     };
-    let max_request_tokens = if is_deepep {
-        DEEPEP_MAX_DISPATCH_TOKENS
-    } else {
-        KIMI_MAX_REQUEST_TOKENS
-    };
-    let floor_pages = kimi_min_kv_pool_pages(max_request_tokens);
+    let floor_pages = kimi_min_kv_pool_pages(KIMI_MAX_REQUEST_TOKENS);
     let kv_pool_pages =
         kimi_measured_kv_pool_pages(min_free_bytes, reserve_bytes, floor_pages, override_pages)?;
     let bytes_per_page = kimi_kv_bytes_per_page();
@@ -728,7 +726,7 @@ mod tests {
     fn accepts_prompt(pages: usize, prompt_tokens: usize) -> bool {
         let pool = BlockPool::new(KIMI_KV_PAGE_SIZE, pages).expect("block pool");
         let req = request(vec![0u32; prompt_tokens], 1);
-        validate_kv_capacity(&req, pool.block_size(), pool.max_request_blocks(), None).is_ok()
+        validate_kv_capacity(&req, pool.block_size(), pool.max_request_blocks()).is_ok()
     }
 
     #[test]
@@ -737,17 +735,10 @@ mod tests {
     }
 
     #[test]
-    fn min_kv_pool_pages_covers_the_tp8_request_ceiling() {
-        assert_eq!(kimi_min_kv_pool_pages(8192), 514);
-        assert!(accepts_prompt(514, 8192));
-        assert!(!accepts_prompt(513, 8192));
-    }
-
-    #[test]
-    fn min_kv_pool_pages_covers_the_dp8_prompt_ceiling() {
-        assert_eq!(kimi_min_kv_pool_pages(2048), 130);
-        assert!(accepts_prompt(130, 2048));
-        assert!(!accepts_prompt(129, 2048));
+    fn min_kv_pool_pages_covers_the_request_ceiling() {
+        assert_eq!(kimi_min_kv_pool_pages(KIMI_MAX_REQUEST_TOKENS), 514);
+        assert!(accepts_prompt(514, KIMI_MAX_REQUEST_TOKENS));
+        assert!(!accepts_prompt(513, KIMI_MAX_REQUEST_TOKENS));
     }
 
     #[test]

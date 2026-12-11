@@ -238,7 +238,7 @@ enum KimiRankCommand {
         cached_tokens: usize,
         ep_recv_tokens: usize,
         kv_pages: KimiKvStepPages,
-        row: KimiRowOptions,
+        row: Option<KimiRowOptions>,
         seed: u64,
         resp: Sender<Result<KimiOneTokenForwardReport>>,
     },
@@ -415,7 +415,7 @@ impl KimiRankWorker {
         cached_tokens: usize,
         ep_recv_tokens: usize,
         kv_pages: KimiKvStepPages,
-        row: KimiRowOptions,
+        row: Option<KimiRowOptions>,
         seed: u64,
     ) -> Result<Receiver<Result<KimiOneTokenForwardReport>>> {
         let (resp_tx, resp_rx) = bounded(1);
