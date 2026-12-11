@@ -33,7 +33,7 @@ impl ForwardExecutor for Tp1Dp8ForwardExecutor {
         cached_tokens: usize,
         ep_recv_tokens: usize,
         kv_pages: &KimiKvStepPages,
-        row: KimiRowOptions,
+        row: Option<KimiRowOptions>,
         seed: u64,
     ) -> Result<KimiOneTokenForwardReport> {
         let response = self.worker.forward_prompt_next_token_async(
