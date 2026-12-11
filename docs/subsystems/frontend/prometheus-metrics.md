@@ -1,6 +1,6 @@
 # Prometheus /metrics via the vLLM frontend
 
-**TL;DR:** `/metrics` exposes request histograms for every model and engine gauges for schedulers that publish load: Qwen3, Qwen3.5 and Gemma 4 use one logical engine, while GLM5.2 EP8/DP8 uses eight rank-local engines and GLM5.2 TP8 uses one logical engine. The bridge forwards each partition's stats under the same identity the vLLM frontend uses for least-load routing.
+**TL;DR:** `/metrics` exposes request histograms for every model and engine gauges for schedulers that publish load: Qwen3, Qwen3.5, Gemma 4 and DeepSeek-V2-Lite use one logical engine, while GLM5.2 EP8/DP8 uses eight rank-local engines and GLM5.2 TP8 uses one logical engine. The bridge forwards each partition's stats under the same identity the vLLM frontend uses for least-load routing.
 
 Last touched: 2026-12
 
@@ -33,8 +33,8 @@ Qwen3 fills `SchedulerMetrics::prefix_cache` with token-granular totals, counted
 
 - `prefix_cache_queries/hits` and the external family for every in-tree model line except Qwen3 and Qwen3.5 (the others leave `SchedulerMetrics::prefix_cache` at `None`; an out-of-tree `Scheduler` can fill it; Qwen3.5 populates local joint-cache `queries` and `hits` when `--qwen35-prefix-cache-mib > 0` and leaves it `None` when disabled), and the by-reason waiting split (`reason="deferred"` is driven by a skipped-request counter we don't report; all waiting shows as `reason="capacity"`).
 - Per-GPU FLOPs/bytes estimates, KV-block residency histograms, cudagraph stats — the bridge sends `SchedulerStats::default()` for these fields.
-- Every legacy model crate whose scheduler doesn't publish a `LoadSnapshot` watch (currently deepseek and kimi) gets path 1 only; its engine gauges are absent, not lying-zero — the bridge skips the stats task for that partition when no watch exists.
+- `kv_cache_usage_perc` for DeepSeek-V2-Lite, which keeps one owned decode cache per request and reports no KV blocks. Its running and waiting gauges are live.
 
 ## Next step
 
-Next, wire the DeepSeek-V2-Lite and Kimi-K2 schedulers using the same recipe, and have the remaining in-tree engines with a prefix cache (Gemma 4's `PEGAINFER_PREFIX_CACHE`, GLM5.2) fill `SchedulerMetrics::prefix_cache`, and have the offload layer report which tier answered so Qwen3 can use `host`, `p2p` and `disk` instead of `external_unspecified`. A future partitioned model must expose its logical scheduler partitions instead of averaging them behind engine 0.
+Next, have the remaining in-tree engines with a prefix cache (Gemma 4's `PEGAINFER_PREFIX_CACHE`, GLM5.2) fill `SchedulerMetrics::prefix_cache`, and have the offload layer report which tier answered so Qwen3 can use `host`, `p2p` and `disk` instead of `external_unspecified`. A future partitioned model must expose its logical scheduler partitions instead of averaging them behind engine 0.

@@ -36,7 +36,7 @@ pub use attribution::SectionSample;
 pub use config::Config;
 use config::SUPPORTED_HIDDEN_SIZE;
 use ep::SUPPORTED_ROUTED_EXPERTS;
-use pegainfer_frontend::engine::EngineHandle;
+use pegainfer_frontend::engine::Engine;
 use pegainfer_frontend::engine::EngineLoadOptions;
 #[cfg(feature = "deepseek-v2-lite")]
 pub use runtime::BatchedGenerationResult;
@@ -75,12 +75,12 @@ fn probe_config_json(json: &serde_json::Value) -> Result<bool> {
 }
 
 #[cfg(feature = "deepseek-v2-lite")]
-pub fn start_engine(model_path: &Path, options: EngineLoadOptions) -> Result<EngineHandle> {
+pub fn start_engine(model_path: &Path, options: EngineLoadOptions) -> Result<Engine> {
     engine::start_engine(model_path, options)
 }
 
 #[cfg(not(feature = "deepseek-v2-lite"))]
-pub fn start_engine(_model_path: &Path, _options: EngineLoadOptions) -> Result<EngineHandle> {
+pub fn start_engine(_model_path: &Path, _options: EngineLoadOptions) -> Result<Engine> {
     anyhow::bail!(
         "DeepSeek-V2-Lite runtime is feature-gated; rebuild with --features deepseek-v2-lite"
     )
@@ -93,7 +93,7 @@ pub fn start_engine(_model_path: &Path, _options: EngineLoadOptions) -> Result<E
 /// in the attribution gate. The EP=2 topology (devices `0..1`) is fixed by the
 /// model, and `PEGAINFER_DSV2_LITE_EP_BACKEND` picks the EP backend.
 #[cfg(feature = "deepseek-v2-lite")]
-fn launch(model_path: &Path, cuda_graph: bool) -> Result<EngineHandle> {
+fn launch(model_path: &Path, cuda_graph: bool) -> Result<Engine> {
     if cuda_graph {
         log::warn!("DeepSeek V2 Lite does not support CUDA Graph; ignoring --cuda-graph=true");
     }
@@ -108,7 +108,7 @@ fn launch(model_path: &Path, cuda_graph: bool) -> Result<EngineHandle> {
 }
 
 #[cfg(not(feature = "deepseek-v2-lite"))]
-pub fn launch(_model_path: &Path, _cuda_graph: bool) -> Result<EngineHandle> {
+pub fn launch(_model_path: &Path, _cuda_graph: bool) -> Result<Engine> {
     anyhow::bail!(
         "DeepSeek-V2-Lite runtime is feature-gated; rebuild with --features deepseek-v2-lite"
     )

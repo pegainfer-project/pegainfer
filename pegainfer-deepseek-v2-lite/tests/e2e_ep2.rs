@@ -5,24 +5,26 @@
 //! not measure serving latency, throughput, SLO compliance, soak behavior, or
 //! production readiness; those claims belong to retained benchmark artifacts.
 
+use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::Barrier;
-use std::thread;
 
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 use pegainfer_deepseek_v2_lite::DeepSeekV2LiteEp2Generator;
 use pegainfer_frontend::engine::EngineLoadOptions;
+use pegainfer_frontend::engine::EosPolicy;
 use pegainfer_frontend::engine::FinishReason;
-use pegainfer_frontend::engine::GenerateRequest;
-use pegainfer_frontend::engine::TokenEvent;
-use pegainfer_frontend::engine::TokenSink;
-use pegainfer_frontend::engine::TokenStreamReceiver;
+use pegainfer_frontend::engine::LiveScheduler;
+use pegainfer_frontend::engine::Request;
+use pegainfer_frontend::engine::RequestId;
+use pegainfer_frontend::engine::StepReceiver;
+use pegainfer_frontend::engine::StopPolicy;
+use pegainfer_frontend::engine::Terminal;
 use pegainfer_frontend::sampler::SamplingParams;
 use serde::Deserialize;
 use sha2::Digest;
@@ -615,45 +617,24 @@ fn run_mixed_serving_generation(model_path: &Path, model_path_label: &str) -> Re
     );
     drop(sequential);
 
-    let handle = pegainfer_deepseek_v2_lite::start_engine(
-        model_path,
-        EngineLoadOptions {
-            enable_cuda_graph: false,
-            device_ordinals: vec![0, 1],
-            seed: 42,
-            ..EngineLoadOptions::default()
-        },
-    )?;
+    let mut engine = ServingEngine::start(model_path)?;
 
-    let mut requests = Vec::with_capacity(encoded_cases.len());
-    let mut receivers = Vec::with_capacity(encoded_cases.len());
-    for (id, _prompt, prompt_tokens, max_tokens, ignore_eos) in encoded_cases {
-        let (token_tx, token_rx) = TokenSink::standalone();
-        let req = GenerateRequest {
-            trace_parent: None,
-            request_id: Some(id.clone()),
-            queued_at_unix_s: None,
-            data_parallel_rank: None,
-            prompt_tokens,
-            params: SamplingParams {
-                ignore_eos,
-                ..SamplingParams::default()
-            },
-            max_tokens,
-            lora_adapter: None,
-            kv_transfer_params: None,
-            token_tx,
-            logprobs: None,
-            prompt_logprobs: None,
-        };
-        receivers.push((id, token_rx));
-        requests.push(req);
-    }
-    submit_concurrently(&handle, requests)?;
-
-    let mut actual = Vec::with_capacity(receivers.len());
-    for (id, mut token_rx) in receivers {
-        let (tokens, finish_reason) = drain_engine_stream(&id, &mut token_rx)?;
+    let hello = encoded_cases
+        .iter()
+        .zip(&expected)
+        .find(|((id, ..), _)| id == "mixed-hello")
+        .map(|((_, _, prompt_tokens, ..), (_, tokens, _))| (prompt_tokens.clone(), tokens.clone()))
+        .context("mixed-hello case missing")?;
+    let requests = encoded_cases
+        .into_iter()
+        .map(|(id, _prompt, prompt_tokens, max_tokens, ignore_eos)| {
+            let request = greedy_request(&id, prompt_tokens, max_tokens, ignore_eos);
+            (id, request)
+        })
+        .collect();
+    let mut actual = Vec::with_capacity(expected.len());
+    for (id, served) in engine.serve(requests)? {
+        let (tokens, finish_reason) = served.finished(&id)?;
         actual.push((id, tokens, finish_reason));
     }
 
@@ -663,20 +644,23 @@ fn run_mixed_serving_generation(model_path: &Path, model_path_label: &str) -> Re
     );
 
     run_mixed_serving_position_fallback(
-        &handle,
+        &mut engine,
         fallback_encoded,
         &fallback_expected,
         &mut actual,
     )?;
 
     run_mixed_serving_rejection_isolation(
-        &handle,
+        &mut engine,
         isolation_id,
         isolation_prompt_tokens,
         &isolation_expected.tokens,
         isolation_expected.finish_reason,
         &mut actual,
     )?;
+
+    run_mixed_serving_stop_token(&mut engine, hello.0, &hello.1, &mut actual)?;
+    engine.shut_down()?;
 
     println!(
         "{}",
@@ -706,41 +690,153 @@ fn run_mixed_serving_generation(model_path: &Path, model_path_label: &str) -> Re
     Ok(())
 }
 
+fn greedy_request(
+    case_id: &str,
+    prompt_tokens: Vec<u32>,
+    max_tokens: usize,
+    ignore_eos: bool,
+) -> Request {
+    let eos = if ignore_eos {
+        EosPolicy::Ignore
+    } else {
+        EosPolicy::ModelDefault
+    };
+    Request {
+        prompt_tokens,
+        params: SamplingParams::default(),
+        history_tokens: None,
+        history_marks: Vec::new(),
+        stop_policy: StopPolicy::new(eos, Vec::new()),
+        max_tokens,
+        lora_adapter: None,
+        kv_transfer_params: None,
+        logprobs: None,
+        prompt_logprobs: None,
+        trace_parent: None,
+        client_label: Some(Arc::from(case_id)),
+    }
+}
+
+/// How the engine answered one request.
+enum Served {
+    Finished(Vec<u32>, FinishReason),
+    Rejected(String),
+    Failed(String),
+}
+
+impl Served {
+    fn finished(self, case_id: &str) -> Result<(Vec<u32>, FinishReason)> {
+        match self {
+            Self::Finished(tokens, finish_reason) => Ok((tokens, finish_reason)),
+            Self::Rejected(message) => {
+                anyhow::bail!("mixed-serving case {case_id} rejected: {message}")
+            }
+            Self::Failed(message) => {
+                anyhow::bail!("mixed-serving case {case_id} failed: {message}")
+            }
+        }
+    }
+}
+
+/// The served engine's one scheduler and its step stream.
+struct ServingEngine {
+    scheduler: LiveScheduler,
+    steps: StepReceiver,
+}
+
+impl ServingEngine {
+    fn start(model_path: &Path) -> Result<Self> {
+        let mut engine = pegainfer_deepseek_v2_lite::start_engine(
+            model_path,
+            EngineLoadOptions {
+                enable_cuda_graph: false,
+                device_ordinals: vec![0, 1],
+                seed: 42,
+                ..EngineLoadOptions::default()
+            },
+        )?;
+        ensure!(
+            engine.schedulers.len() == 1,
+            "DeepSeek-V2-Lite serves through one scheduler, got {}",
+            engine.schedulers.len()
+        );
+        let mut scheduler = engine.schedulers.remove(0);
+        let steps = scheduler
+            .handle
+            .take_steps()
+            .context("a new engine hands out its step stream")?;
+        Ok(Self { scheduler, steps })
+    }
+
+    /// Submit every request back to back and wait for all of their terminals.
+    /// A stop finish ships its trigger token, which the sequential greedy
+    /// oracle leaves out, so it is dropped here.
+    fn serve(&mut self, requests: Vec<(String, Request)>) -> Result<Vec<(String, Served)>> {
+        let submitted: Vec<_> = requests
+            .into_iter()
+            .map(|(id, request)| (id, self.scheduler.handle.submit(request).id()))
+            .collect();
+        let mut tokens: HashMap<RequestId, Vec<u32>> = HashMap::new();
+        let mut served: HashMap<RequestId, Served> = HashMap::new();
+        while served.len() < submitted.len() {
+            let step = self
+                .steps
+                .blocking_recv()
+                .context("DeepSeek-V2-Lite scheduler closed its step stream")?;
+            for update in step.updates {
+                tokens.entry(update.id).or_default().extend(update.tokens);
+                let Some(terminal) = update.terminal else {
+                    continue;
+                };
+                let answer = match terminal {
+                    Terminal::Finished {
+                        reason, stop_cause, ..
+                    } => {
+                        let mut shipped = tokens.remove(&update.id).unwrap_or_default();
+                        if stop_cause.is_some() {
+                            shipped.pop();
+                        }
+                        Served::Finished(shipped, reason)
+                    }
+                    Terminal::Rejected { reason, .. } => Served::Rejected(reason.to_string()),
+                    Terminal::Failed { message, .. } => Served::Failed(message),
+                };
+                served.insert(update.id, answer);
+            }
+        }
+        Ok(submitted
+            .into_iter()
+            .map(|(id, request_id)| {
+                let answer = served.remove(&request_id).expect("every request answered");
+                (id, answer)
+            })
+            .collect())
+    }
+
+    fn shut_down(self) -> Result<()> {
+        let LiveScheduler { handle, join, .. } = self.scheduler;
+        drop(handle);
+        join.join()
+            .map_err(|_| anyhow::anyhow!("DeepSeek-V2-Lite scheduler thread panicked"))
+    }
+}
+
 fn run_mixed_serving_position_fallback(
-    handle: &pegainfer_frontend::engine::EngineHandle,
+    engine: &mut ServingEngine,
     encoded_cases: Vec<(String, Vec<u32>, usize, bool)>,
     expected: &[(String, Vec<u32>, FinishReason)],
     actual: &mut Vec<(String, Vec<u32>, FinishReason)>,
 ) -> Result<()> {
-    let mut requests = Vec::with_capacity(encoded_cases.len());
-    let mut receivers = Vec::with_capacity(encoded_cases.len());
-    for (id, prompt_tokens, max_tokens, ignore_eos) in encoded_cases {
-        let (token_tx, token_rx) = TokenSink::standalone();
-        let req = GenerateRequest {
-            trace_parent: None,
-            request_id: Some(id.clone()),
-            queued_at_unix_s: None,
-            data_parallel_rank: None,
-            prompt_tokens,
-            params: SamplingParams {
-                ignore_eos,
-                ..SamplingParams::default()
-            },
-            max_tokens,
-            lora_adapter: None,
-            kv_transfer_params: None,
-            token_tx,
-            logprobs: None,
-            prompt_logprobs: None,
-        };
-        receivers.push((id, token_rx));
-        requests.push(req);
-    }
-    submit_concurrently(handle, requests)?;
-
-    let mut fallback_actual = Vec::with_capacity(receivers.len());
-    for (id, mut token_rx) in receivers {
-        let (tokens, finish_reason) = drain_engine_stream(&id, &mut token_rx)?;
+    let requests = encoded_cases
+        .into_iter()
+        .map(|(id, prompt_tokens, max_tokens, ignore_eos)| {
+            let request = greedy_request(&id, prompt_tokens, max_tokens, ignore_eos);
+            (id, request)
+        })
+        .collect();
+    let mut fallback_actual = Vec::with_capacity(expected.len());
+    for (id, served) in engine.serve(requests)? {
+        let (tokens, finish_reason) = served.finished(&id)?;
         fallback_actual.push((id, tokens, finish_reason));
     }
 
@@ -752,100 +848,37 @@ fn run_mixed_serving_position_fallback(
     Ok(())
 }
 
-fn submit_concurrently(
-    handle: &pegainfer_frontend::engine::EngineHandle,
-    requests: Vec<GenerateRequest>,
-) -> Result<()> {
-    let barrier = Arc::new(Barrier::new(requests.len() + 1));
-    let mut threads = Vec::with_capacity(requests.len());
-    for req in requests {
-        let handle = handle.clone();
-        let barrier = Arc::clone(&barrier);
-        threads.push(thread::spawn(move || -> Result<()> {
-            barrier.wait();
-            handle
-                .submit(req)
-                .map_err(|_| anyhow::anyhow!("DeepSeek-V2-Lite mixed-serving engine closed"))?;
-            Ok(())
-        }));
-    }
-    barrier.wait();
-    for submit_thread in threads {
-        submit_thread
-            .join()
-            .map_err(|_| anyhow::anyhow!("mixed-serving submit thread panicked"))??;
-    }
-    Ok(())
-}
-
 fn run_mixed_serving_rejection_isolation(
-    handle: &pegainfer_frontend::engine::EngineHandle,
+    engine: &mut ServingEngine,
     valid_id: &str,
     valid_prompt_tokens: Vec<u32>,
     expected_tokens: &[u32],
     expected_finish_reason: FinishReason,
     actual: &mut Vec<(String, Vec<u32>, FinishReason)>,
 ) -> Result<()> {
-    let (invalid_tx, mut invalid_rx) = TokenSink::standalone();
-    let invalid_req = GenerateRequest {
-        trace_parent: None,
-        request_id: Some("mixed-invalid-logprobs".to_string()),
-        queued_at_unix_s: None,
-        data_parallel_rank: None,
-        prompt_tokens: vec![1, 2, 3],
-        params: SamplingParams::default(),
-        max_tokens: 4,
-        lora_adapter: None,
-        kv_transfer_params: None,
-        token_tx: invalid_tx,
-        logprobs: Some(1),
-        prompt_logprobs: None,
-    };
+    let mut invalid_req = greedy_request("mixed-invalid-logprobs", vec![1, 2, 3], 4, false);
+    invalid_req.logprobs = Some(1);
+    let valid_req = greedy_request(valid_id, valid_prompt_tokens, 6, false);
+    let mut served = engine
+        .serve(vec![
+            ("mixed-invalid-logprobs".to_string(), invalid_req),
+            (valid_id.to_string(), valid_req),
+        ])?
+        .into_iter();
 
-    let (valid_tx, mut valid_rx) = TokenSink::standalone();
-    let valid_req = GenerateRequest {
-        trace_parent: None,
-        request_id: Some(valid_id.to_string()),
-        queued_at_unix_s: None,
-        data_parallel_rank: None,
-        prompt_tokens: valid_prompt_tokens,
-        params: SamplingParams::default(),
-        max_tokens: 6,
-        lora_adapter: None,
-        kv_transfer_params: None,
-        token_tx: valid_tx,
-        logprobs: None,
-        prompt_logprobs: None,
-    };
-    submit_concurrently(handle, vec![invalid_req, valid_req])?;
-
-    let mut saw_rejection = false;
-    while let Some((_tag, event)) = invalid_rx.blocking_recv() {
-        match event {
-            TokenEvent::Scheduled { .. } => {}
-            TokenEvent::Rejected { message, .. } => {
-                ensure!(
-                    message.contains("logprobs"),
-                    "invalid request rejection should mention logprobs, got {message}"
-                );
-                saw_rejection = true;
-                break;
-            }
-            TokenEvent::Token { .. }
-            | TokenEvent::PromptTokens { .. }
-            | TokenEvent::KvTransfer { .. }
-            | TokenEvent::Finished { .. }
-            | TokenEvent::Error { .. } => {
-                anyhow::bail!("invalid mixed-serving request reached unexpected event")
-            }
-        }
+    match served.next() {
+        Some((_, Served::Rejected(message))) => ensure!(
+            message.contains("logprobs"),
+            "invalid request rejection should mention logprobs, got {message}"
+        ),
+        _ => anyhow::bail!("invalid mixed-serving request was not rejected"),
     }
-    ensure!(
-        saw_rejection,
-        "invalid mixed-serving request stream closed without Rejected"
-    );
 
-    let (tokens, finish_reason) = drain_engine_stream(valid_id, &mut valid_rx)?;
+    let (tokens, finish_reason) = served
+        .next()
+        .context("valid mixed-serving request missing")?
+        .1
+        .finished(valid_id)?;
     ensure!(
         tokens == expected_tokens && finish_reason == expected_finish_reason,
         "valid mixed-serving request drifted next to invalid request: actual_tokens={tokens:?} expected_tokens={expected_tokens:?} actual_finish={finish_reason:?} expected_finish={expected_finish_reason:?}"
@@ -858,32 +891,39 @@ fn run_mixed_serving_rejection_isolation(
     Ok(())
 }
 
-fn drain_engine_stream(
-    case_id: &str,
-    token_rx: &mut TokenStreamReceiver,
-) -> Result<(Vec<u32>, FinishReason)> {
-    let mut tokens = Vec::new();
-    loop {
-        match token_rx.blocking_recv() {
-            Some((
-                _tag,
-                TokenEvent::Scheduled { .. }
-                | TokenEvent::PromptTokens { .. }
-                | TokenEvent::KvTransfer { .. },
-            )) => {}
-            Some((_tag, TokenEvent::Token { id, .. })) => tokens.push(id),
-            Some((_tag, TokenEvent::Finished { finish_reason, .. })) => {
-                return Ok((tokens, finish_reason));
-            }
-            Some((_tag, TokenEvent::Error { message, .. })) => {
-                anyhow::bail!("mixed-serving case {case_id} failed: {message}")
-            }
-            Some((_tag, TokenEvent::Rejected { message, .. })) => {
-                anyhow::bail!("mixed-serving case {case_id} rejected: {message}")
-            }
-            None => anyhow::bail!("mixed-serving case {case_id} stream closed before Finished"),
-        }
-    }
+/// A request that names one of its greedy tokens as a stop token ends on the
+/// first time it decodes that token.
+fn run_mixed_serving_stop_token(
+    engine: &mut ServingEngine,
+    prompt_tokens: Vec<u32>,
+    greedy_tokens: &[u32],
+    actual: &mut Vec<(String, Vec<u32>, FinishReason)>,
+) -> Result<()> {
+    let id = "mixed-stop-token";
+    ensure!(
+        greedy_tokens.len() >= 3,
+        "mixed-hello produced {} greedy tokens and the stop token case needs 3",
+        greedy_tokens.len()
+    );
+    let stop = greedy_tokens[2];
+    let cut = greedy_tokens
+        .iter()
+        .position(|&token| token == stop)
+        .expect("the stop token is one of the greedy tokens");
+    let mut request = greedy_request(id, prompt_tokens, greedy_tokens.len(), false);
+    request.stop_policy = StopPolicy::new(EosPolicy::ModelDefault, vec![stop]);
+    let (tokens, finish_reason) = engine
+        .serve(vec![(id.to_string(), request)])?
+        .remove(0)
+        .1
+        .finished(id)?;
+    ensure!(
+        tokens == greedy_tokens[..cut] && finish_reason == FinishReason::Stop,
+        "stop token {stop} did not end the request: actual_tokens={tokens:?} expected_tokens={:?} actual_finish={finish_reason:?}",
+        &greedy_tokens[..cut]
+    );
+    actual.push((id.to_string(), tokens, finish_reason));
+    Ok(())
 }
 
 fn load_case_set_from_env() -> Result<Option<(PathBuf, Vec<GateCase>)>> {
