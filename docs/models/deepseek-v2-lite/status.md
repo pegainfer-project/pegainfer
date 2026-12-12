@@ -1,6 +1,6 @@
 # DeepSeek-V2-Lite Status And Benchmark Ledger
 
-> **TL;DR:** DeepSeek-V2-Lite keeps correctness, direct decode diagnostics, retained HTTP SLO reports, and sustained soak evidence as separate gates. NCCL MoE forwards with rows 1..8 now use device-routed pointer-batched experts with exact retained token/text outputs. HF/host-staged/NCCL exactness, HTTP lifecycle evidence, #466 SLO artifacts, and #465 host-staged/NCCL soak artifacts are retained without claiming parity or production readiness. The server launches it on the frontend step contract, so client stop token ids and `ignore_eos` reach its scheduler.
+> **TL;DR:** DeepSeek-V2-Lite keeps correctness, direct decode diagnostics, retained HTTP SLO reports, and sustained soak evidence as separate gates. NCCL MoE forwards with rows 1..8 now use device-routed pointer-batched experts with exact retained token/text outputs. HF/host-staged/NCCL exactness, HTTP lifecycle evidence, #466 SLO artifacts, and #465 host-staged/NCCL soak artifacts are retained without claiming parity or production readiness. The server launches it on the frontend step contract, so client stop token ids and `ignore_eos` reach its scheduler. Its scheduler bounds the prompt attention one step prefills, so a long prompt spreads over several steps, each well inside the frontend's heartbeat timeout, and running requests decode between its chunks.
 
 Last touched: 2026-12
 

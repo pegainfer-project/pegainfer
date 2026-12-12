@@ -46,6 +46,10 @@ fn label(req: &PendingRequest) -> Option<&str> {
     req.request.client_label.as_deref()
 }
 
+fn admitted_labels(batch: &AdmissionBatch) -> Vec<Option<&str>> {
+    batch.admitted.iter().map(label).collect()
+}
+
 fn trace() -> RequestTrace {
     RequestTrace::new(1.0, 2.0, 3.0, 4.0)
 }
@@ -262,7 +266,7 @@ fn active_cap_defers_in_fcfs_order() {
     queue.push_back(pending("second", 2, 1));
     queue.push_back(pending("third", 2, 1));
 
-    let batch = take_admission_batch(&mut queue, 1, 3, 16);
+    let batch = take_admission_batch(&mut queue, 1, 3, 16, 64, 64);
 
     assert_eq!(
         batch.admitted.iter().map(label).collect::<Vec<_>>(),
@@ -283,7 +287,7 @@ fn terminal_requests_do_not_wait_for_active_capacity() {
     queue.push_back(invalid);
     queue.push_back(pending("valid", 2, 1));
 
-    let batch = take_admission_batch(&mut queue, 8, 8, 16);
+    let batch = take_admission_batch(&mut queue, 8, 8, 16, 64, 64);
 
     assert!(batch.admitted.is_empty());
     assert_eq!(batch.finished.len(), 1);
@@ -302,13 +306,51 @@ fn invalid_request_does_not_block_later_admission_when_cap_has_room() {
     queue.push_back(invalid);
     queue.push_back(pending("valid", 2, 1));
 
-    let batch = take_admission_batch(&mut queue, 0, 2, 16);
+    let batch = take_admission_batch(&mut queue, 0, 2, 16, 64, 64);
 
     assert_eq!(batch.rejected.len(), 1);
     assert_eq!(label(&batch.rejected[0].0), Some("invalid"));
     assert_eq!(batch.admitted.len(), 1);
     assert_eq!(label(&batch.admitted[0]), Some("valid"));
     assert!(queue.is_empty());
+}
+
+#[test]
+fn admission_spends_at_most_one_step_of_prefill_pairs() {
+    // Eight prompt tokens make 36 attention pairs, one step's worth here.
+    let mut queue = VecDeque::new();
+    queue.push_back(pending("long", 12, 1));
+    queue.push_back(pending("short", 6, 1));
+    queue.push_back(pending("tiny", 2, 1));
+
+    // A prompt beyond one step starts only on an untouched budget.
+    assert!(
+        take_admission_batch(&mut queue, 0, 8, 16, 35, 36)
+            .admitted
+            .is_empty()
+    );
+    let batch = take_admission_batch(&mut queue, 0, 8, 16, 36, 36);
+    assert_eq!(admitted_labels(&batch), vec![Some("long")]);
+
+    // Shorter prompts prefill whole, in order, while the budget lasts.
+    assert!(
+        take_admission_batch(&mut queue, 1, 8, 16, 20, 36)
+            .admitted
+            .is_empty()
+    );
+    let batch = take_admission_batch(&mut queue, 1, 8, 16, 36, 36);
+    assert_eq!(admitted_labels(&batch), vec![Some("short"), Some("tiny")]);
+    assert!(queue.is_empty());
+}
+
+#[test]
+fn prefill_chunks_shrink_deeper_into_the_prompt() {
+    assert_eq!(prefill_pairs(0, 8), 36);
+    assert_eq!(prefill_chunk_len(0, 12, 36), 8);
+    assert_eq!(prefill_chunk_len(8, 4, 36), 3);
+    assert_eq!(prefill_chunk_len(0, 5, 36), 5);
+    // A step always makes progress, however deep the prompt.
+    assert_eq!(prefill_chunk_len(100, 50, 36), 1);
 }
 
 #[test]
@@ -452,7 +494,7 @@ fn aborted_requests_retire_without_an_answer() {
             let mut active: Vec<_> = queued
                 .map(|queued| admitted(ledger, queued, 1, &config))
                 .collect();
-            retire_aborted(ledger, &mut queue, &mut active);
+            retire_aborted(ledger, &mut queue, &mut None, &mut active);
             assert_eq!(label(&queue[0]), Some("queued-live"));
             assert_eq!(active[0].label, "running-live");
             left = (queue.len(), active.len());
@@ -466,6 +508,62 @@ fn aborted_requests_retire_without_an_answer() {
     }
     assert_written_off(&outcomes[1]);
     assert_written_off(&outcomes[3]);
+}
+
+#[test]
+fn abort_between_prefill_chunks_retires_the_request() {
+    let config = test_lite_config();
+    let mut left = None;
+    let outcomes = run_step(
+        vec![request("aborted-between-chunks", 2, 4)],
+        &[0],
+        |queued, ledger| {
+            let queued = queued.into_iter().next().unwrap();
+            ledger.admit(queued.id);
+            let mut prefilling = Some(PrefillingRequest {
+                pending: PendingRequest {
+                    id: queued.id,
+                    queued_at_unix_s: 1.0,
+                    request: queued.request,
+                },
+                scheduled: ScheduledTrace {
+                    queued_at_unix_s: 1.0,
+                    scheduled_at_unix_s: 2.0,
+                },
+                started: Instant::now(),
+                cache: DecodeCache::new(&config),
+                stats: GenerationStats::default(),
+                prefilled: 1,
+            });
+            retire_aborted(
+                ledger,
+                &mut VecDeque::new(),
+                &mut prefilling,
+                &mut Vec::new(),
+            );
+            left = Some(prefilling.is_some());
+        },
+    );
+
+    assert_eq!(left, Some(false));
+    assert!(outcomes[0].tokens.is_empty());
+    assert!(outcomes[0].terminal.is_none(), "{:?}", outcomes[0].terminal);
+}
+
+#[test]
+fn abort_during_prefill_retires_before_the_first_token_ships() {
+    let config = test_lite_config();
+    let outcomes = run_step(
+        vec![request("aborted-in-prefill", 3, 1)],
+        &[0],
+        |queued, ledger| {
+            let mut state = admitted(ledger, queued.into_iter().next().unwrap(), 0, &config);
+            assert!(state.emit_token_or_finish(ledger, 12, 0, 0));
+        },
+    );
+
+    assert!(outcomes[0].tokens.is_empty());
+    assert!(outcomes[0].terminal.is_none(), "{:?}", outcomes[0].terminal);
 }
 
 #[test]
