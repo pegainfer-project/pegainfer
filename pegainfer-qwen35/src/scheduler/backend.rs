@@ -1,20 +1,35 @@
 //! Qwen3.5 scheduler backend abstraction (single-GPU + TP).
 
 use pegainfer_frontend::engine::PrefixCacheCounters;
+use pegainfer_kv_store::SaveClass;
+use pegainfer_kv_store::SaveCursor;
 
 use super::*;
 use crate::logprobs::LogprobSnapshot;
+use crate::offload::RankOffload;
+use crate::offload::RestoredOffloadState;
 use crate::prefill::PREFILL_CHUNK_LEN;
 use crate::prefill::PrefillWorkspace;
 use crate::tp_executor::TpBeginRequestError;
 
-pub(super) struct SingleGpuBackend {
+pub(crate) struct SingleGpuBackend {
+    // Drop `offload` BEFORE `model` (`KvBuffer`) so in-flight H2D/D2H DMAs
+    // drain before GPU arenas are freed.
+    pub(super) offload: Option<RankOffload>,
     pub(super) model: Qwen35Model,
     pub(super) kv_cache: Qwen35PrefixCache,
     recurrent_store: RecurrentStateStore,
     graph_state: BatchDecodeGraphState,
     prefill_workspace: PrefillWorkspace,
     prefill_stream: Option<Arc<CudaStream>>,
+}
+
+impl Drop for SingleGpuBackend {
+    fn drop(&mut self) {
+        if let Some(offload) = self.offload.take() {
+            offload.shutdown_blocking();
+        }
+    }
 }
 
 // One instance per scheduler; the size asymmetry costs nothing here.
@@ -107,6 +122,9 @@ pub(super) struct TpSchedulerBackend {
 }
 
 pub(super) enum AdmissionError {
+    /// Logical `BlockPool` entitlement floor refused the request concurrently
+    /// (for example due to an in-flight off-thread load); defer and retry.
+    Busy,
     Recoverable(anyhow::Error),
     Fatal(anyhow::Error),
 }
@@ -172,10 +190,20 @@ impl SingleGpuBackend {
         chunk: &mut ScheduledChunk,
         tokens: &[u32],
     ) -> Result<()> {
-        let ScheduledChunkBackendState::Single { kvs, recs } = &mut chunk.backend_state else {
+        let ScheduledChunkBackendState::Single {
+            kvs,
+            recs,
+            save_cursors,
+        } = &mut chunk.backend_state
+        else {
             anyhow::bail!("single-GPU commit received TP chunk state")
         };
-        for (i, (kv, rec)) in kvs.iter_mut().zip(recs.iter()).enumerate() {
+        for (i, ((kv, rec), save_cursor)) in kvs
+            .iter_mut()
+            .zip(recs.iter())
+            .zip(save_cursors.iter_mut())
+            .enumerate()
+        {
             let is_final = chunk.ends[i] == chunk.reqs[i].request.prompt_tokens.len();
             let boundary = self
                 .kv_cache
@@ -207,6 +235,24 @@ impl SingleGpuBackend {
                     return Err(error);
                 }
                 self.kv_cache.publish_snapshot(reservation);
+            }
+            if let Some(offload) = self.offload.as_ref()
+                && let Some(boundary_key) = Qwen35PrefixCache::boundary_key(kv, boundary)?
+            {
+                let lora_name = chunk.reqs[i].request.lora_adapter.as_deref();
+                if let Err(error) = offload.save_boundary(
+                    self.model.device_ctx(),
+                    kv,
+                    save_cursor,
+                    rec,
+                    boundary_key,
+                    lora_name,
+                    SaveClass::Cacheable,
+                ) {
+                    warn!(
+                        "Qwen3.5 best-effort offload save at boundary {boundary} failed: {error:#}"
+                    );
+                }
             }
         }
         Ok(())
@@ -249,7 +295,11 @@ impl SingleGpuBackend {
     }
 
     pub(super) fn prefix_cache_counters(&self) -> Option<PrefixCacheCounters> {
-        self.kv_cache.prefix_cache_counters()
+        if self.kv_cache.enabled() || self.offload.is_some() {
+            Some(self.kv_cache.stats().counters())
+        } else {
+            None
+        }
     }
 
     pub(super) fn new(
@@ -296,6 +346,7 @@ impl SingleGpuBackend {
             ),
         };
         Ok(Self {
+            offload: None,
             model,
             kv_cache,
             recurrent_store,
@@ -303,6 +354,61 @@ impl SingleGpuBackend {
             prefill_workspace,
             prefill_stream,
         })
+    }
+
+    pub(crate) fn attach_offload(&mut self, offload: RankOffload) {
+        self.offload = Some(offload);
+    }
+
+    pub(crate) fn build_offload_rank_init(
+        &self,
+        rank: usize,
+        staging_slots: usize,
+    ) -> Result<crate::offload::OffloadRankInit> {
+        let ctx = self.model.device_ctx();
+        let gdn_arena = crate::offload::GdnStagingArena::new(
+            ctx,
+            self.model.config(),
+            self.model.geometry,
+            staging_slots,
+        )?;
+        let gdn_arena_spec = gdn_arena.arena_spec(&ctx.stream);
+        let kv_arena = crate::offload::kv_buffer_arena_spec(self.model.kv_buffer(), &ctx.stream);
+        let kv_namespace = crate::offload::kv_namespace(
+            self.model.config(),
+            self.model.geometry,
+            self.page_size(),
+        );
+        let gdn_namespace = crate::offload::gdn_namespace(
+            self.model.config(),
+            self.model.geometry,
+            gdn_arena.layout(),
+        );
+        Ok(crate::offload::OffloadRankInit {
+            rank,
+            device_ordinal: ctx.device_ordinal,
+            pool: self.kv_cache.pool_arc(),
+            kv_arena,
+            gdn_arena,
+            gdn_arena_spec,
+            kv_namespace,
+            gdn_namespace,
+        })
+    }
+
+    pub(super) fn offload(&self) -> Option<&RankOffload> {
+        self.offload.as_ref()
+    }
+
+    pub(super) fn retire_kv(&self, kv: RequestKv, save_cursor: SaveCursor) {
+        if let Some(offload) = self.offload.as_ref() {
+            offload.retire_kv(
+                self.model.device_ctx(),
+                kv,
+                save_cursor,
+                SaveClass::Cacheable,
+            );
+        }
     }
 
     pub(super) fn model(&self) -> &Qwen35Model {
@@ -323,6 +429,9 @@ impl SingleGpuBackend {
     }
 
     pub(super) fn available_pages(&self) -> usize {
+        // `KvBlockGuard` pins already remove in-flight save pages from
+        // `BlockPool::available_blocks()`, so do not subtract `pinned_blocks`
+        // a second time.
         self.kv_cache.pool().available_blocks()
     }
 
@@ -345,20 +454,96 @@ impl SingleGpuBackend {
     pub(super) fn alloc_prefill_state(
         &mut self,
         req: &Request,
+        restored_offload: Option<RestoredOffloadState>,
     ) -> Result<(PrefillBackendState, usize), AdmissionError> {
         let mut rec = self
             .alloc_recurrent()
             .map_err(AdmissionError::Recoverable)?;
-        let (mut kv, restore) = self
+        let local_pages = self.active_joint_prefix_pages(req);
+        let local_tokens = local_pages * self.page_size();
+        if let Some(restored) = restored_offload
+            && restored.boundary_tokens > local_tokens
+            && let Some(offload) = self.offload.as_ref()
+        {
+            let RestoredOffloadState {
+                kv_prefix,
+                gdn_slot,
+                boundary_tokens,
+            } = restored;
+            let attached = self
+                .kv_cache
+                .attach_restored_prefix(
+                    &req.prompt_tokens,
+                    req.max_tokens,
+                    req.lora_adapter.as_deref(),
+                    boundary_tokens,
+                )
+                .map_err(AdmissionError::Recoverable)?;
+            // Release the anti-eviction hold now that `RequestKv` (if attached)
+            // owns those blocks.
+            drop(kv_prefix);
+            if let Some(mut kv) = attached {
+                if let Err(denied) = self.kv_cache.try_admit(&mut kv) {
+                    let _ = self.kv_cache.release_request(&mut kv);
+                    drop(gdn_slot);
+                    return Err(match denied {
+                        pegainfer_kv_store::Denied::Busy => AdmissionError::Busy,
+                        pegainfer_kv_store::Denied::ExceedsPool { need, capacity } => {
+                            AdmissionError::Recoverable(anyhow::anyhow!(
+                                "request lifetime ({need} blocks) exceeds KV pool capacity ({capacity} blocks)"
+                            ))
+                        }
+                    });
+                }
+                if let Err(error) = offload.restore_gdn_into(
+                    self.model.device_ctx(),
+                    gdn_slot,
+                    &mut rec,
+                    boundary_tokens,
+                ) {
+                    let _ = self.kv_cache.release_request(&mut kv);
+                    return Err(AdmissionError::Recoverable(error));
+                }
+                self.kv_cache
+                    .record_external_hit(req.prompt_tokens.len(), boundary_tokens);
+                return Ok((
+                    PrefillBackendState::Single {
+                        kv: Box::new(kv),
+                        rec,
+                        save_cursor: SaveCursor::default(),
+                    },
+                    boundary_tokens,
+                ));
+            }
+            // Fall through to local/cold admission if the prefix could not attach.
+            drop(gdn_slot);
+        }
+        let (mut kv, restore) = match self
             .kv_cache
-            .begin_request(
+            .begin_request_admitted(
                 &req.prompt_tokens,
                 req.max_tokens,
                 req.lora_adapter.as_deref(),
                 req.history_tokens,
                 true,
             )
-            .map_err(AdmissionError::Recoverable)?;
+            .map_err(AdmissionError::Recoverable)?
+        {
+            Ok(admitted) => admitted,
+            Err(denied) => {
+                return Err(match denied {
+                    pegainfer_kv_store::Denied::Busy => AdmissionError::Busy,
+                    pegainfer_kv_store::Denied::ExceedsPool { need, capacity } => {
+                        AdmissionError::Recoverable(anyhow::anyhow!(
+                            "request lifetime ({need} blocks) exceeds KV pool capacity ({capacity} blocks)"
+                        ))
+                    }
+                });
+            }
+        };
+        if self.offload.is_some() {
+            self.kv_cache.record_external_miss(req.prompt_tokens.len());
+        }
         let cached_tokens = if let Some(restore) = restore {
             let ctx = self.model.device_ctx();
             let restored = if restore.tier() == crate::prefix_cache::SnapshotTier::Host {
@@ -395,6 +580,7 @@ impl SingleGpuBackend {
             PrefillBackendState::Single {
                 kv: Box::new(kv),
                 rec,
+                save_cursor: SaveCursor::default(),
             },
             cached_tokens,
         ))
@@ -413,7 +599,7 @@ impl SingleGpuBackend {
         chunk: &mut ScheduledChunk,
     ) -> Result<HiddenStates> {
         let window_refs: Vec<&[u32]> = chunk.windows.iter().map(Vec::as_slice).collect();
-        let ScheduledChunkBackendState::Single { kvs, recs } = &mut chunk.backend_state else {
+        let ScheduledChunkBackendState::Single { kvs, recs, .. } = &mut chunk.backend_state else {
             anyhow::bail!("single-GPU prefill received TP chunk state");
         };
         let views = self.schedule_prefill_views(kvs, &chunk.windows)?;
@@ -452,7 +638,7 @@ impl SingleGpuBackend {
             .map_err(|err| anyhow::anyhow!("join Qwen3.5 prefill stream: {err}"))?;
 
         let window_refs: Vec<&[u32]> = chunk.windows.iter().map(Vec::as_slice).collect();
-        let ScheduledChunkBackendState::Single { kvs, recs } = &mut chunk.backend_state else {
+        let ScheduledChunkBackendState::Single { kvs, recs, .. } = &mut chunk.backend_state else {
             anyhow::bail!("single-GPU async prefill received TP chunk state");
         };
         let views = self.schedule_prefill_views(kvs, &chunk.windows)?;
@@ -502,7 +688,7 @@ impl SingleGpuBackend {
         active: &mut [ActiveRequest35],
     ) -> Result<crate::unified_forward::UnifiedStepOutput> {
         let window_refs: Vec<&[u32]> = chunk.windows.iter().map(Vec::as_slice).collect();
-        let ScheduledChunkBackendState::Single { kvs, recs } = &mut chunk.backend_state else {
+        let ScheduledChunkBackendState::Single { kvs, recs, .. } = &mut chunk.backend_state else {
             anyhow::bail!("single-GPU unified step received TP chunk state");
         };
         let prefill_views = self.schedule_prefill_views(kvs, &chunk.windows)?;
@@ -843,11 +1029,20 @@ impl SchedulerBackend {
 
     pub(super) fn log_prefix_cache_stats(&self) {
         match self {
-            Self::Single(backend) if backend.kv_cache.enabled() => backend.log_prefix_cache_stats(),
+            Self::Single(backend) if backend.kv_cache.enabled() || backend.offload.is_some() => {
+                backend.log_prefix_cache_stats();
+            }
             Self::Tp(backend) if backend.executor.prefix_cache_enabled() => {
                 backend.executor.log_prefix_cache_stats();
             }
             _ => {}
+        }
+    }
+
+    pub(super) fn offload(&self) -> Option<&RankOffload> {
+        match self {
+            Self::Single(backend) => backend.offload(),
+            Self::Tp(_) => None,
         }
     }
 
@@ -860,7 +1055,7 @@ impl SchedulerBackend {
 
     pub(super) fn snapshot_stride(&self) -> Option<usize> {
         match self {
-            Self::Single(backend) if backend.kv_cache.enabled() => {
+            Self::Single(backend) if backend.kv_cache.enabled() || backend.offload.is_some() => {
                 Some(crate::prefix_cache::SNAPSHOT_STRIDE_TOKENS)
             }
             Self::Tp(backend) if backend.executor.prefix_cache_enabled() => {
@@ -908,9 +1103,10 @@ impl SchedulerBackend {
     pub(super) fn alloc_prefill_state(
         &mut self,
         req: &Request,
+        restored_offload: Option<RestoredOffloadState>,
     ) -> Result<(PrefillBackendState, usize), AdmissionError> {
         match self {
-            Self::Single(backend) => backend.alloc_prefill_state(req),
+            Self::Single(backend) => backend.alloc_prefill_state(req, restored_offload),
             Self::Tp(backend) => backend.alloc_prefill_state(req),
         }
     }

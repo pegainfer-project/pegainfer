@@ -426,7 +426,11 @@ fn pages_needed(token_count: usize, page_size: usize) -> usize {
 // One-token completions finish after prefill, before schedule_decode provisions
 // a dangling generation block. Multi-token requests can draw that extra block,
 // so admission reserves prompt + max_tokens for their lifetime peak.
-fn request_lifetime_pages(prompt_len: usize, max_tokens: usize, page_size: usize) -> usize {
+pub(super) fn request_lifetime_pages(
+    prompt_len: usize,
+    max_tokens: usize,
+    page_size: usize,
+) -> usize {
     pegainfer_kv_store::lifetime_blocks(prompt_len, max_tokens, page_size)
 }
 

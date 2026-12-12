@@ -136,11 +136,11 @@ impl DecodeDispatchBackend for LifecycleTestBackend {
     ) -> ActiveRequest35 {
         active.swap_remove(idx)
     }
-    fn drop_active_state(&mut self, state: &ActiveBackendState) -> Result<()> {
+    fn drop_active_state(&mut self, state: ActiveBackendState) -> Result<()> {
         let ActiveBackendState::Tp { request_id, .. } = state else {
             panic!("expected TP active state");
         };
-        self.active_drops.push(*request_id);
+        self.active_drops.push(request_id);
         anyhow::ensure!(!self.fail_active_drop, "injected active drop failure");
         Ok(())
     }
@@ -155,13 +155,13 @@ impl PrefillPromoteBackend for LifecycleTestBackend {
     }
     fn drop_prefill_state(
         &mut self,
-        state: &PrefillBackendState,
+        state: PrefillBackendState,
         expectation: DropExpectation,
     ) -> Result<()> {
         let PrefillBackendState::Tp { request_id } = state else {
             panic!("expected TP prefill state");
         };
-        self.prefill_drops.push((*request_id, expectation));
+        self.prefill_drops.push((request_id, expectation));
         anyhow::ensure!(!self.fail_prefill_drop, "injected prefill drop failure");
         Ok(())
     }
