@@ -19,6 +19,20 @@ pub(crate) use model::LayerType;
 pub(crate) use tp::LocalGeometry;
 pub(crate) use tp::TensorParallelConfig;
 
+/// Checkpoint context ceiling taken straight from a raw config document, so
+/// CLI validation rejects an out-of-range `--max-model-len` before any weight
+/// is mapped.
+pub(crate) fn probe_max_position_embeddings(json: &serde_json::Value) -> Result<usize> {
+    let field = |value: &serde_json::Value| {
+        value
+            .get("max_position_embeddings")
+            .and_then(serde_json::Value::as_u64)
+            .map(|value| value as usize)
+    };
+    let text = json.get("text_config").and_then(field);
+    model::resolve_max_position_embeddings(text, field(json)).map_err(anyhow::Error::from)
+}
+
 /// Identity check that `json` is a Qwen3.5 config; size and shape validation
 /// belong to the config loader.
 pub(crate) fn probe_config_json(json: &serde_json::Value) -> Result<()> {

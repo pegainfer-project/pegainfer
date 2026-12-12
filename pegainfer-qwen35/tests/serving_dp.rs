@@ -234,7 +234,7 @@ async fn spawn_ready_server_with_prefix_cache(
     prefix_cache_mib: usize,
 ) -> Result<Qwen35DpServer> {
     let engine = tokio::task::spawn_blocking(move || {
-        let options = Qwen35LaunchOptions::new(0, tp_size, true, 8, 1_024, prefix_cache_mib)
+        let options = Qwen35LaunchOptions::new(0, tp_size, true, 8, 8, 1_024, prefix_cache_mib)
             .with_dp_size(dp_size);
         pegainfer_qwen35::launch_with_options(&engine_model_path, options, Qwen35DecodeOverlap::Off)
     })

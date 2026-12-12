@@ -29,6 +29,7 @@ pub(crate) fn start_engine(model_path: &Path, options: EngineLoadOptions) -> Res
         info: EngineInfo {
             kv_capacity: None,
             servable_len: Some(servable_len),
+            max_num_seqs: None,
         },
         lora: None,
     })
