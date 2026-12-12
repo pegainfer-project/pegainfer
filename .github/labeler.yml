@@ -55,3 +55,18 @@ dsv2lite:
           - 'pegainfer-kernels/**/*deepseek_v2_lite*/**'
           - 'pegainfer-kernels/**/*dsv2*'
           - 'docs/models/deepseek-v2-lite/**'
+
+ascend:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'pegainfer-ascend/**'
+          - 'docs/subsystems/runtime/ascend*'
+          - 'scripts/ascend/**'
+
+rocm:
+  - changed-files:
+      - any-glob-to-any-file:
+          - 'pegainfer-rocm/**'
+          - 'pegainfer-build/src/rocm.rs'
+          - 'docs/subsystems/runtime/rocm*'
+          - 'scripts/amd/**'
