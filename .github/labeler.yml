@@ -69,3 +69,4 @@ rocm:
           - 'pegainfer-rocm/**'
           - 'pegainfer-build/src/rocm.rs'
           - 'docs/subsystems/runtime/rocm*'
+          - 'scripts/amd/**'
