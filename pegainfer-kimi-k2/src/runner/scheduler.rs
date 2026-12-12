@@ -179,7 +179,6 @@ impl KimiK2Scheduler {
                 &queued.request,
                 self.pool.block_size(),
                 self.pool.max_request_blocks(),
-                None,
             ) {
                 ledger.reject(id, reason);
                 continue;
@@ -422,7 +421,7 @@ impl KimiK2Scheduler {
                 cached_tokens,
                 0,
                 &kv_pages,
-                row_options(&req),
+                Some(row_options(&req)),
                 0,
             )
             .with_context(|| {
@@ -744,7 +743,7 @@ mod tests {
             cached_tokens: usize,
             _ep_recv_tokens: usize,
             _kv_pages: &KimiKvStepPages,
-            _row: KimiRowOptions,
+            _row: Option<KimiRowOptions>,
             _seed: u64,
         ) -> Result<KimiOneTokenForwardReport> {
             self.calls

@@ -34,13 +34,16 @@ impl ForwardExecutor for Tp8Dp1ForwardExecutor {
         cached_tokens: usize,
         _ep_recv_tokens: usize,
         kv_pages: &KimiKvStepPages,
-        row: KimiRowOptions,
+        row: Option<KimiRowOptions>,
         _seed: u64,
     ) -> Result<KimiOneTokenForwardReport> {
         if self.workers.is_empty() {
             bail!("Kimi TP8 executor has no rank workers");
         }
-        ensure_tp8_row(&row)?;
+        if let Some(ref row) = row {
+            ensure_tp8_row(row)?;
+        }
+        let worker_row = row.map(|_| KimiRowOptions::default());
         // Every rank replicates the KV pool with identical geometry, so the
         // same page assignment is broadcast to all eight workers.
         let responses = self
@@ -54,7 +57,7 @@ impl ForwardExecutor for Tp8Dp1ForwardExecutor {
                     cached_tokens,
                     0,
                     kv_pages.clone(),
-                    KimiRowOptions::default(),
+                    worker_row,
                     0,
                 )
             })

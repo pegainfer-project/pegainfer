@@ -101,17 +101,7 @@ pub(in crate::runner) fn validate_kv_capacity(
     req: &Request,
     block_size: usize,
     max_request_blocks: usize,
-    max_prompt_tokens: Option<usize>,
 ) -> Result<(), RejectReason> {
-    if let Some(limit) = max_prompt_tokens
-        && req.prompt_tokens.len() > limit
-    {
-        return Err(RejectReason::PrefillStepBudget {
-            prompt_tokens: req.prompt_tokens.len(),
-            limit,
-        });
-    }
-
     let max_kv_tokens = request_max_kv_tokens(req);
     if max_kv_tokens > KIMI_MAX_REQUEST_TOKENS {
         return Err(RejectReason::ContextLength {
