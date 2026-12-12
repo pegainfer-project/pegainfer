@@ -26,12 +26,46 @@ const GDN_AOT_KEY_HEAD_DIM: usize = 128;
 const GDN_AOT_VALUE_HEAD_DIM: usize = 128;
 const LINEAR_CONV_MAX_KERNEL_DIM: usize = 4;
 const FULL_ATTN_HEAD_DIM: usize = 256;
+/// The edge of the fp8 expert scale grid, mirrored from
+/// `pegainfer_kernels::ops::FP8_SCALE_BLOCK` and `qwen4_moe_grouped_fp8.cu`'s
+/// `kScaleBlock` for the same reason: the tensor contract and the GEMM both
+/// index scales by this number, so a checkpoint declaring another block would
+/// load with the wrong scale stride.
+const FP8_WEIGHT_BLOCK: usize = 128;
 
 #[derive(Deserialize)]
 pub(crate) struct RawConfig {
     tie_word_embeddings: bool,
-    quantization_config: Option<serde_json::Value>,
+    quantization_config: Option<RawQuantization>,
     text_config: TextConfig,
+}
+
+/// The checkpoint's `quantization_config`, with only the fields this line reads.
+/// Everything else in that block (`modules_to_not_convert`, `modules_to_convert`)
+/// describes *which* modules upstream converted; the tensor contract is what
+/// actually pins the storage, so the block's own scope list is not trusted.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub(crate) struct RawQuantization {
+    quant_method: String,
+    #[serde(default)]
+    activation_scheme: Option<String>,
+    #[serde(default)]
+    weight_per_tensor: Option<bool>,
+    #[serde(default)]
+    weight_block_size: Option<[usize; 2]>,
+}
+
+/// How a checkpoint stores the tensors this line loads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Quantization {
+    /// Every weight is stored in the checkpoint's dtype (bf16), the routed
+    /// experts as fused `[experts, rows, cols]` stacks.
+    None,
+    /// `quant_method: fp8` with `[block, block]` weight blocks. The routed
+    /// experts are stored one tensor per expert in e4m3 with a per-block f32
+    /// `weight_scale_inv`, and the n-gram table in e4m3 with one scalar bf16
+    /// `weight_scale`.
+    Fp8 { block: usize },
 }
 
 /// The nested rope object, where the reference reads every rope value from
@@ -46,7 +80,7 @@ pub(crate) struct RopeParameters {
 #[derive(Debug, Deserialize)]
 pub(crate) struct TextConfig {
     pub(crate) dtype: String,
-    pub(crate) quantization_config: Option<serde_json::Value>,
+    pub(crate) quantization_config: Option<RawQuantization>,
     pub(crate) mamba_ssm_dtype: String,
     pub(crate) tie_word_embeddings: bool,
 
@@ -115,6 +149,7 @@ fn default_norm_topk_prob() -> bool {
 )]
 pub(crate) struct Config {
     pub(crate) text: TextConfig,
+    pub(crate) quantization: Quantization,
     pub(crate) layer_kinds: Vec<LayerKind>,
     pub(crate) rotary_dim: usize,
     /// The decoder layer carrying the n-gram block. `ple_layer_ids` is
@@ -136,7 +171,7 @@ impl Config {
     /// parse.
     pub(crate) fn from_json(json: &serde_json::Value) -> Result<Self> {
         probe_config_json(json)?;
-        let raw = RawConfig::deserialize(json).map_err(|error| anyhow!("qwen4_exp: {error}"))?;
+        let raw = RawConfig::deserialize(json).map_err(|error| anyhow!("qwen4: {error}"))?;
         Self::try_from(raw)
     }
 }
@@ -145,34 +180,29 @@ impl TryFrom<RawConfig> for Config {
     type Error = anyhow::Error;
 
     fn try_from(raw: RawConfig) -> Result<Self> {
+        let quantization = quantization(&raw)?;
         let t = raw.text_config;
-        // The quantized siblings (the official FP8, nvidia's NVFP4) keep
-        // `dtype: bfloat16` and differ from this checkpoint only by this block.
-        ensure!(
-            raw.quantization_config.is_none() && t.quantization_config.is_none(),
-            "qwen4_exp: quantized checkpoints are not served (quantization_config is present)"
-        );
         // The loader must materialize an embedding *and* an LM head; a tied
         // variant would leave one of them missing from the checkpoint.
         ensure!(
             !raw.tie_word_embeddings && !t.tie_word_embeddings,
-            "qwen4_exp: tie_word_embeddings must be false at both levels; this line serves the \
+            "qwen4: tie_word_embeddings must be false at both levels; this line serves the \
              untied checkpoint"
         );
         ensure!(
             t.dtype == "bfloat16",
-            "qwen4_exp: text_config.dtype must be bfloat16, got {}",
+            "qwen4: text_config.dtype must be bfloat16, got {}",
             t.dtype
         );
         // The GDN recurrent state is f32 in the in-tree kernels.
         ensure!(
             t.mamba_ssm_dtype == "float32",
-            "qwen4_exp: mamba_ssm_dtype must be float32, got {}",
+            "qwen4: mamba_ssm_dtype must be float32, got {}",
             t.mamba_ssm_dtype
         );
         ensure!(
             t.hidden_size > 0 && t.vocab_size > 0,
-            "qwen4_exp: hidden_size and vocab_size must be positive"
+            "qwen4: hidden_size and vocab_size must be positive"
         );
         let layer_kinds = layer_kinds(&t)?;
         attention(&t)?;
@@ -181,22 +211,75 @@ impl TryFrom<RawConfig> for Config {
         moe(&t)?;
         ensure!(
             t.hc_count > 1,
-            "qwen4_exp: hc_count must be greater than 1 (the reference refuses a single \
+            "qwen4: hc_count must be greater than 1 (the reference refuses a single \
              residual branch), got {}",
             t.hc_count
         );
-        ensure!(t.hc_lowrank > 0, "qwen4_exp: hc_lowrank must be positive");
+        ensure!(t.hc_lowrank > 0, "qwen4: hc_lowrank must be positive");
         let rotary_dim = rotary_dim(&t)?;
         let ple_layer = ple_layer(&t, &layer_kinds)?;
         let ngram = NgramTable::derive(&t)?;
         Ok(Self {
             text: t,
+            quantization,
             layer_kinds,
             rotary_dim,
             ple_layer,
             ngram,
         })
     }
+}
+
+/// The storage scheme the checkpoint declares. `quantization_config` may sit at
+/// either level; both present must agree, and only the one scheme this line
+/// loads is served.
+fn quantization(raw: &RawConfig) -> Result<Quantization> {
+    let outer = raw.quantization_config.as_ref();
+    let inner = raw.text_config.quantization_config.as_ref();
+    let Some(block) = outer.or(inner) else {
+        return Ok(Quantization::None);
+    };
+    if let (Some(outer), Some(inner)) = (outer, inner) {
+        ensure!(
+            outer == inner,
+            "qwen4: quantization_config at the top level and in text_config disagree"
+        );
+    }
+    ensure!(
+        block.quant_method == "fp8",
+        "qwen4: quantization_config.quant_method is {}, and this line loads only fp8",
+        block.quant_method
+    );
+    // `activation_scheme: dynamic` quantizes the *activations* of an fp8 GEMM.
+    // This line dequantizes the weights and computes in bf16, so it reproduces
+    // upstream's `dequantize=True` numbers, not an fp8 kernel's; a checkpoint
+    // that pins activations per tensor would be a different numerics.
+    if let Some(scheme) = &block.activation_scheme {
+        ensure!(
+            scheme == "dynamic",
+            "qwen4: quantization_config.activation_scheme must be dynamic, got {scheme}"
+        );
+    }
+    ensure!(
+        block.weight_per_tensor != Some(true),
+        "qwen4: quantization_config.weight_per_tensor is true, and this line loads only \
+         per-block weight scales"
+    );
+    let [rows, cols] = block
+        .weight_block_size
+        .ok_or_else(|| anyhow!("qwen4: quantization_config.weight_block_size is absent"))?;
+    ensure!(
+        rows == cols && rows > 0,
+        "qwen4: quantization_config.weight_block_size [{rows}, {cols}] must be one square block"
+    );
+    // The routed-expert GEMM reads a 128x128 block scale grid at a fixed stride,
+    // so any other block would dequantize with the wrong scale rather than fail.
+    ensure!(
+        rows == FP8_WEIGHT_BLOCK,
+        "qwen4: quantization_config.weight_block_size is {rows}, and the fp8 expert GEMM is \
+         compiled for {FP8_WEIGHT_BLOCK}x{FP8_WEIGHT_BLOCK} blocks"
+    );
+    Ok(Quantization::Fp8 { block: rows })
 }
 
 /// Every `full_attention_interval`-th layer is full attention, the rest Gated
@@ -206,19 +289,19 @@ fn layer_kinds(t: &TextConfig) -> Result<Vec<LayerKind>> {
     let count = t.layer_types.len();
     ensure!(
         interval > 0,
-        "qwen4_exp: full_attention_interval must be positive"
+        "qwen4: full_attention_interval must be positive"
     );
-    ensure!(count > 0, "qwen4_exp: layer_types is empty");
+    ensure!(count > 0, "qwen4: layer_types is empty");
     ensure!(
         count.is_multiple_of(interval),
-        "qwen4_exp: layer_types has {count} entries, not a multiple of full_attention_interval \
+        "qwen4: layer_types has {count} entries, not a multiple of full_attention_interval \
          {interval}"
     );
     // `num_hidden_layers` is what the per-layer tensor names count by, while
     // `layer_types` says which kind each layer is.
     ensure!(
         t.num_hidden_layers == count,
-        "qwen4_exp: num_hidden_layers is {} but layer_types has {count} entries",
+        "qwen4: num_hidden_layers is {} but layer_types has {count} entries",
         t.num_hidden_layers
     );
     t.layer_types
@@ -232,7 +315,7 @@ fn layer_kinds(t: &TextConfig) -> Result<Vec<LayerKind>> {
             };
             ensure!(
                 kind == expected,
-                "qwen4_exp: layer_types[{i}] is {kind:?}, expected {expected}"
+                "qwen4: layer_types[{i}] is {kind:?}, expected {expected}"
             );
             Ok(if kind == "full_attention" {
                 LayerKind::FullAttention
@@ -246,7 +329,7 @@ fn layer_kinds(t: &TextConfig) -> Result<Vec<LayerKind>> {
 fn attention(t: &TextConfig) -> Result<()> {
     ensure!(
         t.head_dim == FULL_ATTN_HEAD_DIM,
-        "qwen4_exp: head_dim must be {FULL_ATTN_HEAD_DIM}, got {}",
+        "qwen4: head_dim must be {FULL_ATTN_HEAD_DIM}, got {}",
         t.head_dim
     );
     // Grouped attention maps each KV head over a whole group of query heads.
@@ -254,7 +337,7 @@ fn attention(t: &TextConfig) -> Result<()> {
         t.num_attention_heads > 0
             && t.num_key_value_heads > 0
             && t.num_attention_heads.is_multiple_of(t.num_key_value_heads),
-        "qwen4_exp: num_attention_heads {} must be a positive multiple of num_key_value_heads {}",
+        "qwen4: num_attention_heads {} must be a positive multiple of num_key_value_heads {}",
         t.num_attention_heads,
         t.num_key_value_heads
     );
@@ -265,7 +348,7 @@ fn gated_delta_net(t: &TextConfig) -> Result<()> {
     ensure!(
         t.linear_key_head_dim == GDN_AOT_KEY_HEAD_DIM
             && t.linear_value_head_dim == GDN_AOT_VALUE_HEAD_DIM,
-        "qwen4_exp: linear_key_head_dim and linear_value_head_dim must be \
+        "qwen4: linear_key_head_dim and linear_value_head_dim must be \
          {GDN_AOT_KEY_HEAD_DIM} (the Triton AOT keys are specialized on them), got {} and {}",
         t.linear_key_head_dim,
         t.linear_value_head_dim
@@ -276,14 +359,14 @@ fn gated_delta_net(t: &TextConfig) -> Result<()> {
             && t.linear_num_value_heads > 0
             && t.linear_num_value_heads
                 .is_multiple_of(t.linear_num_key_heads),
-        "qwen4_exp: linear_num_value_heads {} must be a positive multiple of \
+        "qwen4: linear_num_value_heads {} must be a positive multiple of \
          linear_num_key_heads {}",
         t.linear_num_value_heads,
         t.linear_num_key_heads
     );
     ensure!(
         (1..=LINEAR_CONV_MAX_KERNEL_DIM).contains(&t.linear_conv_kernel_dim),
-        "qwen4_exp: linear_conv_kernel_dim must be in 1..={LINEAR_CONV_MAX_KERNEL_DIM} (the \
+        "qwen4: linear_conv_kernel_dim must be in 1..={LINEAR_CONV_MAX_KERNEL_DIM} (the \
          in-tree conv1d caps its state), got {}",
         t.linear_conv_kernel_dim
     );
@@ -291,7 +374,7 @@ fn gated_delta_net(t: &TextConfig) -> Result<()> {
     // frozen checkpoint is sigmoid, and no other value has been validated here.
     ensure!(
         t.output_gate_type == "sigmoid",
-        "qwen4_exp: output_gate_type must be sigmoid, got {}",
+        "qwen4: output_gate_type must be sigmoid, got {}",
         t.output_gate_type
     );
     Ok(())
@@ -305,17 +388,17 @@ fn indexer(t: &TextConfig) -> Result<()> {
             && t.indexer_head_dim > 0
             && t.indexer_budget > 0
             && t.indexer_compress_ratio > 0,
-        "qwen4_exp: indexer_n_heads, indexer_head_dim, indexer_budget and \
+        "qwen4: indexer_n_heads, indexer_head_dim, indexer_budget and \
          indexer_compress_ratio must be positive"
     );
     ensure!(
         t.indexer_kv_heads == 1,
-        "qwen4_exp: indexer_kv_heads must be 1 (the reference QSA requires it), got {}",
+        "qwen4: indexer_kv_heads must be 1 (the reference QSA requires it), got {}",
         t.indexer_kv_heads
     );
     ensure!(
         t.indexer_budget.is_multiple_of(t.indexer_compress_ratio),
-        "qwen4_exp: indexer_budget {} must be divisible by indexer_compress_ratio {}",
+        "qwen4: indexer_budget {} must be divisible by indexer_compress_ratio {}",
         t.indexer_budget,
         t.indexer_compress_ratio
     );
@@ -325,13 +408,13 @@ fn indexer(t: &TextConfig) -> Result<()> {
 fn moe(t: &TextConfig) -> Result<()> {
     ensure!(
         (1..=t.num_experts).contains(&t.num_experts_per_tok),
-        "qwen4_exp: num_experts_per_tok {} must be in 1..=num_experts {}",
+        "qwen4: num_experts_per_tok {} must be in 1..=num_experts {}",
         t.num_experts_per_tok,
         t.num_experts
     );
     ensure!(
         t.moe_intermediate_size > 0 && t.shared_expert_intermediate_size > 0,
-        "qwen4_exp: moe_intermediate_size and shared_expert_intermediate_size must be positive"
+        "qwen4: moe_intermediate_size and shared_expert_intermediate_size must be positive"
     );
     Ok(())
 }
@@ -341,18 +424,18 @@ fn rotary_dim(t: &TextConfig) -> Result<usize> {
     // 262,144 is native under default RoPE; this line has no YaRN path.
     ensure!(
         rope.rope_type == "default",
-        "qwen4_exp: rope_parameters.rope_type must be default, got {}",
+        "qwen4: rope_parameters.rope_type must be default, got {}",
         rope.rope_type
     );
     ensure!(
         rope.rope_theta.is_finite() && rope.rope_theta > 0.0,
-        "qwen4_exp: rope_parameters.rope_theta must be a positive number, got {}",
+        "qwen4: rope_parameters.rope_theta must be a positive number, got {}",
         rope.rope_theta
     );
     let partial = rope.partial_rotary_factor;
     ensure!(
         partial > 0.0 && partial <= 1.0,
-        "qwen4_exp: rope_parameters.partial_rotary_factor must be in (0, 1], got {partial}"
+        "qwen4: rope_parameters.partial_rotary_factor must be in (0, 1], got {partial}"
     );
     if let Some(legacy) = t.partial_rotary_factor {
         // Exact equality on purpose: both are JSON literals, and a tolerance would
@@ -361,14 +444,14 @@ fn rotary_dim(t: &TextConfig) -> Result<usize> {
         let agrees = legacy == partial;
         ensure!(
             agrees,
-            "qwen4_exp: partial_rotary_factor is ambiguous: text_config says {legacy}, \
+            "qwen4: partial_rotary_factor is ambiguous: text_config says {legacy}, \
              text_config.rope_parameters says {partial}, and only the nested copy is read"
         );
     }
     let exact = t.head_dim as f64 * partial;
     ensure!(
         exact.fract() == 0.0,
-        "qwen4_exp: partial_rotary_factor {partial} x head_dim {} is not a whole number of \
+        "qwen4: partial_rotary_factor {partial} x head_dim {} is not a whole number of \
          rotary dimensions",
         t.head_dim
     );
@@ -377,13 +460,13 @@ fn rotary_dim(t: &TextConfig) -> Result<usize> {
     // rotates `cos.shape[-1]` dims, which is one more than an odd width.
     ensure!(
         rotary_dim.is_multiple_of(2),
-        "qwen4_exp: rotary_dim {rotary_dim} must be even (the reference rotates in pairs)"
+        "qwen4: rotary_dim {rotary_dim} must be even (the reference rotates in pairs)"
     );
     // The reference requires the rotary width to fit the QSA index head
     // (`configuration_qwen4_exp.py:227`).
     ensure!(
         rotary_dim <= t.indexer_head_dim,
-        "qwen4_exp: rotary_dim {rotary_dim} exceeds indexer_head_dim {}",
+        "qwen4: rotary_dim {rotary_dim} exceeds indexer_head_dim {}",
         t.indexer_head_dim
     );
     Ok(rotary_dim)
@@ -395,25 +478,25 @@ fn ple_layer(t: &TextConfig, layer_kinds: &[LayerKind]) -> Result<usize> {
     // derived here.
     let [id] = t.ple_layer_ids[..] else {
         bail!(
-            "qwen4_exp: exactly one ple_layer_ids entry is modelled, got {:?}",
+            "qwen4: exactly one ple_layer_ids entry is modelled, got {:?}",
             t.ple_layer_ids
         );
     };
     ensure!(
         (1..=layer_kinds.len()).contains(&id),
-        "qwen4_exp: ple_layer_ids entry {id} is outside 1..={} (the field is 1-indexed)",
+        "qwen4: ple_layer_ids entry {id} is outside 1..={} (the field is 1-indexed)",
         layer_kinds.len()
     );
     // The reference supports PLE only on linear_attention layers
     // (`configuration_qwen4_exp.py:248-254`).
     ensure!(
         layer_kinds[id - 1] == LayerKind::LinearAttention,
-        "qwen4_exp: ple_layer_ids entry {id} sits on a full_attention layer, but PLE is only \
+        "qwen4: ple_layer_ids entry {id} sits on a full_attention layer, but PLE is only \
          supported on linear_attention layers"
     );
     ensure!(
         t.ple_conv_kernel_size > 0,
-        "qwen4_exp: ple_conv_kernel_size must be positive"
+        "qwen4: ple_conv_kernel_size must be positive"
     );
     Ok(id - 1)
 }
@@ -449,20 +532,20 @@ impl NgramTable {
     fn derive(t: &TextConfig) -> Result<Self> {
         ensure!(
             t.ngram_size >= 2,
-            "qwen4_exp: ngram_size must be at least 2 (an n-gram needs a context token), got {}",
+            "qwen4: ngram_size must be at least 2 (an n-gram needs a context token), got {}",
             t.ngram_size
         );
         let heads = (t.ngram_size - 1) * t.heads_per_ngram;
         ensure!(
             heads > 0 && t.ple_embed_dim > 0 && t.ple_embed_dim.is_multiple_of(heads),
-            "qwen4_exp: ple_embed_dim {} must split evenly across the {heads} derived n-gram heads",
+            "qwen4: ple_embed_dim {} must split evenly across the {heads} derived n-gram heads",
             t.ple_embed_dim
         );
         ensure!(
             t.ngram_vocab_size_base > 0
                 && t.make_ngram_vocab_size_divisible_by > 0
                 && t.split_ngram_parts > 0,
-            "qwen4_exp: ngram_vocab_size_base, make_ngram_vocab_size_divisible_by and \
+            "qwen4: ngram_vocab_size_base, make_ngram_vocab_size_divisible_by and \
              split_ngram_parts must be positive"
         );
 
@@ -482,7 +565,7 @@ impl NgramTable {
         let padded = total.div_ceil(divisor) * divisor;
         ensure!(
             padded.is_multiple_of(t.split_ngram_parts),
-            "qwen4_exp: padded n-gram vocabulary {padded} is not divisible into {} equal shards",
+            "qwen4: padded n-gram vocabulary {padded} is not divisible into {} equal shards",
             t.split_ngram_parts
         );
         Ok(Self {
@@ -548,6 +631,58 @@ mod tests {
 
     fn config() -> Config {
         Config::from_json(&frozen()).unwrap()
+    }
+
+    /// sha256 of `Qwen/Qwen4-35B-A3B-FP8`'s `config.json` at revision
+    /// `7e689cc8aa1658cac9c3186dacd502852f312385`.
+    const FROZEN_MOE_CONFIG_SHA256: &str =
+        "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f";
+
+    fn frozen_moe() -> serde_json::Value {
+        serde_json::from_str(include_str!("../tests/frozen_config_qwen4_moe.json")).unwrap()
+    }
+
+    fn moe() -> Config {
+        Config::from_json(&frozen_moe()).unwrap()
+    }
+
+    #[test]
+    fn the_committed_moe_fixture_is_the_frozen_revision() {
+        use sha2::Digest;
+        let raw = include_str!("../tests/frozen_config_qwen4_moe.json");
+        let digest = sha2::Sha256::digest(raw.as_bytes());
+        let hex = digest
+            .iter()
+            .fold(String::with_capacity(64), |mut hex, byte| {
+                use std::fmt::Write as _;
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            });
+        assert_eq!(
+            hex, FROZEN_MOE_CONFIG_SHA256,
+            "fixture drifted from the frozen revision"
+        );
+    }
+
+    /// The MoE sibling's measured geometry, and the fp8 storage it declares.
+    #[test]
+    fn the_moe_revision_derives_the_measured_geometry() {
+        let cfg = moe();
+        let full = cfg
+            .layer_kinds
+            .iter()
+            .filter(|kind| **kind == LayerKind::FullAttention)
+            .count();
+        assert_eq!((full, cfg.layer_kinds.len() - full), (10, 30));
+        assert_eq!(cfg.rotary_dim, 64);
+        assert_eq!(cfg.ple_layer, 1);
+        assert_eq!(cfg.quantization, Quantization::Fp8 { block: 128 });
+        let ngram = cfg.ngram;
+        assert_eq!(ngram.heads, 16);
+        assert_eq!(ngram.head_dim, 128);
+        assert_eq!(ngram.total_vocab_size, 160_003_086);
+        assert_eq!(ngram.padded_vocab_size, 160_003_584);
+        assert_eq!(ngram.rows_per_shard, 1_250_028);
     }
 
     fn err(mutate: impl FnOnce(&mut serde_json::Value)) -> String {
@@ -650,23 +785,80 @@ mod tests {
         Config::from_json(&cfg).unwrap();
     }
 
-    /// The real `Qwen/Qwen3.8-Flash-Next-FP8` config differs from the frozen one
-    /// only by this block (its 943-entry `modules_to_not_convert` trimmed), and
-    /// its `text_config.dtype` is still `bfloat16`.
+    /// The real `Qwen/Qwen4-35B-A3B-FP8` block, trimmed of its module lists.
+    fn fp8_block() -> serde_json::Value {
+        serde_json::json!({
+            "quant_method": "fp8",
+            "activation_scheme": "dynamic",
+            "weight_per_tensor": false,
+            "act_per_tensor": false,
+            "weight_block_size": [128, 128],
+            "modules_to_not_convert": ["lm_head", "model.language_model.embed_tokens"],
+            "modules_to_convert": ["ple.ple_embedding.ngram_embedding"]
+        })
+    }
+
+    /// `quant_method: fp8` over 128x128 weight blocks is the one scheme this line
+    /// loads, so the block alone no longer refuses a checkpoint. Which tensors it
+    /// converted is pinned by the tensor contract, not by this block's lists.
     #[test]
-    fn the_fp8_sibling_fails_closed() {
+    fn the_fp8_sibling_is_served() {
+        let mut cfg = frozen();
+        cfg["quantization_config"] = fp8_block();
+        assert_eq!(
+            Config::from_json(&cfg).unwrap().quantization,
+            Quantization::Fp8 { block: 128 }
+        );
+    }
+
+    #[test]
+    fn an_unloaded_quantization_scheme_fails_closed() {
+        for (needle, block) in [
+            (
+                "quant_method",
+                serde_json::json!({"quant_method": "nvfp4", "weight_block_size": [16, 16]}),
+            ),
+            (
+                "weight_per_tensor",
+                serde_json::json!({"quant_method": "fp8", "weight_per_tensor": true}),
+            ),
+            (
+                "square block",
+                serde_json::json!({"quant_method": "fp8", "weight_block_size": [64, 128]}),
+            ),
+            // Square, but not the block the expert GEMM indexes its scales by.
+            (
+                "compiled for",
+                serde_json::json!({"quant_method": "fp8", "weight_block_size": [64, 64]}),
+            ),
+            (
+                "activation_scheme",
+                serde_json::json!({
+                    "quant_method": "fp8",
+                    "activation_scheme": "static",
+                    "weight_block_size": [128, 128]
+                }),
+            ),
+            (
+                "weight_block_size",
+                serde_json::json!({"quant_method": "fp8"}),
+            ),
+        ] {
+            let err = err(|c| c["quantization_config"] = block.clone());
+            assert!(err.contains(needle), "{needle}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_disagreeing_quantization_block_bails() {
         let err = err(|c| {
-            c["quantization_config"] = serde_json::json!({
+            c["quantization_config"] = fp8_block();
+            c["text_config"]["quantization_config"] = serde_json::json!({
                 "quant_method": "fp8",
-                "activation_scheme": "dynamic",
-                "weight_per_tensor": false,
-                "act_per_tensor": false,
-                "weight_block_size": [128, 128],
-                "modules_to_not_convert": ["lm_head", "model.language_model.embed_tokens"],
-                "modules_to_convert": ["ple.ple_embedding.ngram_embedding"]
+                "weight_block_size": [64, 64]
             });
         });
-        assert!(err.contains("quantization_config"), "{err}");
+        assert!(err.contains("disagree"), "{err}");
     }
 
     #[test]

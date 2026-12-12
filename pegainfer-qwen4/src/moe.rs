@@ -5,6 +5,7 @@
 use anyhow::Result;
 use cudarc::driver::CudaSlice;
 use half::bf16;
+use pegainfer_kernels::ops::Qwen4GroupedFp8Scratch;
 use pegainfer_kernels::ops::Qwen4GroupedGemmScratch;
 use pegainfer_kernels::ops::Qwen4RouteMetaScratch;
 use pegainfer_kernels::ops::Qwen4SharedBranchScratch;
@@ -12,6 +13,7 @@ use pegainfer_kernels::ops::gather_hidden_tokens_into;
 use pegainfer_kernels::ops::gemm_into_checked;
 use pegainfer_kernels::ops::gemm_rows_span_into_checked;
 use pegainfer_kernels::ops::qwen4_moe_combine_into;
+use pegainfer_kernels::ops::qwen4_moe_grouped_fp8_gemm_into;
 use pegainfer_kernels::ops::qwen4_moe_grouped_gemm_into;
 use pegainfer_kernels::ops::qwen4_moe_route_into;
 use pegainfer_kernels::ops::qwen4_moe_route_meta_into;
@@ -23,6 +25,7 @@ use pegainfer_kernels::tensor::HiddenStates;
 
 use crate::weights::Geometry;
 use crate::weights::MoeBlock;
+use crate::weights::RoutedExperts;
 
 /// Token count from which the expert GEMMs run as one grouped launch per leg.
 /// Below it the per-expert cuBLAS loop is level or ahead and keeps the
@@ -84,71 +87,107 @@ pub fn moe_prefill(
     let gate_up_width = 2 * g.moe_intermediate;
     let mut gate_up = HiddenStates::zeros(ctx, gate_up_width, pairs)?;
     let mut down_out = HiddenStates::zeros(ctx, g.hidden, pairs)?;
-    // The expert GEMMs: one grouped launch per leg above `GROUPED_MIN_TOKENS`,
-    // where it beats the per-expert cuBLAS loop and lets `indptr` stay on the
-    // device; below it the loop is level or ahead.
-    if tokens >= GROUPED_MIN_TOKENS {
-        let mut grouped = Qwen4GroupedGemmScratch::new(ctx, &geometry)?;
-        qwen4_moe_grouped_gemm_into(
-            ctx,
-            &geometry,
-            &x_sorted,
-            &w.gate_up,
-            gate_up_width,
-            &indptr,
-            &mut grouped,
-            &mut gate_up,
-        )?;
-        let mut activated = HiddenStates::zeros(ctx, g.moe_intermediate, pairs)?;
-        silu_mul_fused_batch_into(ctx, &gate_up, &mut activated)?;
-        qwen4_moe_grouped_gemm_into(
-            ctx,
-            &geometry,
-            &activated,
-            &w.down,
-            g.hidden,
-            &indptr,
-            &mut grouped,
-            &mut down_out,
-        )?;
-    } else {
-        let indptr_host: Vec<i32> = ctx.stream.clone_dtoh(&indptr)?;
-        ctx.sync()?;
-        for expert in 0..g.experts {
-            let (first, end) = (
-                indptr_host[expert] as usize,
-                indptr_host[expert + 1] as usize,
-            );
-            gemm_rows_span_into_checked(
+    let mut activated = HiddenStates::zeros(ctx, g.moe_intermediate, pairs)?;
+    match &w.routed {
+        // An e4m3 bank has no bf16 path to fall back to, so every forward takes
+        // the fp8 grouped GEMM — which is also where the one-to-three-token case
+        // measured level with the per-expert loop.
+        RoutedExperts::Fp8 {
+            gate_up: gate_up_bank,
+            down: down_bank,
+        } => {
+            let mut scratch = Qwen4GroupedFp8Scratch::new(ctx, &geometry)?;
+            qwen4_moe_grouped_fp8_gemm_into(
                 ctx,
-                &w.gate_up,
-                expert * gate_up_width,
-                gate_up_width,
+                &geometry,
                 &x_sorted,
-                first,
+                gate_up_bank,
+                gate_up_width,
+                &indptr,
+                &mut scratch,
                 &mut gate_up,
-                first,
-                end - first,
+            )?;
+            silu_mul_fused_batch_into(ctx, &gate_up, &mut activated)?;
+            qwen4_moe_grouped_fp8_gemm_into(
+                ctx,
+                &geometry,
+                &activated,
+                down_bank,
+                g.hidden,
+                &indptr,
+                &mut scratch,
+                &mut down_out,
             )?;
         }
-        let mut activated = HiddenStates::zeros(ctx, g.moe_intermediate, pairs)?;
-        silu_mul_fused_batch_into(ctx, &gate_up, &mut activated)?;
-        for expert in 0..g.experts {
-            let (first, end) = (
-                indptr_host[expert] as usize,
-                indptr_host[expert + 1] as usize,
-            );
-            gemm_rows_span_into_checked(
-                ctx,
-                &w.down,
-                expert * g.hidden,
-                g.hidden,
-                &activated,
-                first,
-                &mut down_out,
-                first,
-                end - first,
-            )?;
+        // The expert GEMMs: one grouped launch per leg above `GROUPED_MIN_TOKENS`,
+        // where it beats the per-expert cuBLAS loop and lets `indptr` stay on the
+        // device; below it the loop is level or ahead.
+        RoutedExperts::Bf16 {
+            gate_up: gate_up_bank,
+            down: down_bank,
+        } => {
+            if tokens >= GROUPED_MIN_TOKENS {
+                let mut grouped = Qwen4GroupedGemmScratch::new(ctx, &geometry)?;
+                qwen4_moe_grouped_gemm_into(
+                    ctx,
+                    &geometry,
+                    &x_sorted,
+                    gate_up_bank,
+                    gate_up_width,
+                    &indptr,
+                    &mut grouped,
+                    &mut gate_up,
+                )?;
+                silu_mul_fused_batch_into(ctx, &gate_up, &mut activated)?;
+                qwen4_moe_grouped_gemm_into(
+                    ctx,
+                    &geometry,
+                    &activated,
+                    down_bank,
+                    g.hidden,
+                    &indptr,
+                    &mut grouped,
+                    &mut down_out,
+                )?;
+            } else {
+                let indptr_host: Vec<i32> = ctx.stream.clone_dtoh(&indptr)?;
+                ctx.sync()?;
+                for expert in 0..g.experts {
+                    let (first, end) = (
+                        indptr_host[expert] as usize,
+                        indptr_host[expert + 1] as usize,
+                    );
+                    gemm_rows_span_into_checked(
+                        ctx,
+                        gate_up_bank,
+                        expert * gate_up_width,
+                        gate_up_width,
+                        &x_sorted,
+                        first,
+                        &mut gate_up,
+                        first,
+                        end - first,
+                    )?;
+                }
+                silu_mul_fused_batch_into(ctx, &gate_up, &mut activated)?;
+                for expert in 0..g.experts {
+                    let (first, end) = (
+                        indptr_host[expert] as usize,
+                        indptr_host[expert + 1] as usize,
+                    );
+                    gemm_rows_span_into_checked(
+                        ctx,
+                        down_bank,
+                        expert * g.hidden,
+                        g.hidden,
+                        &activated,
+                        first,
+                        &mut down_out,
+                        first,
+                        end - first,
+                    )?;
+                }
+            }
         }
     }
     let mut expert_out = HiddenStates::zeros(ctx, g.hidden, tokens)?;

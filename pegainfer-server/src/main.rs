@@ -116,8 +116,8 @@ fn families() -> [Family; 8] {
         },
         Family {
             feature: "qwen4",
-            model_types: &["qwen4_exp"],
-            text_model_types: &["qwen4_exp_text"],
+            model_types: &["qwen4_exp", "qwen4_moe"],
+            text_model_types: &["qwen4_exp_text", "qwen4_moe_text"],
             compiled: cfg!(feature = "qwen4"),
         },
     ]
@@ -388,12 +388,17 @@ mod tests {
     #[test]
     fn qwen4_hint_identity_matches_the_line_crate() {
         use pegainfer_qwen4::MODEL_TYPE;
+        use pegainfer_qwen4::MOE_MODEL_TYPE;
+        use pegainfer_qwen4::MOE_TEXT_MODEL_TYPE;
         use pegainfer_qwen4::TEXT_MODEL_TYPE;
         let family = families()
             .into_iter()
             .find(|family| family.feature == "qwen4")
             .expect("the qwen4 family is always listed");
-        assert_eq!(family.model_types, [MODEL_TYPE].as_slice());
-        assert_eq!(family.text_model_types, [TEXT_MODEL_TYPE].as_slice());
+        assert_eq!(family.model_types, [MODEL_TYPE, MOE_MODEL_TYPE].as_slice());
+        assert_eq!(
+            family.text_model_types,
+            [TEXT_MODEL_TYPE, MOE_TEXT_MODEL_TYPE].as_slice()
+        );
     }
 }
