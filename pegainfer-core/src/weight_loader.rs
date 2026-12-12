@@ -29,6 +29,7 @@ use crate::tensor::DeviceVec;
 
 mod staging;
 use staging::ColShardPlan;
+pub use staging::RANK_FILL_THREADS;
 use staging::WeightStager;
 
 /// Raw-byte uploads through the same pinned double buffers used by the BF16
@@ -46,10 +47,31 @@ impl ByteWeightStager {
         })
     }
 
+    /// With [`RANK_FILL_THREADS`] fill workers named after `rank`.
+    pub fn for_rank(ctx: &DeviceContext, rank: usize) -> Result<Self> {
+        Ok(Self {
+            stream: ctx.stream.clone(),
+            stager: WeightStager::for_rank(ctx, rank)?,
+        })
+    }
+
     pub fn upload(&mut self, srcs: &[&[u8]], dst: &mut CudaSlice<u8>) -> Result<()> {
         let dst_at = staging::prepare_bytes(&self.stream, srcs, dst)?;
         // SAFETY: prepare_bytes validated the destination and concatenated size.
         unsafe { self.stager.upload_slices_at(srcs, dst_at) }
+    }
+
+    /// Writes `src` into `dst` from byte `dst_offset` on; returns the H2D
+    /// copies issued.
+    pub fn upload_at(
+        &mut self,
+        src: &[u8],
+        dst: &mut CudaSlice<u8>,
+        dst_offset: usize,
+    ) -> Result<usize> {
+        let dst_at = staging::prepare_bytes_at(&self.stream, src.len(), dst, dst_offset)?;
+        // SAFETY: prepare_bytes_at validated the destination range.
+        unsafe { self.stager.upload_at(src, dst_at) }
     }
 }
 
@@ -1116,8 +1138,36 @@ mod tests {
     use safetensors::Dtype;
     use safetensors::tensor::TensorView;
 
+    use super::ByteWeightStager;
+    use super::DeviceContext;
     use super::tensor_bf16_cow;
     use super::tensor_f32_cow;
+
+    #[test]
+    fn rank_stager_upload_at_writes_only_its_range() {
+        let ctx = DeviceContext::new().expect("GPU required for staged upload tests");
+        let mut stager = ByteWeightStager::for_rank(&ctx, 0).expect("rank stager");
+        let len = (70 << 20) + 13;
+        let mut dst = ctx.stream.alloc_zeros::<u8>(len).expect("alloc dst");
+        let big: Vec<u8> = (0..(65 << 20) + 7).map(|i| (i % 251) as u8).collect();
+        let small = [7u8, 8, 9];
+        assert_eq!(stager.upload_at(&big, &mut dst, 5).expect("big upload"), 3);
+        assert_eq!(
+            stager.upload_at(&small, &mut dst, len - 3).expect("tail"),
+            1
+        );
+        assert_eq!(stager.upload_at(&[], &mut dst, len).expect("empty"), 0);
+        assert!(stager.upload_at(&small, &mut dst, len - 2).is_err());
+        let host = ctx.stream.clone_dtoh(&dst).expect("read back");
+        ctx.sync().expect("sync");
+        let mut expected = vec![0u8; len];
+        expected[5..5 + big.len()].copy_from_slice(&big);
+        expected[len - 3..].copy_from_slice(&small);
+        assert!(
+            host == expected,
+            "staged bytes differ from the expected layout"
+        );
+    }
 
     #[test]
     fn tensor_f32_cow_borrows_aligned_and_decodes_unaligned() {
