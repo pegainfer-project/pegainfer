@@ -273,7 +273,7 @@ impl TpWorkerPrepared {
         padding_block_id: i32,
         host_slot_count: usize,
     ) -> Result<(Self, usize)> {
-        let cublas_guard = bind_worker_thread(&model)?;
+        let cublas_guard = model.device_ctx().bind_thread()?;
         let snapshots = RecurrentStateStore::new_with_host(
             model.device_ctx(),
             model.config(),

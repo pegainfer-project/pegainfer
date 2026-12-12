@@ -17,6 +17,7 @@ use half::bf16;
 use pegainfer_frontend::engine::TokenLogprob;
 use pegainfer_frontend::sampler::SamplingParams;
 use pegainfer_kernels::ops::copy_hidden_token_range_into;
+use pegainfer_kernels::tensor::CublasThreadGuard;
 use pegainfer_kernels::tensor::DeviceContext;
 use pegainfer_kernels::tensor::HiddenStates;
 use pegainfer_sample::LogprobRequest;
@@ -369,15 +370,6 @@ impl SplitModel {
 struct Part {
     first: bool,
     last: bool,
-}
-
-/// Destroys the cuBLAS handles a card's worker thread created.
-struct CublasThreadGuard;
-
-impl Drop for CublasThreadGuard {
-    fn drop(&mut self) {
-        unsafe { pegainfer_kernels::ffi::cublas_destroy() };
-    }
 }
 
 /// Start one card's worker; the receiver reports whether its part loaded.
