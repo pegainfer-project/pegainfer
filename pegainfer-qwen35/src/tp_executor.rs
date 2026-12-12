@@ -17,9 +17,11 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::thread::{self};
-use std::time::Instant;
 
 use anyhow::Result;
+use pegainfer_core::cuda_graph::PrecapturePhase;
+use pegainfer_core::cuda_graph::precapture_sweep;
+use pegainfer_core::tensor::CublasThreadGuard;
 use pegainfer_frontend::engine::PrefixCacheCounters;
 use pegainfer_frontend::sampler::SamplingParams;
 use pegainfer_kv_cache::KvView;
@@ -59,9 +61,6 @@ mod worker;
 use responses::*;
 use worker::*;
 
-/// The pre-capture sweep records every decode bucket per rank; the 60 s NCCL
-/// startup budget is far too small for that.
-const TP_PRECAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 pub(crate) const TRITON_AOT_DEVICE_TABLE_LEN: usize = 16;
 
 #[derive(Debug)]
@@ -76,26 +75,6 @@ impl TpBeginRequestError {
             Self::Recoverable(error) | Self::Fatal(error) => error,
         }
     }
-}
-
-/// One controller-barriered phase of the TP decode-graph pre-capture sweep.
-///
-/// Capture and launch are separate phases because a captured collective's
-/// first launch blocks on its peers: overlapping that with a peer still in
-/// capture/instantiate/upload (which contend driver locks and allocate device
-/// memory) deadlocks the driver. So every rank finishes capturing a bucket
-/// before any rank launches it.
-#[derive(Clone, Copy, Debug)]
-enum PrecapturePhase {
-    /// One eager all-reduce per bucket message size, so the size-selected NCCL
-    /// algorithm connects before any `cuStreamBeginCapture` records it.
-    Warmup,
-    /// Record + instantiate + upload one bucket; no launch, no cross-rank dependency.
-    Capture { bucket_idx: usize },
-    /// Launch one bucket (pure enqueue after `Capture`) + sync; collectives pair across ranks.
-    Launch { bucket_idx: usize },
-    /// Verify every reachable bucket captured.
-    Finalize,
 }
 
 /// Scheduler-owned slot move for TP graph decode: when the request at slot
@@ -971,60 +950,16 @@ impl Qwen35TpExecutor {
         self.eos_token_ids.contains(&token_id)
     }
 
-    /// Pre-capture every reachable decode bucket on every rank, phase-by-phase
-    /// and barriered by the controller so a captured collective's first launch
-    /// never overlaps a peer's capture (qwen3 sweep precedent).
+    /// Pre-capture every decode bucket up to `max_batch` on every rank.
     fn run_decode_graph_precapture_sweep(&self) -> Result<()> {
-        // NCCL has no device timeout, so a desynced sweep wedges forever; this
-        // watchdog aborts on the deadline. abort() not exit() — exit's cudart
-        // atexit teardown takes the same wedged driver lock — and it disarms
-        // only on the explicit success send (drop-on-error stays armed).
-        let (sweep_done_tx, sweep_done_rx) = mpsc::sync_channel::<()>(1);
-        let deadline = Instant::now() + TP_PRECAPTURE_TIMEOUT;
-        let watchdog = thread::Builder::new()
-            .name("qwen35-tp-precapture-watchdog".into())
-            .spawn(move || {
-                if sweep_done_rx.recv_timeout(TP_PRECAPTURE_TIMEOUT).is_ok() {
-                    return;
-                }
-                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-                eprintln!(
-                    "Qwen3.5 TP decode graph pre-capture did not complete within {}s — NCCL wedge suspected, aborting",
-                    TP_PRECAPTURE_TIMEOUT.as_secs()
-                );
-                log::error!(
-                    "Qwen3.5 TP decode graph pre-capture did not complete within {}s — NCCL wedge suspected, aborting",
-                    TP_PRECAPTURE_TIMEOUT.as_secs()
-                );
-                std::process::abort();
-            })
-            .map_err(|e| anyhow::anyhow!("failed to spawn Qwen3.5 TP pre-capture watchdog: {e}"))?;
-
-        let started = Instant::now();
         let max_bucket = bucket_for(self.max_batch);
-        let sweep = (|| {
-            self.run_precapture_phase(PrecapturePhase::Warmup)?;
-            for (bucket_idx, &bucket) in BATCH_BUCKETS.iter().enumerate() {
-                if bucket > max_bucket {
-                    break;
-                }
-                self.run_precapture_phase(PrecapturePhase::Capture { bucket_idx })?;
-                self.run_precapture_phase(PrecapturePhase::Launch { bucket_idx })?;
-            }
-            self.run_precapture_phase(PrecapturePhase::Finalize)
-        })();
-        sweep?;
-        sweep_done_tx
-            .send(())
-            .map_err(|_| anyhow::anyhow!("Qwen3.5 TP pre-capture watchdog exited"))?;
-        watchdog
-            .join()
-            .map_err(|_| anyhow::anyhow!("Qwen3.5 TP pre-capture watchdog panicked"))?;
-        log::info!(
-            "Qwen3.5 TP decode graph pre-capture: buckets up to {max_bucket} captured per rank in {:.2}s",
-            started.elapsed().as_secs_f64()
-        );
-        Ok(())
+        let buckets = BATCH_BUCKETS
+            .iter()
+            .take_while(|&&bucket| bucket <= max_bucket)
+            .count();
+        precapture_sweep("Qwen3.5 TP", buckets, |phase| {
+            self.run_precapture_phase(phase)
+        })
     }
 
     fn run_precapture_phase(&self, phase: PrecapturePhase) -> Result<()> {
@@ -1765,37 +1700,6 @@ impl From<PrefillStepItem> for TpPrefillChunkItem {
             true,
         )
     }
-}
-
-struct CublasThreadGuard;
-
-impl Drop for CublasThreadGuard {
-    fn drop(&mut self) {
-        unsafe {
-            crate::ffi::cublas_destroy();
-        }
-    }
-}
-
-fn bind_worker_thread(model: &Qwen35Model) -> Result<CublasThreadGuard> {
-    let ctx = model.device_ctx();
-    unsafe {
-        let err = crate::ffi::cuda_set_device(ctx.device_ordinal as i32);
-        if err != 0 {
-            return Err(anyhow::anyhow!(
-                "Failed to set CUDA device {} on Qwen3.5 TP worker thread: cudaError={}",
-                ctx.device_ordinal,
-                err
-            ));
-        }
-    }
-    ctx.ctx.bind_to_thread().map_err(|e| {
-        anyhow::anyhow!("Failed to bind CUDA context to Qwen3.5 TP worker thread: {e}")
-    })?;
-    unsafe {
-        crate::ffi::cublas_init();
-    }
-    Ok(CublasThreadGuard)
 }
 
 fn validate_position_responses(

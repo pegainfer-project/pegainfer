@@ -10,8 +10,11 @@ use anyhow::ensure;
 use crossbeam_channel as channel;
 use cudarc::driver::DevicePtr;
 use pegainfer_core::cuda_graph::CudaGraphDumpSummary;
+use pegainfer_core::cuda_graph::PrecapturePhase;
+use pegainfer_core::cuda_graph::precapture_sweep;
 use pegainfer_core::kv_pool::KvLayout;
 use pegainfer_core::ops;
+use pegainfer_core::tensor::CublasThreadGuard;
 use pegainfer_core::tensor::DeviceContext;
 use pegainfer_core::tensor::HiddenStates;
 use pegainfer_core::weight_loader::WeightPrefetch;
@@ -592,38 +595,6 @@ fn execute_step_on_lane(
             Ok(WorkerStepOutcome::SpeculativeDraft(result))
         }
     }
-}
-
-struct CublasThreadGuard;
-
-impl Drop for CublasThreadGuard {
-    fn drop(&mut self) {
-        unsafe {
-            pegainfer_core::ffi::cublas_destroy();
-        }
-    }
-}
-
-fn bind_model_thread(model: &Qwen3Model) -> Result<()> {
-    unsafe {
-        let err = pegainfer_core::ffi::cuda_set_device(model.device_ctx().device_ordinal as i32);
-        if err != 0 {
-            return Err(anyhow::anyhow!(
-                "Failed to set CUDA device {} on worker thread: cudaError={}",
-                model.device_ctx().device_ordinal,
-                err
-            ));
-        }
-    }
-    model
-        .device_ctx()
-        .ctx
-        .bind_to_thread()
-        .map_err(|e| anyhow::anyhow!("Failed to bind CUDA context to thread: {e}"))?;
-    unsafe {
-        pegainfer_core::ffi::cublas_init();
-    }
-    Ok(())
 }
 
 /// Prepare decode GEMM algos before capture, per the active numeric policy: under `Pin`, eagerly pin
@@ -1648,32 +1619,7 @@ impl Qwen3Executor {
         // exactly once (a mid-serving re-run is the #481 capture window).
         // Uncompiled GQA groups reroute decode to the eager unified path and skip it.
         if enable_cuda_graph && metadata.config.decode_group_is_compiled() {
-            // NCCL has no device timeout, so a desynced sweep wedges forever;
-            // this watchdog aborts on the deadline. abort() not exit() — exit's
-            // cudart atexit teardown takes the same wedged driver lock — and it
-            // disarms only on the explicit success send (drop-on-error stays armed).
-            let (sweep_done_tx, sweep_done_rx) = channel::bounded::<()>(1);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
-            thread::Builder::new()
-                .name("qwen3-tp-precapture-watchdog".into())
-                .spawn(move || {
-                    if sweep_done_rx.recv_deadline(deadline).is_ok() {
-                        return;
-                    }
-                    // A sender drop (error path) can wake us early; stay armed
-                    // to the deadline before deciding startup is wedged.
-                    std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
-                    eprintln!(
-                        "qwen3 TP decode graph pre-capture did not complete within 600s — NCCL wedge suspected, aborting"
-                    );
-                    log::error!(
-                        "qwen3 TP decode graph pre-capture did not complete within 600s — NCCL wedge suspected, aborting"
-                    );
-                    std::process::abort();
-                })
-                .map_err(|e| anyhow::anyhow!("failed to spawn pre-capture watchdog: {e}"))?;
-            let started = std::time::Instant::now();
-            let run_phase = |phase: PrecapturePhase| -> Result<()> {
+            precapture_sweep("Qwen3 TP", BATCH_BUCKETS.len(), |phase| {
                 let pending = std::iter::once(&primary)
                     .chain(workers.iter())
                     .map(|worker| worker.precapture(phase))
@@ -1702,19 +1648,7 @@ impl Qwen3Executor {
                     }
                 }
                 Ok(())
-            };
-            run_phase(PrecapturePhase::Warmup)?;
-            for bucket_idx in 0..BATCH_BUCKETS.len() {
-                run_phase(PrecapturePhase::Capture { bucket_idx })?;
-                run_phase(PrecapturePhase::Launch { bucket_idx })?;
-            }
-            run_phase(PrecapturePhase::Finalize)?;
-            let _ = sweep_done_tx.send(());
-            log::info!(
-                "TP decode graph pre-capture: {} buckets per rank captured in {:.2}s",
-                BATCH_BUCKETS.len(),
-                started.elapsed().as_secs_f64()
-            );
+            })?;
         }
 
         Ok(Self {
@@ -2489,8 +2423,7 @@ fn profile_kv_budget_on_worker(
             model.device_ctx().device_ordinal
         ))
         .spawn(move || -> Result<(Qwen3Model, KvBudget)> {
-            bind_model_thread(&model)?;
-            let _guard = CublasThreadGuard;
+            let _guard = model.device_ctx().bind_thread()?;
             tune_decode_gemm_algos(&model, max_prefill_tokens, false)?;
             let budget = model.profiled_kv_budget(
                 max_prefill_tokens,
@@ -3837,8 +3770,7 @@ impl LocalQwen3Lane {
     }
 
     fn bind(&self) -> Result<CublasThreadGuard> {
-        bind_model_thread(&self.model)?;
-        let guard = CublasThreadGuard;
+        let guard = self.model.device_ctx().bind_thread()?;
         tune_decode_gemm_algos(&self.model, self.max_prefill_tokens, true)?;
         Ok(guard)
     }
@@ -4596,26 +4528,6 @@ enum WorkerCommand {
         resp: channel::Sender<Result<CudaGraphDumpSummary>>,
     },
     Shutdown,
-}
-
-/// One controller-barriered phase of the TP decode-graph pre-capture sweep.
-///
-/// Capture and launch are separate phases because a captured collective's first
-/// launch blocks on its peers: overlapping that with a peer still in capture/
-/// instantiate/upload (which contend driver locks and allocate device memory)
-/// deadlocks the driver. So every rank finishes capturing a bucket before any
-/// rank launches it.
-#[derive(Clone, Copy, Debug)]
-enum PrecapturePhase {
-    /// One eager all-reduce per bucket message size, so the size-selected NCCL
-    /// algorithm connects before any `cuStreamBeginCapture` records it.
-    Warmup,
-    /// Record + instantiate + upload one bucket; no launch, no cross-rank dependency.
-    Capture { bucket_idx: usize },
-    /// Launch one bucket (pure enqueue after `Capture`) + sync; collectives pair across ranks.
-    Launch { bucket_idx: usize },
-    /// Verify every graph captured, mark the lane serve-ready.
-    Finalize,
 }
 
 enum WorkerStepOutcome {

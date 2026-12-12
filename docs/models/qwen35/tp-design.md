@@ -1,18 +1,18 @@
 # Qwen3.5 Tensor Parallelism Design
 
-> **TL;DR:** Qwen3.5 tensor parallelism reuses Qwen3's controller/worker TP runtime and stays degree-parametric. Phases 1, 2a, 2b, and 2c are implemented (see `tp-implementation.md` for the current runtime): eager dense TP, TP mixed-step unified execution, sharded linear-attention/GDR state, and decode CUDA Graphs under TP gated on the compiled decode GQA group (4B/9B and 27B TP2 capture). Remaining design work: TP perf gates.
+> **TL;DR:** Qwen3.5 tensor parallelism runs its own controller/worker runtime on Qwen3's TP shape, shares the decode-graph pre-capture sweep and CUDA thread binding with Qwen3 through `pegainfer-core`, and stays degree-parametric. Phases 1, 2a, 2b, and 2c are implemented (see `tp-implementation.md` for the current runtime): eager dense TP, TP mixed-step unified execution, sharded linear-attention/GDR state, and decode CUDA Graphs under TP gated on the compiled decode GQA group (4B/9B and 27B TP2 capture). Remaining design work: TP perf gates.
 >
-> **Last touched:** 2026-10
+> **Last touched:** 2026-12
 
 ## Goal
 
-Add tensor-parallel support for `Qwen3.5-4B` by reusing the Qwen3 TP runtime instead of designing a second parallel execution stack.
+Add tensor-parallel support for `Qwen3.5-4B` on the same controller/worker shape as Qwen3 TP.
 
 The implementation should be degree-parametric where the model dimensions divide cleanly. `TP=2` is the first validation target, not an architectural limit. Unsupported or indivisible degrees must fail closed before model load.
 
-## Qwen3 Runtime Reuse
+## Shape Shared with Qwen3
 
-Reuse the Qwen3 TP shape:
+Qwen3.5 keeps the Qwen3 TP shape:
 
 - controller/worker broadcast execution model
 - `RequestId` request identity
@@ -21,6 +21,8 @@ Reuse the Qwen3 TP shape:
 - rank-local CUDA context, cuBLAS, and NCCL resources
 - hidden all-reduce after row-parallel projections
 - replicated embedding/lm_head as the first-pass simplification
+
+The runtime itself is Qwen3.5's own (`tp_executor`), with partial dispatch cancellation, executor poisoning and bounded response waits that the Qwen3 controller does not have. The pieces both lines share live in `pegainfer-core`: the decode-graph pre-capture sweep (`cuda_graph::precapture_sweep`) and the per-thread CUDA and cuBLAS binding (`DeviceContext::bind_thread`).
 
 Qwen3.5-specific design work should stay focused on model geometry and state ownership: hybrid layer layout, gated q projection, linear-attention conv state, and GDR recurrent state.
 
@@ -37,7 +39,7 @@ These decisions are settled before implementation starts.
 - `TP=1` must preserve the current single-GPU behavior.
 - `TP=2` is the first correctness target. The implementation may stay degree-parametric, but unsupported or indivisible degrees must fail before model load.
 - `TP > 1` is eager-only in Phase 1. CUDA Graph under TP must fail closed instead of silently falling back or partially capturing.
-- Reuse the Qwen3 controller/worker broadcast execution model and avoid a second long-lived Qwen3.5-specific TP runtime shape.
+- Use the Qwen3 controller/worker broadcast execution model.
 - Shard dense full-attention and MLP operators.
 - Replicate embedding and tied `lm_head`.
 - Replicate linear-attention/GDR weights in Phase 1.
@@ -287,7 +289,7 @@ Landed 2026-08-20 (#1005), gated on `Config35::decode_group_is_compiled`:
 - Retirement: `DropRequest` gains `compaction: Option<(RequestId, from, to)>`; worker D2D-moves slot state (`move_slot_within`), asserts occupancy, poisons on mismatch.
 - Decode rows arrive dense slot order `0..bs`; padding rows clobber free slots (benign — admission overwrites).
 
-**Capture/replay**: startup pre-capture sweep ported from qwen3 (`executor.rs:1424`): `Warmup` (port `warmup_tp_collective`, one all-reduce per bucket message size — lazy NCCL connect inside capture wedges), `Capture`/`Launch` per bucket `[1,2,4,8,16,32,64]` with synthetic rows, `Finalize` asserts all captured; dedicated 600 s abort watchdog (60 s startup timeout too small). New `TpWorkerCommand::Precapture { phase }` via existing exact-rank dispatch. Serve time: replay-only (`ensure is_captured` + `launch_captured`), never capture mid-serving. Sampling/logprobs stay rank-0 host-side outside the graph. Mixed ticks: prefill eager + decode replay; collective order canonical per plan. `TpWorkerState` declares graph state before `model` so graphs drop before the NCCL comm (teardown hang precedent qwen3 `executor.rs:3076`).
+**Capture/replay**: startup pre-capture sweep shared with Qwen3 (`pegainfer_core::cuda_graph::precapture_sweep`): `Warmup` (port `warmup_tp_collective`, one all-reduce per bucket message size — lazy NCCL connect inside capture wedges), `Capture`/`Launch` per bucket `[1,2,4,8,16,32,64]` with synthetic rows, `Finalize` asserts all captured; dedicated 600 s abort watchdog (60 s startup timeout too small). New `TpWorkerCommand::Precapture { phase }` via existing exact-rank dispatch. Serve time: replay-only (`ensure is_captured` + `launch_captured`), never capture mid-serving. Sampling/logprobs stay rank-0 host-side outside the graph. Mixed ticks: prefill eager + decode replay; collective order canonical per plan. `TpWorkerState` declares graph state before `model` so graphs drop before the NCCL comm (teardown hang precedent qwen3 `executor.rs:3076`).
 
 **Memory** (27B TP2/rank): weights ~26.9 GB + KV pool ~5.9 GiB + slot state reserve ~6.1 GiB + buffers/graphs ~0.3 + scratch/NCCL ~2.5 ≈ 41.7 GiB → fits 48 GB, with little room to grow the KV pool. The weight figure is the 53.79 GB bf16 text tower split over two ranks: 64 decoder layers at 48.71 GB plus the untied `embed_tokens`/`lm_head` pair at 248,320 × 5120, 2.54 GB each. What actually lands on rank 0's device at gate startup, before decode traffic, is 28.3 GB. 9B TP2 slot state ~1.6 GiB. Loader already reserves `2 × max_batch × bytes_per_request` before sizing KV.
 

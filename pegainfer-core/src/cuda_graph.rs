@@ -13,9 +13,12 @@ use crate::tensor::DeviceContext;
 use crate::tensor::active_cu_stream;
 
 mod dump;
+mod precapture;
 
 pub use dump::CudaGraphDumpSummary;
 pub use dump::validate_graph_dump_request;
+pub use precapture::PrecapturePhase;
+pub use precapture::precapture_sweep;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CudaGraphPhase {

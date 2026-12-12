@@ -15,6 +15,7 @@ use anyhow::Result;
 use pegainfer_core::cuda_graph::CudaGraphState;
 use pegainfer_core::kv_pool::KvStorage;
 use pegainfer_core::ops;
+use pegainfer_core::tensor::CublasThreadGuard;
 use pegainfer_core::tensor::DeviceContext;
 use pegainfer_core::tensor::HiddenStates;
 use pegainfer_frontend::engine::Engine;
@@ -1574,17 +1575,6 @@ impl EngineState {
 fn bind_engine_thread(ctx: &DeviceContext) -> Result<CublasThreadGuard> {
     activate_rank(ctx)?;
     Ok(CublasThreadGuard)
-}
-
-/// Destroys the thread-local cuBLAS handles [`bind_engine_thread`] created.
-/// The scheduler holds it so the drop lands on the driver thread that owns
-/// the handles, once the engine state has released its device work.
-struct CublasThreadGuard;
-
-impl Drop for CublasThreadGuard {
-    fn drop(&mut self) {
-        unsafe { pegainfer_core::ffi::cublas_destroy() };
-    }
 }
 
 struct Gemma4Scheduler {
