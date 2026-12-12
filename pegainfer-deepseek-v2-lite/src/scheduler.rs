@@ -123,7 +123,16 @@ impl Scheduler for MixedRequestScheduler {
         );
         let budget = match self.prefilling.take() {
             Some(prefilling) => {
-                PREFILL_PAIRS_PER_STEP.saturating_sub(self.prefill_chunk(prefilling, ledger))
+                let pairs = self.prefill_chunk(prefilling, ledger);
+                // A request aborted while the chunk ran retires before admission
+                // can reject or finish it.
+                retire_aborted(
+                    ledger,
+                    &mut self.pending,
+                    &mut self.prefilling,
+                    &mut self.active,
+                );
+                PREFILL_PAIRS_PER_STEP.saturating_sub(pairs)
             }
             None => PREFILL_PAIRS_PER_STEP,
         };
