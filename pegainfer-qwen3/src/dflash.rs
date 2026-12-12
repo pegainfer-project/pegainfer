@@ -52,24 +52,24 @@ pub(crate) struct DFlashDraftModel {
 }
 
 pub(crate) struct DFlashRequestState {
-    layers: Vec<DFlashLayerCache>,
-    /// Draft K/V rows already materialized into `layers` (and mirrored into the
-    /// paged pool) at positions `[0, committed_len)`.
+    /// Page id per page covering `[0, committed_len)`: `pages[p]` holds positions
+    /// `[p*block_size, (p+1)*block_size)`. The paged draft attention reads the
+    /// committed prefix from these target-owned draft pages; there is no
+    /// per-request dense K/V mirror.
+    pages: Vec<i32>,
+    /// Draft K/V rows already materialized into those pages at positions
+    /// `[0, committed_len)`.
     pub(crate) committed_len: usize,
     max_cache_len: usize,
 }
 
-struct DFlashLayerCache {
-    k: HiddenStates,
-    v: HiddenStates,
-}
-
 /// Lane-level batched draft scratch, allocated once for the whole decode batch.
 ///
-/// Dense buffers (`hidden`, `normed`, `q_batch`, `attn_output`, the MLP buffers,
-/// and `logits`) hold `max_batch * block_size` rows so the GEMM / rms_norm /
-/// silu / add / logits / embedding ops run ONCE over the batched buffer. K/V
-/// projections read each request's rows and write directly into its cache.
+/// Dense buffers (`hidden`, `normed`, `q_batch`, the K/V staging buffers,
+/// `attn_output`, the MLP buffers, and `logits`) hold `max_batch * block_size`
+/// rows so the GEMM / rms_norm / silu / add / logits / embedding ops run ONCE
+/// over the batched buffer. K/V projections land in the staging buffers and are
+/// scattered into the request's paged draft pages.
 pub(crate) struct DFlashBatchScratch {
     max_batch_block_rows: usize,
     block_token_ids_h: Vec<u32>,
@@ -78,6 +78,9 @@ pub(crate) struct DFlashBatchScratch {
     hidden_out: HiddenStates,
     normed: HiddenStates,
     q_batch: HiddenStates,
+    /// Batched K/V for the current layer before it is scattered into the pool.
+    k_stage: HiddenStates,
+    v_stage: HiddenStates,
     attn_output: HiddenStates,
     o_buf: HiddenStates,
     gate_out: HiddenStates,
@@ -85,6 +88,9 @@ pub(crate) struct DFlashBatchScratch {
     act_out: HiddenStates,
     logits_normed: HiddenStates,
     logits: HiddenStates,
+    /// Pool slot for each in-fill row, request-major.
+    block_locs: CudaSlice<i32>,
+    block_locs_host: Vec<i32>,
     // DSpark Markov sample-loop scratch; `None` for plain DFlash drafters.
     markov: Option<MarkovScratch>,
     selector: Option<SelectorScratch>,
@@ -98,6 +104,9 @@ pub(crate) struct DFlashKvMaterializeScratch {
     ctx_projected: HiddenStates,
     ctx_hidden: HiddenStates,
     q: HiddenStates,
+    /// Per-layer K/V staging before the rows are scattered into the draft pool.
+    k_rows: HiddenStates,
+    v_rows: HiddenStates,
     locs: CudaSlice<i32>,
     locs_host: Vec<i32>,
     max_rows: usize,
@@ -108,11 +117,14 @@ impl DFlashKvMaterializeScratch {
         anyhow::ensure!(max_rows > 0, "DFlash materialize scratch needs rows");
         let capture_dim = config.hidden_size * config.target_layer_ids.len();
         let q_dim = config.num_attention_heads * config.head_dim;
+        let kv_dim = config.num_key_value_heads * config.head_dim;
         Ok(Self {
             capture_rows: HiddenStates::zeros(ctx, capture_dim, max_rows)?,
             ctx_projected: HiddenStates::zeros(ctx, config.hidden_size, max_rows)?,
             ctx_hidden: HiddenStates::zeros(ctx, config.hidden_size, max_rows)?,
             q: HiddenStates::zeros(ctx, q_dim, max_rows)?,
+            k_rows: HiddenStates::zeros(ctx, kv_dim, max_rows)?,
+            v_rows: HiddenStates::zeros(ctx, kv_dim, max_rows)?,
             locs: ctx.stream.alloc_zeros(max_rows)?,
             locs_host: vec![0; max_rows],
             max_rows,
@@ -129,6 +141,31 @@ impl DFlashRequestState {
     /// its draft-state budget per this token count.
     pub(crate) fn max_cache_len(&self) -> usize {
         self.max_cache_len
+    }
+
+    /// Adopt a matched prefix's pages. The paged draft attention reads them in
+    /// place, so a restore moves no K/V — it only records the page list.
+    pub(crate) fn restore_pages(
+        &mut self,
+        pages: &[i32],
+        committed_len: usize,
+        block_size: usize,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            committed_len <= self.max_cache_len,
+            "DFlash restore length {committed_len} exceeds max cache {}",
+            self.max_cache_len
+        );
+        let needed_pages = committed_len.div_ceil(block_size);
+        anyhow::ensure!(
+            pages.len() >= needed_pages,
+            "DFlash restore needs {needed_pages} pages, got {}",
+            pages.len()
+        );
+        self.pages.clear();
+        self.pages.extend_from_slice(&pages[..needed_pages]);
+        self.committed_len = committed_len;
+        Ok(())
     }
 }
 
@@ -151,6 +188,7 @@ impl DFlashBatchScratch {
         let block_size = config.block_size;
         let hidden_size = config.hidden_size;
         let q_dim = config.num_attention_heads * config.head_dim;
+        let kv_dim = config.num_key_value_heads * config.head_dim;
         let inter_dim = config.intermediate_size;
         // Dense buffers span the whole decode batch so the dense ops run once.
         let batch_rows = block_size * max_decode_batch_size;
@@ -163,6 +201,8 @@ impl DFlashBatchScratch {
             hidden_out: HiddenStates::zeros(ctx, hidden_size, batch_rows)?,
             normed: HiddenStates::zeros(ctx, hidden_size, batch_rows)?,
             q_batch: HiddenStates::zeros(ctx, q_dim, batch_rows)?,
+            k_stage: HiddenStates::zeros(ctx, kv_dim, batch_rows)?,
+            v_stage: HiddenStates::zeros(ctx, kv_dim, batch_rows)?,
             attn_output: HiddenStates::zeros(ctx, q_dim, batch_rows)?,
             o_buf: HiddenStates::zeros(ctx, hidden_size, batch_rows)?,
             gate_out: HiddenStates::zeros(ctx, inter_dim, batch_rows)?,
@@ -170,6 +210,8 @@ impl DFlashBatchScratch {
             act_out: HiddenStates::zeros(ctx, inter_dim, batch_rows)?,
             logits_normed: HiddenStates::zeros(ctx, hidden_size, batch_rows)?,
             logits: HiddenStates::zeros(ctx, config.logits_rows, batch_rows)?,
+            block_locs: ctx.stream.alloc_zeros(batch_rows)?,
+            block_locs_host: vec![0; batch_rows],
             conv: config
                 .conv
                 .as_ref()
@@ -213,6 +255,8 @@ impl DFlashBatchScratch {
         self.hidden_out.seq_len = batch_block_rows;
         self.normed.seq_len = batch_block_rows;
         self.q_batch.seq_len = batch_block_rows;
+        self.k_stage.seq_len = batch_block_rows;
+        self.v_stage.seq_len = batch_block_rows;
         self.attn_output.seq_len = batch_block_rows;
         self.o_buf.seq_len = batch_block_rows;
         self.gate_out.seq_len = batch_block_rows;
@@ -338,6 +382,7 @@ impl DFlashDraftModel {
         &self,
         ctx: &DeviceContext,
         total_blocks: usize,
+        scratch_pages: usize,
         block_size: usize,
     ) -> Result<DFlashDraftKvPool> {
         DFlashDraftKvPool::new(
@@ -345,6 +390,7 @@ impl DFlashDraftModel {
             self.layers.len(),
             self.kv_dim(),
             total_blocks,
+            scratch_pages,
             block_size,
         )
     }
@@ -361,37 +407,24 @@ impl DFlashDraftModel {
         self.config.num_key_value_heads * self.config.head_dim
     }
 
-    pub(crate) fn new_request_state(
-        &self,
-        ctx: &DeviceContext,
-        max_cache_len: usize,
-    ) -> Result<DFlashRequestState> {
+    pub(crate) fn new_request_state(&self, max_cache_len: usize) -> Result<DFlashRequestState> {
         anyhow::ensure!(
             max_cache_len <= self.config.max_position_embeddings,
             "DFlash request cache length {} exceeds max_position_embeddings {}",
             max_cache_len,
             self.config.max_position_embeddings
         );
-        let kv_dim = self.config.num_key_value_heads * self.config.head_dim;
-        let mut layers = Vec::with_capacity(self.layers.len());
-        for _ in 0..self.layers.len() {
-            layers.push(DFlashLayerCache {
-                k: HiddenStates::zeros(ctx, kv_dim, max_cache_len)?,
-                v: HiddenStates::zeros(ctx, kv_dim, max_cache_len)?,
-            });
-        }
         Ok(DFlashRequestState {
-            layers,
+            pages: Vec::new(),
             committed_len: 0,
             max_cache_len,
         })
     }
 
     /// Materialize one step's target context rows into draft K/V at their
-    /// absolute positions. The rows are written both into the request's dense
-    /// draft K/V buffer (the draft attention's mirror) and into the paged pool
-    /// at the target block slots, so a later prefix hit can restore them without
-    /// re-projecting the target hidden.
+    /// absolute positions. The rows are projected into the lane's staging
+    /// buffers and scattered into the paged draft pool at the target block
+    /// slots, which are exactly the pages the draft attention reads.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn materialize_context_kv(
         &self,
@@ -402,7 +435,7 @@ impl DFlashDraftModel {
         token_count: usize,
         start_pos: usize,
         page_indices: &[i32],
-        mut pool: Option<&mut DFlashDraftKvPool>,
+        pool: &mut DFlashDraftKvPool,
         scratch: &mut DFlashKvMaterializeScratch,
     ) -> Result<()> {
         anyhow::ensure!(token_count > 0, "DFlash materialize needs tokens");
@@ -431,34 +464,34 @@ impl DFlashDraftModel {
             start_pos + token_count,
             state.max_cache_len
         );
-        if let Some(pool) = pool.as_deref() {
+        anyhow::ensure!(
+            pool.k.len() == self.layers.len(),
+            "DFlash draft KV pool has {} layers, drafter has {}",
+            pool.k.len(),
+            self.layers.len()
+        );
+        let block = pool.block_size;
+        let needed_pages = (start_pos + token_count).div_ceil(block);
+        anyhow::ensure!(
+            page_indices.len() >= needed_pages,
+            "DFlash materialize needs {needed_pages} target pages, got {}",
+            page_indices.len()
+        );
+        for i in 0..token_count {
+            let position = start_pos + i;
+            let page = page_indices[position / block];
             anyhow::ensure!(
-                pool.k.len() == self.layers.len(),
-                "DFlash draft KV pool has {} layers, drafter has {}",
-                pool.k.len(),
-                self.layers.len()
+                page >= 0 && (page as usize) < pool.total_blocks,
+                "DFlash materialize page {page} out of range {}",
+                pool.total_blocks
             );
-            let needed_pages = (start_pos + token_count).div_ceil(pool.block_size);
-            anyhow::ensure!(
-                page_indices.len() >= needed_pages,
-                "DFlash materialize needs {needed_pages} target pages, got {}",
-                page_indices.len()
-            );
-            let block = pool.block_size;
-            for i in 0..token_count {
-                let position = start_pos + i;
-                let page = page_indices[position / block];
-                anyhow::ensure!(
-                    page >= 0 && (page as usize) < pool.total_blocks,
-                    "DFlash materialize page {page} out of range {}",
-                    pool.total_blocks
-                );
-                scratch.locs_host[i] = (page as usize * block + position % block) as i32;
-            }
-            let mut locs_dst = scratch.locs.slice_mut(..token_count);
-            ctx.stream
-                .memcpy_htod(&scratch.locs_host[..token_count], &mut locs_dst)?;
+            scratch.locs_host[i] = (page as usize * block + position % block) as i32;
         }
+        let mut locs_dst = scratch.locs.slice_mut(..token_count);
+        ctx.stream
+            .memcpy_htod(&scratch.locs_host[..token_count], &mut locs_dst)?;
+        state.pages.clear();
+        state.pages.extend_from_slice(&page_indices[..needed_pages]);
 
         scratch.capture_rows.seq_len = token_count;
         ops::copy_hidden_token_range_into(
@@ -488,7 +521,6 @@ impl DFlashDraftModel {
         let q_dim = self.config.num_attention_heads * self.config.head_dim;
         let kv_dim = self.config.num_key_value_heads * self.config.head_dim;
         for (layer_idx, layer) in self.layers.iter().enumerate() {
-            let cache = &mut state.layers[layer_idx];
             gemm_rows_span_into_checked(
                 ctx,
                 &layer.attention.qkv_proj,
@@ -496,8 +528,8 @@ impl DFlashDraftModel {
                 kv_dim,
                 &scratch.ctx_hidden,
                 0,
-                &mut cache.k,
-                start_pos,
+                &mut scratch.k_rows,
+                0,
                 token_count,
             )?;
             gemm_rows_span_into_checked(
@@ -507,8 +539,8 @@ impl DFlashDraftModel {
                 kv_dim,
                 &scratch.ctx_hidden,
                 0,
-                &mut cache.v,
-                start_pos,
+                &mut scratch.v_rows,
+                0,
                 token_count,
             )?;
             scratch.q.seq_len = token_count;
@@ -517,8 +549,8 @@ impl DFlashDraftModel {
                 &mut scratch.q,
                 0,
                 token_count,
-                &mut cache.k,
-                start_pos,
+                &mut scratch.k_rows,
+                0,
                 token_count,
                 &layer.attention.q_norm,
                 &layer.attention.k_norm,
@@ -531,64 +563,29 @@ impl DFlashDraftModel {
                 start_pos,
                 self.config.rms_norm_eps,
             )?;
-            if let Some(pool) = pool.as_mut() {
-                let pool: &mut DFlashDraftKvPool = pool;
-                pegainfer_kernels::ops::draft_kv_scatter_into(
-                    ctx,
-                    &mut [
-                        (&cache.k, &mut pool.k[layer_idx]),
-                        (&cache.v, &mut pool.v[layer_idx]),
-                    ],
-                    start_pos,
-                    &scratch.locs,
-                    token_count,
-                )?;
-            }
+            pegainfer_kernels::ops::draft_kv_scatter_into(
+                ctx,
+                &mut [
+                    (&scratch.k_rows, &mut pool.k[layer_idx]),
+                    (&scratch.v_rows, &mut pool.v[layer_idx]),
+                ],
+                0,
+                &scratch.locs,
+                0,
+                token_count,
+            )?;
         }
-        Ok(())
-    }
-
-    /// Gather a matched prefix's draft K/V out of the paged pool into the
-    /// request's dense mirror. The caller has already verified that every block
-    /// is tagged with the matched content.
-    pub(crate) fn gather_restored_kv(
-        ctx: &DeviceContext,
-        state: &mut DFlashRequestState,
-        pool: &DFlashDraftKvPool,
-        locs: &CudaSlice<i32>,
-        tokens: usize,
-    ) -> Result<()> {
-        anyhow::ensure!(
-            pool.k.len() == state.layers.len(),
-            "DFlash restore pool/drafter layer mismatch: {} vs {}",
-            pool.k.len(),
-            state.layers.len()
-        );
-        anyhow::ensure!(
-            tokens <= state.max_cache_len,
-            "DFlash restore tokens {tokens} exceed max cache {}",
-            state.max_cache_len
-        );
-        {
-            let mut pairs: Vec<(&HiddenStates, &mut HiddenStates)> =
-                Vec::with_capacity(2 * state.layers.len());
-            for (layer_idx, cache) in state.layers.iter_mut().enumerate() {
-                pairs.push((&pool.k[layer_idx], &mut cache.k));
-                pairs.push((&pool.v[layer_idx], &mut cache.v));
-            }
-            pegainfer_kernels::ops::draft_kv_gather_into(ctx, &mut pairs, locs, tokens)?;
-        }
-        state.committed_len = tokens;
         Ok(())
     }
 
     /// Batched draft forward over all active requests at once.
     ///
-    /// The *dense* ops (embedding, rms_norm, q / o / gate_up / down GEMMs, silu,
+    /// The *dense* ops (embedding, rms_norm, the q/o/gate_up/down GEMMs, silu,
     /// add, fused_add_rms_norm, logits) run ONCE over an `active_batch *
-    /// block_size` batched buffer. K/V projections, RoPE, and attention loop per
-    /// request, slicing `block_size` rows at offset `i * block_size` in the batched
-    /// buffers. K/V projections write directly into the request's cache.
+    /// block_size` batched buffer. K/V projections land in the lane's staging
+    /// buffers, then per-request norm/RoPE and a scatter place the block in the
+    /// paged draft pool; one non-causal paged attention per layer covers the
+    /// whole batch.
     ///
     /// Returns the batched logits (`active_batch * block_size` rows): request `i`
     /// owns rows `[i * block_size, (i + 1) * block_size)`.
@@ -598,6 +595,7 @@ impl DFlashDraftModel {
         states: &mut [&mut DFlashRequestState],
         current_tokens: &[u32],
         scratch: &'a mut DFlashBatchScratch,
+        pool: &mut DFlashDraftKvPool,
     ) -> Result<&'a HiddenStates> {
         let ctx = target.device_ctx();
         let active_batch = states.len();
@@ -615,7 +613,8 @@ impl DFlashDraftModel {
         let batch_block_rows = active_batch * block_size;
 
         // The prefix K/V is already materialized by the prefill/verify path;
-        // this round only appends the in-fill block at `committed_len`.
+        // this round appends the in-fill block and reads both from the paged
+        // draft pool.
         for state in states.iter() {
             anyhow::ensure!(
                 state.committed_len + block_size <= state.max_cache_len,
@@ -623,6 +622,86 @@ impl DFlashDraftModel {
                 state.committed_len,
                 block_size,
                 state.max_cache_len
+            );
+            anyhow::ensure!(
+                state.pages.len() == state.committed_len.div_ceil(pool.block_size),
+                "DFlash draft state has {} pages for {} committed tokens",
+                state.pages.len(),
+                state.committed_len
+            );
+        }
+        anyhow::ensure!(
+            active_batch <= pool.scratch_pages,
+            "DFlash draft batch {active_batch} exceeds the {} in-fill pages",
+            pool.scratch_pages
+        );
+
+        // Page table: the committed prefix pages plus this slot's in-fill page.
+        // A block that starts mid-page writes its first rows into the partial
+        // page's unregistered tail; the rest land in the in-fill page.
+        anyhow::ensure!(
+            block_size <= pool.block_size,
+            "DFlash draft block {block_size} exceeds the KV page {}",
+            pool.block_size
+        );
+        let mut plan_pages: Vec<Vec<i32>> = Vec::with_capacity(active_batch);
+        let mut plan_last_lens: Vec<usize> = Vec::with_capacity(active_batch);
+        let mut plan_starts: Vec<usize> = Vec::with_capacity(active_batch);
+        let mut plan_lens: Vec<usize> = Vec::with_capacity(active_batch);
+        for (i, state) in states.iter().enumerate() {
+            let page = pool.block_size;
+            let pages_needed = (state.committed_len + block_size).div_ceil(page);
+            let mut pages = state.pages.clone();
+            if pages_needed > pages.len() {
+                anyhow::ensure!(
+                    pages_needed == pages.len() + 1,
+                    "DFlash draft block spans {} pages beyond the committed prefix",
+                    pages_needed - pages.len()
+                );
+                pages.push(pool.scratch_page(i));
+            }
+            plan_pages.push(pages);
+            let kv_len = state.committed_len + block_size;
+            plan_last_lens.push(kv_len - ((kv_len - 1) / page) * page);
+            plan_starts.push(state.committed_len);
+            plan_lens.push(block_size);
+        }
+        // A sliding-window drafter attends `[anchor - W, block end)`. FlashInfer
+        // derives that start from the first query of each Q tile, so the window
+        // is exact only when every request occupies one tile: force a tile that
+        // covers a request's packed Q rows.
+        let window_left = self
+            .config
+            .sliding_window
+            .map_or(-1, |window| i32::try_from(window).unwrap_or(i32::MAX));
+        let cta_override = if window_left >= 0 {
+            let group_size = self.config.num_attention_heads / self.config.num_key_value_heads;
+            let packed_per_request = block_size * group_size;
+            anyhow::ensure!(
+                packed_per_request <= 128,
+                "DFlash sliding-window draft packs {packed_per_request} Q rows per request, \
+                 above the largest Q tile"
+            );
+            if packed_per_request <= 64 { 64 } else { 128 }
+        } else {
+            0
+        };
+        let plan = pegainfer_kernels::ops::PrefillPagedPlan::new_batch_with_cta_tile_q(
+            ctx,
+            &plan_pages,
+            &plan_last_lens,
+            &plan_starts,
+            &plan_lens,
+            self.config.num_attention_heads,
+            self.config.num_key_value_heads,
+            self.config.head_dim,
+            cta_override,
+        )?;
+        if window_left >= 0 {
+            anyhow::ensure!(
+                plan.num_tiles() as usize == active_batch,
+                "DFlash sliding-window draft planned {} Q tiles for {active_batch} requests",
+                plan.num_tiles()
             );
         }
 
@@ -680,42 +759,34 @@ impl DFlashDraftModel {
                 &mut scratch.q_batch,
             );
 
-            // Per-request varlen attention: k/v GEMMs, rope,
-            // single-request prefill. Each request slices its `block_size` rows at
-            // offset `i * block_size` of the batched `normed`/`q_batch`/`attn_output`.
+            // Dense: K/V projections over the whole batch into the staging
+            // buffers, then per-request norm/RoPE and a scatter into the paged
+            // draft pool (the committed pages plus this slot's in-fill page).
+            ops::gemm_rows_into(
+                ctx,
+                &layer.attention.qkv_proj,
+                q_dim,
+                kv_dim,
+                &scratch.normed,
+                &mut scratch.k_stage,
+            );
+            ops::gemm_rows_into(
+                ctx,
+                &layer.attention.qkv_proj,
+                q_dim + kv_dim,
+                kv_dim,
+                &scratch.normed,
+                &mut scratch.v_stage,
+            );
             for (i, state) in states.iter_mut().enumerate() {
                 let row_offset = i * block_size;
-                let cache = &mut state.layers[layer_idx];
-                gemm_rows_span_into_checked(
-                    ctx,
-                    &layer.attention.qkv_proj,
-                    q_dim,
-                    kv_dim,
-                    &scratch.normed,
-                    row_offset,
-                    &mut cache.k,
-                    state.committed_len,
-                    block_size,
-                )?;
-                gemm_rows_span_into_checked(
-                    ctx,
-                    &layer.attention.qkv_proj,
-                    q_dim + kv_dim,
-                    kv_dim,
-                    &scratch.normed,
-                    row_offset,
-                    &mut cache.v,
-                    state.committed_len,
-                    block_size,
-                )?;
-
                 ops::dflash_qk_norm_rope_into(
                     ctx,
                     &mut scratch.q_batch,
                     row_offset,
                     block_size,
-                    &mut cache.k,
-                    state.committed_len,
+                    &mut scratch.k_stage,
+                    row_offset,
                     block_size,
                     &layer.attention.q_norm,
                     &layer.attention.k_norm,
@@ -729,26 +800,70 @@ impl DFlashDraftModel {
                     self.config.rms_norm_eps,
                 )?;
 
-                // The trained mask keeps W target-context tokens before the
-                // anchor and the entire noncausal draft block for every query.
-                let kv_start = self
-                    .config
-                    .sliding_window
-                    .map_or(0, |window| state.committed_len.saturating_sub(window));
-                pegainfer_kernels::ops::single_prefill_nhd_noncausal_range_into(
+                // Map the block's rows: a block starting mid-page fills the
+                // partial page's unregistered tail first, then the in-fill page.
+                let page = pool.block_size;
+                let scratch_page = pool.scratch_page(i);
+                for j in 0..block_size {
+                    let pos = state.committed_len + j;
+                    let page_idx = pos / page;
+                    let offset = pos % page;
+                    let page_id = if page_idx < state.pages.len() {
+                        let id = state.pages[page_idx];
+                        anyhow::ensure!(
+                            id >= 0 && (id as usize) < pool.total_blocks,
+                            "DFlash draft page {id} out of range {}",
+                            pool.total_blocks
+                        );
+                        id
+                    } else {
+                        anyhow::ensure!(
+                            page_idx == state.pages.len(),
+                            "DFlash draft position {pos} maps past the in-fill page"
+                        );
+                        scratch_page
+                    };
+                    let loc = page_id * page as i32 + offset as i32;
+                    anyhow::ensure!(
+                        loc >= 0 && (loc as usize) < pool.slots(),
+                        "DFlash draft slot {loc} out of range {}",
+                        pool.slots()
+                    );
+                    scratch.block_locs_host[row_offset + j] = loc;
+                }
+                ctx.stream.memcpy_htod(
+                    &scratch.block_locs_host[row_offset..row_offset + block_size],
+                    &mut scratch
+                        .block_locs
+                        .slice_mut(row_offset..row_offset + block_size),
+                )?;
+                pegainfer_kernels::ops::draft_kv_scatter_into(
                     ctx,
-                    &scratch.q_batch,
+                    &mut [
+                        (&scratch.k_stage, &mut pool.k[layer_idx]),
+                        (&scratch.v_stage, &mut pool.v[layer_idx]),
+                    ],
+                    row_offset,
+                    &scratch.block_locs,
                     row_offset,
                     block_size,
-                    &cache.k,
-                    &cache.v,
-                    &mut scratch.attn_output,
-                    self.config.num_attention_heads,
-                    self.config.num_key_value_heads,
-                    self.config.head_dim,
-                    kv_start..state.committed_len + block_size,
                 )?;
             }
+            // One paged non-causal attention call covers the whole batch: every
+            // draft query sees the prefix pages plus the entire block.
+            pegainfer_kernels::ops::paged_prefill_noncausal_split_into(
+                ctx,
+                &scratch.q_batch,
+                &pool.k[layer_idx],
+                &pool.v[layer_idx],
+                &plan,
+                &mut scratch.attn_output,
+                pool.block_size,
+                self.config.num_attention_heads,
+                self.config.num_key_value_heads,
+                self.config.head_dim,
+                window_left,
+            )?;
 
             // Dense: o_proj + residual + post-attention norm + MLP over the batch.
             ops::gemm_into(
@@ -1005,26 +1120,26 @@ mod tests {
         assert_eq!(dflash.mask_token_id, 151_669);
         assert_eq!(dflash.target_layer_ids, vec![1, 9, 17, 25, 33]);
 
-        // Removing scratch does not retune the upstream pool allowance.
-        // Request-owned state is charged separately from the shared pool.
+        // The draft K/V is one paged copy per target token slot; a request owns
+        // only its host-side page list.
         let reservation = super::DFlashMemoryReservation::from_config(
-            &dflash, /*max_decode_batch*/ 256, 1024,
+            &dflash, /*max_decode_batch*/ 256, 1024, /*page_size*/ 16,
         )
         .expect("reservation sizing");
         assert_eq!(
-            reservation.kv_bytes_per_token, 65_536,
-            "unchanged pool allowance, including retired context/tail/capture terms"
+            reservation.kv_bytes_per_token, 20_480,
+            "one paged draft K/V copy per target token slot"
         );
         assert_eq!(
-            reservation.request_state_bytes_per_token, 20_480,
-            "per-request dense draft K/V mirror only; the paged pool is shared"
+            reservation.request_state_bytes_per_token, 0,
+            "requests share the paged pool and own no per-token GPU state"
         );
-        // Weights (~1.1 GiB) dominate the fixed term at batch=1; the block-sized
-        // per-request scratch (~6.5 MiB, logits-heavy) plus the one-block KV
-        // headroom add across the decode batch.
-        let fixed_batch1 = super::DFlashMemoryReservation::from_config(&dflash, 1, 1024)
-            .expect("reservation sizing")
-            .fixed_bytes;
+        // Weights (~1.1 GiB) dominate the fixed term at batch=1; the batched
+        // scratch and materialize staging add across the decode batch.
+        let fixed_batch1 =
+            super::DFlashMemoryReservation::from_config(&dflash, 1, 1024, /*page_size*/ 16)
+                .expect("reservation sizing")
+                .fixed_bytes;
         assert!(
             (1_150_000_000..1_280_000_000).contains(&fixed_batch1),
             "draft weights ~1.1GiB + materialize scratch, got {fixed_batch1}"

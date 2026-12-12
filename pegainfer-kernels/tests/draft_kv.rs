@@ -76,6 +76,7 @@ fn roundtrip(
         &mut pairs(&srcs, &mut pools),
         source_row_offset,
         &locs,
+        /*locs_row_offset*/ 0,
         rows,
     )
     .expect("scatter launch");
@@ -173,6 +174,54 @@ fn zero_rows_is_a_no_op() {
     let mut src = HiddenStates::zeros(&ctx, 1024, 4).expect("src alloc");
     let mut pool = HiddenStates::zeros(&ctx, 1024, 4).expect("pool alloc");
     let locs: CudaSlice<i32> = ctx.stream.clone_htod(&[0i32, 1, 2, 3]).expect("locs H2D");
-    draft_kv_scatter_into(&ctx, &mut [(&src, &mut pool)], 0, &locs, 0).expect("empty scatter");
+    draft_kv_scatter_into(&ctx, &mut [(&src, &mut pool)], 0, &locs, 0, 0).expect("empty scatter");
     draft_kv_gather_into(&ctx, &mut [(&pool, &mut src)], &locs, 0).expect("empty gather");
+}
+
+/// The locs pointer is offset per request: a batch shares one slot list, and
+/// request `i` reads its own `block_size` entries.
+#[test]
+#[allow(clippy::float_cmp)]
+fn locs_row_offset_selects_the_request() {
+    const HIDDEN: usize = 16;
+    const ROWS: usize = 4;
+    const SLOTS: usize = 8;
+    const PREFIX: usize = 3;
+    let Some(ctx) = common::device_or_skip() else {
+        return;
+    };
+
+    let src_host = host_rows(0, ROWS, HIDDEN);
+    let src = HiddenStates::from_host(&ctx, &src_host, HIDDEN, ROWS).expect("src H2D");
+    let mut pool = HiddenStates::zeros(&ctx, HIDDEN, SLOTS).expect("pool alloc");
+
+    // Three leading entries that must never be consumed, then a permutation of
+    // the real slots.
+    let mut locs_host = vec![(SLOTS - 1) as i32, (SLOTS - 2) as i32, (SLOTS - 3) as i32];
+    let permutation: Vec<i32> = (0..ROWS).map(|i| (ROWS - 1 - i) as i32).collect();
+    locs_host.extend_from_slice(&permutation);
+    let locs: CudaSlice<i32> = ctx.stream.clone_htod(&locs_host).expect("locs H2D");
+
+    draft_kv_scatter_into(
+        &ctx,
+        &mut [(&src, &mut pool)],
+        0,
+        &locs,
+        /*locs_row_offset*/ PREFIX,
+        ROWS,
+    )
+    .expect("offset scatter");
+
+    let pool_host = pool.to_host(&ctx).expect("pool D2H");
+    for slot in 0..SLOTS {
+        let written = permutation.iter().position(|&loc| loc as usize == slot);
+        for col in 0..HIDDEN {
+            let expected = written.map_or(0.0, |row| src_host[row * HIDDEN + col].to_f32());
+            assert_eq!(
+                pool_host[slot * HIDDEN + col],
+                expected,
+                "offset scatter wrote slot {slot} col {col} from {written:?}"
+            );
+        }
+    }
 }

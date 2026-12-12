@@ -1419,6 +1419,7 @@ impl Qwen3Executor {
                         model.config().logits_rows,
                         max_verify_batch,
                         max_prefill_tokens,
+                        memory_options.page_size,
                     )?;
                     memory_options.kv_cache_memory_margin_bytes = crate::sizing::sum(&[
                         memory_options.kv_cache_memory_margin_bytes,
