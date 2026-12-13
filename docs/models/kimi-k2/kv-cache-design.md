@@ -1,8 +1,8 @@
 # Kimi-K2 KV cache: adopting the qwen3 paged stack (#239 → #230/#231)
 
-**TL;DR**: Kimi's KV is *already paged* at the kernel level (FlashInfer-style page tables, paged MLA append/decode kernels) — the "fixed 2048-token arena" was only a static Rust-side slot→pages mapping. The qwen3 stack landed in **one PR with zero kernel changes**: a kvbm-managed `BlockPool` per rank replaces the static mapping, admission uses full-lifetime reservation (the qwen3 #85 pattern), over-cap requests get an explicit `Rejected` instead of poisoning the batch mid-decode, and the per-request cap rises 2048 → 8192 tokens (DP prompts stay ≤ 2048 — a PPLX fabric-buffer constraint, see below). Prefix caching (#230) now rides this substrate: kvbm full-block matching at admission + suffix-only prefill via latent gather → kv_b decompression → cached k/v assembly (see below); long context (#231) remains open. Landed on `feat/kimi-kv-pool`, 2026-06-06/07. 8×H200 verification caught a DP8 decode deadlock (kvbm's eager generation block vs the worker's exact page-count check — fixed via `step_page_indices`, see below); golden-gate parity is green; run-to-run bitwise logprob determinism is lost by design under dynamic paging (address-sensitive accumulation order, #293) — the det check now gates token-stream equality + a 0.25-nat top-1 tolerance.
+**TL;DR**: Kimi's KV is *already paged* at the kernel level (FlashInfer-style page tables, paged MLA append/decode kernels) — the "fixed 2048-token arena" was only a static Rust-side slot→pages mapping. The qwen3 stack landed in **one PR with zero kernel changes**: a kvbm-managed `BlockPool` per rank replaces the static mapping, admission uses full-lifetime reservation (the qwen3 #85 pattern), over-cap requests get an explicit `Rejected` instead of poisoning the batch mid-decode, and the per-request cap rises 2048 → 8192 tokens for both TP8 and DP8 (DP8 chunks prompts > 2048 into ≤ 2048-token DeepEP steps, see below). Prefix caching (#230) rides this substrate: kvbm full-block matching at admission + suffix-only prefill via latent gather → kv_b decompression → cached k/v assembly (see below); long context past 8192 (#231) remains open. 8×H200 verification caught a DP8 decode deadlock (kvbm's eager generation block vs the worker's exact page-count check — fixed via `step_page_indices`, see below); golden-gate parity is green; run-to-run bitwise logprob determinism is lost by design under dynamic paging (address-sensitive accumulation order, #293) — the det check now gates token-stream equality + a 0.25-nat top-1 tolerance.
 
-Last touched: 2026-06
+Last touched: 2026-12
 
 ## Findings (verified against code)
 
@@ -118,39 +118,47 @@ in review:
   follow-up issue.)
 
 `validate_kv_capacity` (`scheduler/lifecycle.rs`) rejects at admission with
-the limit spelled out when a request **can never fit**: per-request cap,
-pool capacity, or a path-specific prompt cap. A request that fits but not
-*right now* is **deferred**, never rejected:
+the limit spelled out when a request **can never fit**: per-request cap or
+pool capacity. A request that fits but not *right now* is **deferred**, never
+rejected:
 
 - **TP8** (`scheduler.rs`): wave model — budget = `available_blocks` at batch
   start, deferred requests go back to the queue *front* (the wave drains
   fully, so the next wave starts from a full pool; FCFS preserved; the first
   valid request always fits ⇒ no livelock).
 - **DP** (`scheduler/dp.rs`): live budget per rank — `rank_kv_budget =
-  available − Σ future_blocks` over active slots, where `future_blocks =
-  lifetime blocks − ceil((prompt + completion − 1)/16)` (a lower bound on
-  blocks already drawn, computed from request fields — kvbm's own counters
-  only see tokens already appended, never the future). `round_reserved`
-  covers queued-but-not-installed admissions in the same scheduling round.
+  available − Σ future_blocks` over active slots (both `SlotState::Prefilling`
+  and `SlotState::Decoding`), where `future_blocks` is `lifetime blocks −
+  ceil(committed_tokens / 16)` (a lower bound on blocks already drawn,
+  computed from request fields — kvbm's own counters only see tokens already
+  appended, never the future). `round_reserved` covers queued-but-not-installed
+  admissions in the same scheduling round.
 
 Decode-time block exhaustion is impossible by construction; a
 `schedule_decode` failure is an accounting bug and fails loudly
 ("violated full-lifetime reservation").
 
-### Capacity model and the PPLX 2048 constraint
+### Capacity model and the DP8 2048-token chunk budget
 
 | Path | Pool/rank | Prompt cap | Total sequence cap |
 |---|---|---|---|
-| TP8 (NCCL MoE prefill) | 8192 pages ≈ 9.2 GiB | 8192 | 8192 |
-| DP (PPLX EP) | 1024 pages ≈ 1.15 GiB | **2048** | 8192 |
+| TP8 (NCCL MoE prefill) | measured at boot (floor 514 pages) | 8192 | 8192 |
+| DP8 (DeepEP) | measured at boot (floor 514 pages) | **8192** (chunked, ≤ 2048/rank, ≤ 2055 fleet/step) | 8192 |
 
-PPLX bootstrap sizes fabric buffers from `max_num_tokens` at startup; bumping
-2048 → 8192 costs ~13 GiB extra per rank (`compute_sizing`: recv buffer scales
-linearly with dispatch tokens × 14352 B). Decode dispatches are batch-many
-tokens, so only the **prompt** is capped on DP
-(`PPLX_MAX_DISPATCH_TOKENS = 2048`, `moe_pplx.rs`) — total sequence still
-reaches 8192 through decode. TP8 prefill uses NCCL MoE with per-call
-allocations (verified: no 2048 assumption), so TP8 prompts go to 8192.
+DeepEP sizes its per-rank dispatch window from `DEEPEP_MAX_DISPATCH_TOKENS =
+2048` (`DEEPEP_PREFILL_MAX_RECV_TOKENS = 2055` across 8 ranks) so fabric
+buffers stay compact. Rather than enlarging those buffers, DP8 reaches the
+8192-token prompt ceiling through chunked prefill (`scheduler/dp.rs`): prompts
+with uncached suffixes `> 2048` stay pinned to a rank slot (`SlotState::Prefilling`),
+commit page-aligned non-final chunks via `apply_prefill_chunk` (skipping
+`lm_head`/sampling), yield to active decoders between chunks, and finish with
+`apply_prefill` on the final chunk. Prompts `≤ 2048` still execute in a single
+unchunked step. Because the final chunk can attend over up to `kv_len = 8192`
+with `cached_tokens = 6144` and `seq_len = 2048`, `kimi_prefill_peak_bytes`
+adds 372 MiB/rank to the DP8 VRAM reserve (on 96 GB H20: 1239 vs 1586 measured
+KV pages/rank) and unifies the measured pool floor at 514 pages. TP8 prefill
+uses NCCL MoE with per-call allocations (no 2048 assumption), so TP8 runs
+single-shot prefills up to 8192.
 
 Per-request 8192 is bounded by the per-arena YaRN RoPE table
 (`KIMI_MAX_REQUEST_TOKENS × 64 × 2 × bf16 ≈ 4 MB`) — growing it further is
@@ -230,10 +238,6 @@ What the 8×H200 investigation established (two nodes, 3/3 repro):
 
 ## Next step
 
-8×H200 verification, remaining items: golden gate on the prefix-cache
-branch state (now covers warm path under all bounds); over-cap request →
-explicit rejection (not batch poison); `prompt + max_tokens` boundary;
->2048-token prompt e2e on TP8 (4K–8K); DP prompt-cap rejection at 2049;
-greedy bs64 TPOT p50 unchanged (~30 ms); warm-vs-cold TTFT p50/p99.
-Golden-gate parity green pre-#230; det green under the #293 tolerance
-contract.
+Extend past 8192 (#231) by eliminating the `O(kv_len)` dense MLA prefill
+scratch (`k_cache`/`v_cache`/`kv_b_cached`) so long-context reserve does not
+scale linearly with total sequence length.

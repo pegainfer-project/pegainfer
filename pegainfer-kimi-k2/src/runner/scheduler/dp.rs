@@ -643,9 +643,7 @@ impl DpCoordinator {
             self.prefix_cache.hits += cached_tokens as u64;
             ledger.set_cached_tokens(id, cached_tokens);
 
-            let remaining = prompt_len - cached_tokens;
-            let chunk_tokens = chunk_tokens_for_budget(remaining, max_rank_tokens, block_size)
-                .unwrap_or_else(|| planned_chunk.min(remaining));
+            let chunk_tokens = planned_chunk;
             let is_final = cached_tokens + chunk_tokens == prompt_len;
             let actual_fleet_tokens = fleet_tokens - 1 + chunk_tokens;
             ensure!(
