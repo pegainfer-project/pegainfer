@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use pegainfer_frontend::engine::Engine;
+use pegainfer_frontend::engine::EosPolicy;
 use pegainfer_frontend::engine::FinishReason;
 use pegainfer_frontend::engine::LiveScheduler;
 use pegainfer_frontend::engine::RejectReason;
@@ -23,6 +24,7 @@ use pegainfer_frontend::engine::Request;
 use pegainfer_frontend::engine::RequestId;
 use pegainfer_frontend::engine::RequestUpdate;
 use pegainfer_frontend::engine::StepReceiver;
+use pegainfer_frontend::engine::StopCause;
 use pegainfer_frontend::engine::StopPolicy;
 use pegainfer_frontend::engine::Terminal;
 use pegainfer_frontend::sampler::SamplingParams;
@@ -362,28 +364,65 @@ fn a_zero_length_completion_finishes_without_taking_a_slot() {
 }
 
 #[test]
-fn eos_finishes_with_stop_and_is_not_streamed() {
+fn eos_is_counted_and_reported_as_the_stop_cause() {
     let released = Arc::new(Mutex::new(Vec::new()));
     let executor = FakeExecutor::new(4, released).with_eos_at(2);
     let (partition, mut steps) = launch(executor);
 
     let control = partition.handle.submit(request(4, 64));
     let (tokens, terminal) = steps.collect_terminal(control.id());
-    assert_eq!(
-        tokens,
-        vec![10, 11],
-        "the stop token itself is not part of the completion"
-    );
+    assert_eq!(tokens, vec![10, 11, EOS_TOKEN]);
     assert!(
         matches!(
             terminal,
             Terminal::Finished {
                 reason: FinishReason::Stop,
-                completion_tokens: 2,
+                stop_cause: Some(StopCause::Eos(EOS_TOKEN)),
+                completion_tokens: 3,
                 ..
             }
         ),
         "{terminal:?}"
+    );
+}
+
+#[test]
+fn request_stops_apply_to_prefill_and_decode_on_the_same_slot() {
+    let executor = FakeExecutor::new(1, Arc::new(Mutex::new(Vec::new()))).with_eos_at(1);
+    let (partition, mut steps) = launch(executor);
+
+    for (stop, expected) in [(10, vec![10]), (12, vec![10, EOS_TOKEN, 12])] {
+        let mut req = request(4, expected.len());
+        req.stop_policy = StopPolicy::new(EosPolicy::Ignore, vec![stop]);
+        let control = partition.handle.submit(req);
+        let (tokens, terminal) = steps.collect_terminal(control.id());
+        assert_eq!(tokens, expected);
+        assert!(
+            matches!(
+                terminal,
+                Terminal::Finished {
+                    reason: FinishReason::Stop,
+                    stop_cause: Some(StopCause::Token(id)),
+                    completion_tokens,
+                    ..
+                } if id == stop && completion_tokens == expected.len()
+            ),
+            "{terminal:?}"
+        );
+    }
+}
+
+#[test]
+fn speculative_round_keeps_the_first_stop_within_budget() {
+    let policy = StopPolicy::new(EosPolicy::Token(13), vec![12]);
+    let tokens = [11, 12, 13, 14];
+    assert_eq!(
+        super::committed_prefix(&tokens, 4, &policy, &[]),
+        (&tokens[..2], Some(StopCause::Token(12)))
+    );
+    assert_eq!(
+        super::committed_prefix(&tokens, 1, &policy, &[]),
+        (&tokens[..1], None)
     );
 }
 

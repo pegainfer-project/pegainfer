@@ -37,6 +37,8 @@ use pegainfer_frontend::engine::RequestId;
 use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
 use pegainfer_frontend::engine::SchedulerMetrics;
+use pegainfer_frontend::engine::StopCause;
+use pegainfer_frontend::engine::StopPolicy;
 use pegainfer_frontend::engine::spawn_scheduler;
 use pegainfer_frontend::sampler::SamplingParams;
 
@@ -60,8 +62,7 @@ use crate::executor::cp::k3_whale_width;
 /// Scheduler facts that come from the model line rather than the executor.
 #[derive(Clone, Debug, Default)]
 pub struct K3SchedulerConfig {
-    /// Token ids that end a stream with [`FinishReason::Stop`]. Requests that
-    /// set `ignore_eos` opt out.
+    /// EOS ids for requests using the model's default stop policy.
     pub eos_token_ids: Vec<u32>,
     /// KV pool capacity to advertise, or `None` from an engine that does not
     /// own a pool yet. Injected rather than asked of the executor so the
@@ -122,6 +123,7 @@ struct PostedWhale {
     seq: Option<WhaleSeq>,
     prompt: Arc<[u32]>,
     params: SamplingParams,
+    stop_policy: StopPolicy,
     max_tokens: usize,
 }
 
@@ -177,12 +179,34 @@ where
 /// Answer a request that just reached its end: silence if the frontend
 /// abandoned it since the scheduler last looked, the finish otherwise. Abort
 /// can land at any moment, so the check belongs on every finish path.
-fn finish_or_retire(id: RequestId, reason: FinishReason, ledger: &mut RequestLedger) {
+fn finish_or_retire(id: RequestId, cause: Option<StopCause>, ledger: &mut RequestLedger) {
     if ledger.is_aborted(id) {
         ledger.retire(id);
     } else {
-        ledger.finish(id, reason);
+        let reason = if cause.is_some() {
+            FinishReason::Stop
+        } else {
+            FinishReason::Length
+        };
+        ledger.finish_with_cause(id, reason, cause);
     }
+}
+
+/// A speculative round may extend past either boundary. The triggering token
+/// counts, including when it occupies the last position in the budget.
+fn committed_prefix<'a>(
+    tokens: &'a [u32],
+    remaining: usize,
+    policy: &StopPolicy,
+    eos: &[u32],
+) -> (&'a [u32], Option<StopCause>) {
+    let tokens = &tokens[..tokens.len().min(remaining)];
+    for (index, &token) in tokens.iter().enumerate() {
+        if let Some(cause) = policy.classify(token, |id| eos.contains(&id)) {
+            return (&tokens[..=index], Some(cause));
+        }
+    }
+    (tokens, None)
 }
 
 /// An admitted request occupying an execution slot.
@@ -192,7 +216,7 @@ struct RunningRequest {
     /// This request's most recent committed token — next step's input.
     last_token: u32,
     max_tokens: usize,
-    ignore_eos: bool,
+    stop_policy: StopPolicy,
 }
 
 pub struct K3Scheduler<E: StepExecutor> {
@@ -401,7 +425,7 @@ impl<E: StepExecutor> K3Scheduler<E> {
             posted.slot,
             first,
             posted.max_tokens,
-            posted.params.ignore_eos,
+            posted.stop_policy,
             ledger,
         );
         Ok(())
@@ -427,7 +451,7 @@ impl<E: StepExecutor> K3Scheduler<E> {
                 posted.slot,
                 first,
                 posted.max_tokens,
-                posted.params.ignore_eos,
+                posted.stop_policy,
                 ledger,
             ),
             Err(error) => {
@@ -448,19 +472,14 @@ impl<E: StepExecutor> K3Scheduler<E> {
         slot: SlotId,
         first: u32,
         max_tokens: usize,
-        ignore_eos: bool,
+        stop_policy: StopPolicy,
         ledger: &mut RequestLedger,
     ) {
-        if self.is_stop_token(first, ignore_eos) {
-            // The stop token itself is not part of the completion.
-            self.release_slot(slot);
-            finish_or_retire(id, FinishReason::Stop, ledger);
-            return;
-        }
         ledger.push_tokens(id, &[first], &[]);
-        if ledger.completion_tokens(id) >= max_tokens {
+        let cause = stop_policy.classify(first, |token| self.eos_token_ids.contains(&token));
+        if cause.is_some() || ledger.completion_tokens(id) >= max_tokens {
             self.release_slot(slot);
-            finish_or_retire(id, FinishReason::Length, ledger);
+            finish_or_retire(id, cause, ledger);
             return;
         }
         self.running.push(RunningRequest {
@@ -468,7 +487,7 @@ impl<E: StepExecutor> K3Scheduler<E> {
             slot,
             last_token: first,
             max_tokens,
-            ignore_eos,
+            stop_policy,
         });
     }
 
@@ -508,11 +527,6 @@ impl<E: StepExecutor> K3Scheduler<E> {
         )
     }
 
-    /// Whether `token` ends this request's stream by end-of-sequence.
-    fn is_stop_token(&self, token: u32, ignore_eos: bool) -> bool {
-        !ignore_eos && self.eos_token_ids.contains(&token)
-    }
-
     /// Fill free slots from the queue: retire what the frontend abandoned,
     /// refuse what can never fit, post whale-window prompts to the
     /// rendezvous, prefill the rest. `Err` means a gang prefill or the
@@ -549,7 +563,7 @@ impl<E: StepExecutor> K3Scheduler<E> {
                 // Nothing to generate: answer without occupying a slot.
                 self.queued.pop_front();
                 ledger.admit(id);
-                finish_or_retire(id, FinishReason::Length, ledger);
+                finish_or_retire(id, None, ledger);
                 continue;
             }
             if self.whale_eligible(prompt_len) {
@@ -586,6 +600,7 @@ impl<E: StepExecutor> K3Scheduler<E> {
                     seq: None,
                     prompt,
                     params: queued.request.params,
+                    stop_policy: queued.request.stop_policy,
                     max_tokens: queued.request.max_tokens,
                 });
                 continue;
@@ -641,7 +656,7 @@ impl<E: StepExecutor> K3Scheduler<E> {
                 slot,
                 first,
                 pending.request.max_tokens,
-                pending.request.params.ignore_eos,
+                pending.request.stop_policy,
                 ledger,
             );
         }
@@ -692,34 +707,20 @@ impl<E: StepExecutor> K3Scheduler<E> {
                 !committed.is_empty(),
                 "a round must commit at least one token"
             );
-            // A speculative round commits several tokens at once; walk them
-            // in order and stop at the first terminal one. Tokens past a
-            // stop/length cut are computed-but-dead, like a rejected draft.
-            let already = ledger.completion_tokens(state.id);
-            let mut kept: Vec<u32> = Vec::with_capacity(committed.len());
-            let mut finished = None;
-            for &token in &committed {
-                if self.is_stop_token(token, state.ignore_eos) {
-                    // The stop token itself is not part of the completion.
-                    finished = Some(FinishReason::Stop);
-                    break;
-                }
-                kept.push(token);
-                state.last_token = token;
-                if already + kept.len() >= state.max_tokens {
-                    finished = Some(FinishReason::Length);
-                    break;
-                }
-            }
-            if !kept.is_empty() {
-                ledger.push_tokens(state.id, &kept, &[]);
-            }
-            match finished {
-                Some(reason) => {
-                    self.release_slot(state.slot);
-                    finish_or_retire(state.id, reason, ledger);
-                }
-                None => still_running.push(state),
+            let remaining = state.max_tokens - ledger.completion_tokens(state.id);
+            let (kept, cause) = committed_prefix(
+                &committed,
+                remaining,
+                &state.stop_policy,
+                &self.eos_token_ids,
+            );
+            ledger.push_tokens(state.id, kept, &[]);
+            if cause.is_some() || kept.len() == remaining {
+                self.release_slot(state.slot);
+                finish_or_retire(state.id, cause, ledger);
+            } else {
+                state.last_token = *kept.last().expect("non-empty decode round");
+                still_running.push(state);
             }
         }
         self.running = still_running;
