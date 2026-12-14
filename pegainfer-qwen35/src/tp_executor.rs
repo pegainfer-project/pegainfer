@@ -707,6 +707,7 @@ impl Qwen35TpExecutor {
             enable_cuda_graph,
             device_ordinals,
             max_batch,
+            None,
             max_prefill_tokens,
             0,
             0,
@@ -718,6 +719,7 @@ impl Qwen35TpExecutor {
         enable_cuda_graph: bool,
         device_ordinals: &[usize],
         max_batch: usize,
+        max_model_len: Option<usize>,
         max_prefill_tokens: usize,
         prefix_snapshot_bytes: usize,
         host_snapshot_bytes: usize,
@@ -734,6 +736,7 @@ impl Qwen35TpExecutor {
         );
 
         let world_size = device_ordinals.len();
+        crate::capacity::ServingCapacity::validate_request(max_batch, max_batch, world_size)?;
         let mut models = Vec::with_capacity(world_size);
         for (rank, &device_ordinal) in device_ordinals.iter().enumerate() {
             models.push(Qwen35Model::from_safetensors_with_runtime_and_capacity(
@@ -746,6 +749,8 @@ impl Qwen35TpExecutor {
                     prefix_snapshot_bytes,
                 },
                 max_batch,
+                max_batch,
+                max_model_len,
             )?);
         }
         let first = models
@@ -799,7 +804,7 @@ impl Qwen35TpExecutor {
         )?;
         let padding_block_id = kv_cache.pool().padding_block_id();
         let capacity_pages_for_requests = min_capacity_pages.saturating_sub(1);
-        let max_position_embeddings = first.config().max_position_embeddings;
+        let max_position_embeddings = first.capacity().max_model_len;
         let eos_token_ids = first.config().eos_token_ids.clone();
 
         let nccl_id = cudarc::nccl::safe::Id::new()
@@ -854,16 +859,17 @@ impl Qwen35TpExecutor {
                 }
             }
         }
-        anyhow::ensure!(
-            min_rank_max_batch > 0,
-            "Qwen3.5 TP has no memory capacity for one recurrent request state"
-        );
-        effective_max_batch.store(min_rank_max_batch, Ordering::Release);
         if min_rank_max_batch < max_batch {
-            log::warn!(
-                "Qwen3.5 TP max_batch reduced from {max_batch} to {min_rank_max_batch} by rank-local recurrent-state memory capacity"
+            startup_gate.cancel();
+            anyhow::bail!(
+                "Qwen3.5 TP rank-local memory fits at most max_resident={min_rank_max_batch}, \
+                 below requested max_resident={max_batch}; refusing to silently downgrade"
             );
         }
+        effective_max_batch.store(min_rank_max_batch, Ordering::Release);
+        log::info!(
+            "Qwen3.5 TP{world_size} capacity ready: single cohort, decode_width={max_batch}, max_resident={min_rank_max_batch}"
+        );
         let (watchdog_done, watchdog) = match spawn_nccl_startup_watchdog() {
             Ok(watchdog) => watchdog,
             Err(err) => {
