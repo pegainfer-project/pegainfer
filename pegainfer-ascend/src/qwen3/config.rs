@@ -3,6 +3,7 @@
 
 use std::fs;
 
+use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
@@ -71,4 +72,67 @@ pub(crate) fn probe_config_json(json: &Value) -> Result<()> {
         "Qwen3 architectures must contain Qwen3ForCausalLM"
     );
     Ok(())
+}
+
+/// Reject checkpoint variants this backend has no kernels for. Mirrors
+/// `pegainfer-qwen3/src/config.rs::refuse_unsupported_variants`, so a top-level
+/// `rope_theta` combined with `rope_parameters.rope_type = "yarn"` is refused
+/// instead of silently running standard RoPE.
+pub(crate) fn refuse_unsupported_variants(json: &Value) -> Result<()> {
+    #[derive(Deserialize)]
+    struct RopeVariant {
+        rope_type: Option<String>,
+        #[serde(rename = "type")]
+        legacy_type: Option<String>,
+    }
+    for key in ["rope_scaling", "rope_parameters"] {
+        let Some(rope) = json.get(key).filter(|value| !value.is_null()) else {
+            continue;
+        };
+        let variant: RopeVariant =
+            serde_json::from_value(rope.clone()).with_context(|| format!("invalid {key}"))?;
+        let kind = variant.rope_type.or(variant.legacy_type);
+        let kind = kind.as_deref().unwrap_or("default");
+        ensure!(
+            kind == "default",
+            "Qwen3 {key}.rope_type {kind} is not supported: only default RoPE is implemented"
+        );
+    }
+    if let Some(quant) = json.get("quantization_config").filter(|v| !v.is_null()) {
+        let method = quant.get("quant_method").and_then(Value::as_str);
+        bail!(
+            "Qwen3 quantized checkpoints are not supported (quant_method {})",
+            method.unwrap_or("unknown")
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn refuses_scaled_rope_and_quantized_checkpoints() {
+        for accepted in [
+            json!({"rope_scaling": null, "quantization_config": null}),
+            json!({"rope_parameters": {"rope_type": "default", "rope_theta": 1000000}}),
+            json!({"rope_theta": 1000000}),
+        ] {
+            refuse_unsupported_variants(&accepted).unwrap_or_else(|e| panic!("{accepted}: {e}"));
+        }
+        for rejected in [
+            json!({"rope_scaling": {"rope_type": "yarn", "factor": 4.0}}),
+            json!({"rope_scaling": {"type": "yarn", "factor": 4.0}}),
+            json!({"rope_theta": 1000000, "rope_parameters": {"rope_type": "yarn"}}),
+            json!({"quantization_config": {"quant_method": "fp8"}}),
+        ] {
+            assert!(
+                refuse_unsupported_variants(&rejected).is_err(),
+                "{rejected} must be refused"
+            );
+        }
+    }
 }

@@ -367,7 +367,7 @@ impl Device {
         }
     }
 
-    pub fn zeros<T: DeviceRepr>(&self, len: usize) -> Result<Buffer<T>> {
+    pub fn alloc<T: DeviceRepr>(&self, len: usize) -> Result<Buffer<T>> {
         let bytes = len
             .checked_mul(std::mem::size_of::<T>())
             .ok_or_else(|| anyhow::anyhow!("allocation size overflow"))?;
@@ -389,7 +389,7 @@ impl Device {
     }
 
     pub fn from_slice<T: DeviceRepr>(&self, data: &[T]) -> Result<Buffer<T>> {
-        let mut buffer = self.zeros(data.len())?;
+        let mut buffer = self.alloc(data.len())?;
         buffer.write(data)?;
         Ok(buffer)
     }
@@ -400,7 +400,7 @@ impl Device {
             bytes.len().is_multiple_of(std::mem::size_of::<T>()),
             "mis-sized device data"
         );
-        let buffer = self.zeros::<T>(bytes.len() / std::mem::size_of::<T>())?;
+        let buffer = self.alloc::<T>(bytes.len() / std::mem::size_of::<T>())?;
         {
             let raw = buffer.raw;
             self.run(|_| {

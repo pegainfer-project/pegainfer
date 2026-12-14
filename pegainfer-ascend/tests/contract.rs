@@ -26,7 +26,7 @@ fn buffers_roundtrip_and_reject_foreign_buffers() -> Result<()> {
     let buffer = device.from_slice(&data)?;
     ensure!(buffer.read(17)? == data, "H2D/D2H roundtrip differs");
     ensure!(!other.owns(&buffer), "foreign buffer accepted");
-    ensure!(device.zeros::<bf16>(0).is_err(), "zero allocation accepted");
+    ensure!(device.alloc::<bf16>(0).is_err(), "zero allocation accepted");
     Ok(())
 }
 
@@ -39,7 +39,7 @@ fn gemm_matches_host_reference() -> Result<()> {
     let w = fill(k * n, 12);
     let dx = device.from_slice(&x)?;
     let dw = device.from_slice(&w)?;
-    let mut dout = device.zeros::<bf16>(m * n)?;
+    let mut dout = device.alloc::<bf16>(m * n)?;
     ops::gemm(&device, &dw, &dx, &mut dout, m, n, k)?;
     let out = dout.read(m * n)?;
     let mut worst = 0.0f32;
@@ -67,7 +67,7 @@ fn rms_norm_matches_host_reference() -> Result<()> {
     let gamma = fill(h, 22);
     let dx = device.from_slice(&x)?;
     let dg = device.from_slice(&gamma)?;
-    let mut dout = device.zeros::<bf16>(rows * h)?;
+    let mut dout = device.alloc::<bf16>(rows * h)?;
     ops::norm(&device, &dx, &dg, &mut dout, rows, h, eps)?;
     let out = dout.read(rows * h)?;
     let mut worst = 0.0f32;
@@ -93,7 +93,7 @@ fn silu_mul_and_add_are_bf16() -> Result<()> {
     let b = fill(n, 32);
     let da = device.from_slice(&a)?;
     let db = device.from_slice(&b)?;
-    let mut dout = device.zeros::<bf16>(n)?;
+    let mut dout = device.alloc::<bf16>(n)?;
     ops::silu(&device, &da, &db, &mut dout, n)?;
     let out = dout.read(n)?;
     let mut worst = 0.0f32;
@@ -122,7 +122,7 @@ fn gemm_qwen3_projection_shape() -> Result<()> {
     let w = fill(k * n, 42);
     let dx = device.from_slice(&x)?;
     let dw = device.from_slice(&w)?;
-    let mut dout = device.zeros::<bf16>(m * n)?;
+    let mut dout = device.alloc::<bf16>(m * n)?;
     ops::gemm(&device, &dw, &dx, &mut dout, m, n, k)?;
     let out = dout.read(m * n)?;
     ensure!(out.iter().all(|v| v.to_f32().is_finite()), "nonfinite");
@@ -139,8 +139,8 @@ fn attention_reuses_cached_descriptors() -> Result<()> {
     let v = fill(2 * kv_heads * dim, 73);
     let dk = device.from_slice(&k)?;
     let dv = device.from_slice(&v)?;
-    let mut dkeys = device.zeros::<bf16>(capacity * context * kv_heads * dim)?;
-    let mut dvals = device.zeros::<bf16>(capacity * context * kv_heads * dim)?;
+    let mut dkeys = device.alloc::<bf16>(capacity * context * kv_heads * dim)?;
+    let mut dvals = device.alloc::<bf16>(capacity * context * kv_heads * dim)?;
     let positions = device.from_slice(&[0i32, 1i32])?;
     let cache_shape = ops::AttentionShape {
         rows: 2,
@@ -163,7 +163,7 @@ fn attention_reuses_cached_descriptors() -> Result<()> {
     for pos in [0usize, 1usize] {
         let q = fill(heads * dim, 80 + pos as u32);
         let dq = device.from_slice(&q)?;
-        let mut dout = device.zeros::<bf16>(heads * dim)?;
+        let mut dout = device.alloc::<bf16>(heads * dim)?;
         let shape = ops::AttentionShape {
             rows: 1,
             heads,
@@ -201,8 +201,8 @@ fn attention_matches_reference() -> Result<()> {
     let dq = device.from_slice(&q)?;
     let dk = device.from_slice(&k)?;
     let dv = device.from_slice(&v)?;
-    let mut dkeys = device.zeros::<bf16>(capacity * context * kv_heads * dim)?;
-    let mut dvals = device.zeros::<bf16>(capacity * context * kv_heads * dim)?;
+    let mut dkeys = device.alloc::<bf16>(capacity * context * kv_heads * dim)?;
+    let mut dvals = device.alloc::<bf16>(capacity * context * kv_heads * dim)?;
     let positions = device.from_slice(&[0i32, 1i32])?;
     let shape = ops::AttentionShape {
         rows,
@@ -222,7 +222,7 @@ fn attention_matches_reference() -> Result<()> {
         &positions,
         shape,
     )?;
-    let mut dout = device.zeros::<bf16>(rows * heads * dim)?;
+    let mut dout = device.alloc::<bf16>(rows * heads * dim)?;
     ops::attention(
         &device,
         &dq,
@@ -376,18 +376,18 @@ fn repeated_operators_survive_device_teardown() -> Result<()> {
         let de = device.from_slice(&embed_w)?;
         let dids = device.from_slice(&ids)?;
         let dl = device.from_slice(&logits)?;
-        let mut dgemm = device.zeros::<bf16>(rows * n)?;
-        let mut dnorm = device.zeros::<bf16>(rows * h)?;
-        let mut dsilu = device.zeros::<bf16>(rows * h)?;
-        let mut dadd = device.zeros::<bf16>(rows * h)?;
-        let mut dembed = device.zeros::<bf16>(rows * h)?;
-        let mut dtop = device.zeros::<u32>(rows)?;
-        let mut dkeys = device.zeros::<bf16>(context * kv_heads * dim)?;
-        let mut dvals = device.zeros::<bf16>(context * kv_heads * dim)?;
+        let mut dgemm = device.alloc::<bf16>(rows * n)?;
+        let mut dnorm = device.alloc::<bf16>(rows * h)?;
+        let mut dsilu = device.alloc::<bf16>(rows * h)?;
+        let mut dadd = device.alloc::<bf16>(rows * h)?;
+        let mut dembed = device.alloc::<bf16>(rows * h)?;
+        let mut dtop = device.alloc::<u32>(rows)?;
+        let mut dkeys = device.alloc::<bf16>(context * kv_heads * dim)?;
+        let mut dvals = device.alloc::<bf16>(context * kv_heads * dim)?;
         let dq = device.from_slice(&attn_q)?;
         let dk = device.from_slice(&attn_k)?;
         let dv = device.from_slice(&attn_v)?;
-        let mut dattn = device.zeros::<bf16>(heads * dim)?;
+        let mut dattn = device.alloc::<bf16>(heads * dim)?;
         for _ in 0..200 {
             ops::gemm(&device, &dw, &dx, &mut dgemm, rows, n, h)?;
             ops::norm(&device, &dx, &dw, &mut dnorm, rows, h, 1e-6)?;
@@ -435,7 +435,7 @@ fn embedding_gathers_rows() -> Result<()> {
     let w = fill(vocab * h, 121);
     let ids = device.from_slice(&[0u32, 1u32])?;
     let dw = device.from_slice(&w)?;
-    let mut out = device.zeros::<bf16>(rows * h)?;
+    let mut out = device.alloc::<bf16>(rows * h)?;
     ops::embedding(&device, &dw, &ids, &mut out, rows, h, vocab)?;
     let got = out.read(rows * h)?;
     ensure!(

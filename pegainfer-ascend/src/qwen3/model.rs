@@ -106,21 +106,9 @@ fn is_linear(name: &str) -> bool {
     .any(|s| name.ends_with(&format!("{s}.weight")))
 }
 /// Transpose the first `rows` rows of a `[_, cols]` matrix into `[cols, rows]`.
-/// The decodable vocabulary is a prefix of the checkpoint vocabulary, so the
-/// language head must be packed with the shorter row stride.
-fn transpose_prefix(bytes: &[u8], rows: usize, cols: usize) -> Vec<u8> {
-    let mut out = vec![0u8; rows * cols * 2];
-    for r in 0..rows {
-        for c in 0..cols {
-            let src = (r * cols + c) * 2;
-            let dst = (c * rows + r) * 2;
-            out[dst..dst + 2].copy_from_slice(&bytes[src..src + 2]);
-        }
-    }
-    out
-}
-
-fn transpose_2d(bytes: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+/// `rows` is the full height for linear weights, or the decodable-vocabulary
+/// prefix for the language head (which is packed with a shorter row stride).
+fn transpose(bytes: &[u8], rows: usize, cols: usize) -> Vec<u8> {
     let mut out = vec![0u8; rows * cols * 2];
     for r in 0..rows {
         for c in 0..cols {
@@ -160,11 +148,7 @@ impl Model {
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?;
         super::config::probe_config_json(&raw)?;
-        ensure!(
-            raw.get("quantization_config")
-                .is_none_or(serde_json::Value::is_null),
-            "Ascend first release requires unquantized BF16 weights"
-        );
+        super::config::refuse_unsupported_variants(&raw)?;
         ensure!(
             !raw.get("attention_bias")
                 .and_then(serde_json::Value::as_bool)
@@ -182,11 +166,6 @@ impl Model {
                 || x.as_array()
                     .is_some_and(|a| a.iter().all(|v| v.as_str() == Some("full_attention")))),
             "only full_attention layers are supported"
-        );
-        ensure!(
-            raw.get("rope_scaling")
-                .is_none_or(serde_json::Value::is_null),
-            "scaled RoPE is not supported"
         );
         ensure!(
             raw.get("hidden_act")
@@ -323,14 +302,14 @@ impl Model {
                         t.shape()
                     );
                     let data = if name == "lm_head.weight" {
-                        transpose_prefix(t.data(), c.decodable_vocab, h)
+                        transpose(t.data(), c.decodable_vocab, h)
                     } else if is_linear(name) {
-                        transpose_2d(t.data(), shape[0], shape[1])
+                        transpose(t.data(), shape[0], shape[1])
                     } else {
                         t.data().to_vec()
                     };
                     if name == "model.embed_tokens.weight" && c.tie_word_embeddings {
-                        tied_head = Some(transpose_prefix(t.data(), c.decodable_vocab, h));
+                        tied_head = Some(transpose(t.data(), c.decodable_vocab, h));
                     }
                     weights.insert(
                         name.to_string(),
@@ -380,31 +359,31 @@ impl Model {
                 gate: take("mlp.gate_proj"),
                 up: take("mlp.up_proj"),
                 down: take("mlp.down_proj"),
-                keys: device.zeros(kv_elements)?,
-                values: device.zeros(kv_elements)?,
+                keys: device.alloc(kv_elements)?,
+                values: device.alloc(kv_elements)?,
             });
         }
         let scratch = Scratch {
-            ids: device.zeros(max_rows)?,
-            slots: device.zeros(max_rows)?,
-            positions: device.zeros(max_rows)?,
-            selection: device.zeros(max_rows)?,
-            hidden: device.zeros(max_rows * h)?,
-            norm: device.zeros(max_rows * h)?,
-            residual: device.zeros(max_rows * h)?,
-            projected: device.zeros(max_rows * h)?,
-            q: device.zeros(max_rows * q)?,
-            qn: device.zeros(max_rows * q)?,
-            k: device.zeros(max_rows * k)?,
-            kn: device.zeros(max_rows * k)?,
-            v: device.zeros(max_rows * k)?,
-            attn: device.zeros(max_rows * q)?,
-            gate: device.zeros(max_rows * i)?,
-            up: device.zeros(max_rows * i)?,
-            activation: device.zeros(max_rows * i)?,
-            selected: device.zeros(max_rows * h)?,
-            logits: device.zeros(max_rows * c.decodable_vocab)?,
-            predictions: device.zeros(max_rows)?,
+            ids: device.alloc(max_rows)?,
+            slots: device.alloc(max_rows)?,
+            positions: device.alloc(max_rows)?,
+            selection: device.alloc(max_rows)?,
+            hidden: device.alloc(max_rows * h)?,
+            norm: device.alloc(max_rows * h)?,
+            residual: device.alloc(max_rows * h)?,
+            projected: device.alloc(max_rows * h)?,
+            q: device.alloc(max_rows * q)?,
+            qn: device.alloc(max_rows * q)?,
+            k: device.alloc(max_rows * k)?,
+            kn: device.alloc(max_rows * k)?,
+            v: device.alloc(max_rows * k)?,
+            attn: device.alloc(max_rows * q)?,
+            gate: device.alloc(max_rows * i)?,
+            up: device.alloc(max_rows * i)?,
+            activation: device.alloc(max_rows * i)?,
+            selected: device.alloc(max_rows * h)?,
+            logits: device.alloc(max_rows * c.decodable_vocab)?,
+            predictions: device.alloc(max_rows)?,
         };
         let (cos, sin) = rotary_tables(&device, options.max_context, c.head_dim, c.rope_theta)?;
         device.synchronize()?;
