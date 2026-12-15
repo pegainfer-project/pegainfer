@@ -15,6 +15,7 @@ use crate::ops;
 use crate::ops::AttentionShape;
 
 type Weight = Arc<Buffer<bf16>>;
+type GateUpParts = HashMap<usize, (Option<Vec<u8>>, Option<Vec<u8>>)>;
 struct Layer {
     input_norm: Weight,
     post_norm: Weight,
@@ -308,8 +309,43 @@ impl Model {
             path.display()
         );
         let mut weights = HashMap::<String, Weight>::new();
-        let mut gate_up_parts = HashMap::<usize, (Option<Vec<u8>>, Option<Vec<u8>>)>::new();
+        let mut gate_up_parts = GateUpParts::new();
         let mut tied_head: Option<Vec<u8>> = None;
+        // Fuse, upload and release completed gate/up pairs as soon as both
+        // halves are seen, so at most one layer's parts stay on the host at
+        // any time instead of the whole model's (several GiB on 4B+).
+        let fuse_ready_pairs =
+            |weights: &mut HashMap<String, Weight>, parts: &mut GateUpParts| -> Result<()> {
+                let ready = parts
+                    .iter()
+                    .filter(|(_, (g, u))| g.is_some() && u.is_some())
+                    .map(|(l, _)| *l)
+                    .collect::<Vec<_>>();
+                for l in ready {
+                    let (gate, up) = parts
+                        .remove(&l)
+                        .with_context(|| format!("missing gate/up for layer {l}"))?;
+                    let gate = gate.with_context(|| format!("missing gate for layer {l}"))?;
+                    let up = up.with_context(|| format!("missing up for layer {l}"))?;
+                    ensure!(
+                        gate.len() == h * i * 2 && up.len() == h * i * 2,
+                        "gate/up size for layer {l}"
+                    );
+                    let mut combined = Vec::with_capacity(2 * h * i * 2);
+                    for row in 0..h {
+                        let range = row * i * 2..(row + 1) * i * 2;
+                        combined.extend_from_slice(&gate[range.clone()]);
+                        combined.extend_from_slice(&up[range]);
+                    }
+                    drop(gate);
+                    drop(up);
+                    weights.insert(
+                        format!("model.layers.{l}.mlp.gate_up.weight"),
+                        Arc::new(device.from_bytes(&pack_nz(&combined, h, 2 * i))?),
+                    );
+                }
+                Ok(())
+            };
         for file in files {
             let handle = std::fs::File::open(&file)?;
             // Checkpoints must remain immutable for the lifetime of this mapping.
@@ -370,6 +406,8 @@ impl Model {
                     );
                 }
             }
+            // Drain pairs completed by this shard before reading the next one.
+            fuse_ready_pairs(&mut weights, &mut gate_up_parts)?;
         }
         for name in specs.keys() {
             if name.ends_with(".mlp.gate_proj.weight") || name.ends_with(".mlp.up_proj.weight") {
@@ -377,26 +415,12 @@ impl Model {
             }
             ensure!(weights.contains_key(name), "missing tensor {name}");
         }
+        // Whatever the shards left incomplete (gate/up split across files).
+        fuse_ready_pairs(&mut weights, &mut gate_up_parts)?;
         for l in 0..c.num_hidden_layers {
-            let (gate, up) = gate_up_parts
-                .remove(&l)
-                .with_context(|| format!("missing gate/up for layer {l}"))?;
-            let gate = gate.with_context(|| format!("missing gate for layer {l}"))?;
-            let up = up.with_context(|| format!("missing up for layer {l}"))?;
-            ensure!(
-                gate.len() == h * i * 2 && up.len() == h * i * 2,
-                "gate/up size for layer {l}"
-            );
-            let mut combined = Vec::with_capacity(2 * h * i * 2);
-            for row in 0..h {
-                let range = row * i * 2..(row + 1) * i * 2;
-                combined.extend_from_slice(&gate[range.clone()]);
-                combined.extend_from_slice(&up[range]);
+            if !weights.contains_key(&format!("model.layers.{l}.mlp.gate_up.weight")) {
+                bail!("missing gate/up for layer {l}");
             }
-            weights.insert(
-                format!("model.layers.{l}.mlp.gate_up.weight"),
-                Arc::new(device.from_bytes(&pack_nz(&combined, h, 2 * i))?),
-            );
         }
         let embedding = weights.remove("model.embed_tokens.weight").unwrap();
         let head = if c.tie_word_embeddings {
