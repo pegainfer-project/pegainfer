@@ -365,7 +365,7 @@ pub(super) fn dispatch_decode_tokens(
     // Remove retired requests from the active cohort in reverse order and release their slots.
     for (i, finish) in to_retire.into_iter().rev() {
         let request = backend.take_active_request(active, i);
-        backend.drop_active_state(&request.backend_state)?;
+        backend.drop_active_state(request.backend_state)?;
         if ledger.is_aborted(request.id) {
             ledger.retire(request.id);
         } else if let Some((reason, stop_cause)) = finish {
@@ -390,7 +390,7 @@ pub(super) trait DecodeDispatchBackend {
         active: &mut Vec<ActiveRequest35>,
         idx: usize,
     ) -> ActiveRequest35;
-    fn drop_active_state(&mut self, state: &ActiveBackendState) -> Result<()>;
+    fn drop_active_state(&mut self, state: ActiveBackendState) -> Result<()>;
 }
 
 impl DecodeDispatchBackend for SingleGpuBackend {
@@ -407,16 +407,18 @@ impl DecodeDispatchBackend for SingleGpuBackend {
         active.swap_remove(idx)
     }
 
-    fn drop_active_state(&mut self, state: &ActiveBackendState) -> Result<()> {
+    fn drop_active_state(&mut self, state: ActiveBackendState) -> Result<()> {
         let ActiveBackendState::Single {
+            kv,
             cohort,
             graph_slot_idx,
-            ..
+            save_cursor,
         } = state
         else {
             anyhow::bail!("single-GPU retirement received TP active state")
         };
-        self.release_slot(*cohort, *graph_slot_idx);
+        self.release_slot(cohort, graph_slot_idx);
+        self.retire_kv(*kv, save_cursor);
         Ok(())
     }
 }
@@ -437,23 +439,15 @@ impl DecodeDispatchBackend for SchedulerBackend {
         }
     }
 
-    fn drop_active_state(&mut self, state: &ActiveBackendState) -> Result<()> {
+    fn drop_active_state(&mut self, state: ActiveBackendState) -> Result<()> {
         match (self, state) {
-            (
-                SchedulerBackend::Single(backend),
-                ActiveBackendState::Single {
-                    cohort,
-                    graph_slot_idx,
-                    ..
-                },
-            ) => {
-                backend.release_slot(*cohort, *graph_slot_idx);
-                Ok(())
+            (SchedulerBackend::Single(backend), state @ ActiveBackendState::Single { .. }) => {
+                backend.drop_active_state(state)
             }
             (SchedulerBackend::Tp(backend), ActiveBackendState::Tp { request_id, .. }) => {
                 let compaction = backend.pending_compaction.take();
                 backend.executor.drop_request_with_compaction(
-                    *request_id,
+                    request_id,
                     DropExpectation::MustExist,
                     compaction,
                 )
@@ -490,6 +484,7 @@ pub(super) enum ScheduledChunkBackendState {
         kvs: Vec<Box<RequestKv>>,
         /// Pre-assigned `(cohort, slot_idx)` target per request; prefill writes in place.
         slots: Vec<(CohortId, usize)>,
+        save_cursors: Vec<pegainfer_kv_store::SaveCursor>,
     },
     Tp {
         request_ids: Vec<RequestId>,
@@ -512,6 +507,7 @@ impl From<Vec<PrefillingRequest35>> for ScheduledChunk {
                 ScheduledChunkBackendState::Single {
                     kvs: Vec::with_capacity(n),
                     slots: Vec::with_capacity(n),
+                    save_cursors: Vec::with_capacity(n),
                 }
             },
             ends: Vec::with_capacity(n),
@@ -526,15 +522,21 @@ impl From<Vec<PrefillingRequest35>> for ScheduledChunk {
             chunk.reqs.push(p.req);
             match (&mut chunk.backend_state, p.backend_state) {
                 (
-                    ScheduledChunkBackendState::Single { kvs, slots },
+                    ScheduledChunkBackendState::Single {
+                        kvs,
+                        slots,
+                        save_cursors,
+                    },
                     PrefillBackendState::Single {
                         kv,
                         cohort,
                         slot_idx,
+                        save_cursor,
                     },
                 ) => {
                     kvs.push(kv);
                     slots.push((cohort, slot_idx));
+                    save_cursors.push(save_cursor);
                 }
                 (
                     ScheduledChunkBackendState::Tp { request_ids },
@@ -667,7 +669,7 @@ pub(super) fn promote_or_requeue(
         reqs.into_iter().zip(backend_states).zip(ends).enumerate()
     {
         if ledger.is_aborted(req.id) {
-            backend.drop_prefill_state(&backend_state, DropExpectation::MustExist)?;
+            backend.drop_prefill_state(backend_state, DropExpectation::MustExist)?;
             ledger.retire(req.id);
             continue;
         }
@@ -695,7 +697,7 @@ pub(super) fn promote_or_requeue(
             None
         };
         if let Some((reason, stop_cause)) = finish {
-            backend.drop_prefill_state(&backend_state, DropExpectation::MustExist)?;
+            backend.drop_prefill_state(backend_state, DropExpectation::MustExist)?;
             if ledger.is_aborted(req.id) {
                 ledger.retire(req.id);
             } else {
@@ -737,7 +739,7 @@ pub(super) trait PrefillPromoteBackend {
     ) -> ActiveBackendState;
     fn drop_prefill_state(
         &mut self,
-        state: &PrefillBackendState,
+        state: PrefillBackendState,
         expectation: DropExpectation,
     ) -> Result<()>;
 }
@@ -756,6 +758,7 @@ impl PrefillPromoteBackend for SingleGpuBackend {
             kv,
             cohort,
             slot_idx,
+            save_cursor,
         } = state
         else {
             panic!("single-GPU promotion received TP prefill state");
@@ -765,21 +768,26 @@ impl PrefillPromoteBackend for SingleGpuBackend {
             kv,
             cohort,
             graph_slot_idx: slot_idx,
+            save_cursor,
         }
     }
 
     fn drop_prefill_state(
         &mut self,
-        state: &PrefillBackendState,
+        state: PrefillBackendState,
         _expectation: DropExpectation,
     ) -> Result<()> {
         let PrefillBackendState::Single {
-            cohort, slot_idx, ..
+            kv,
+            cohort,
+            slot_idx,
+            save_cursor,
         } = state
         else {
             anyhow::bail!("single-GPU prefill drop received TP state")
         };
-        self.release_slot(*cohort, *slot_idx);
+        self.release_slot(cohort, slot_idx);
+        self.retire_kv(*kv, save_cursor);
         Ok(())
     }
 }
@@ -812,7 +820,7 @@ impl PrefillPromoteBackend for SchedulerBackend {
 
     fn drop_prefill_state(
         &mut self,
-        state: &PrefillBackendState,
+        state: PrefillBackendState,
         expectation: DropExpectation,
     ) -> Result<()> {
         match (self, state) {
@@ -820,7 +828,7 @@ impl PrefillPromoteBackend for SchedulerBackend {
                 backend.drop_prefill_state(state, expectation)
             }
             (SchedulerBackend::Tp(backend), PrefillBackendState::Tp { request_id }) => {
-                backend.drop_request(*request_id, expectation)
+                backend.drop_request(request_id, expectation)
             }
             _ => anyhow::bail!("mismatched Qwen3.5 scheduler backend state during prefill drop"),
         }
@@ -831,14 +839,22 @@ fn split_scheduled_backend_state(
     backend_state: ScheduledChunkBackendState,
 ) -> Vec<PrefillBackendState> {
     match backend_state {
-        ScheduledChunkBackendState::Single { kvs, slots } => kvs
+        ScheduledChunkBackendState::Single {
+            kvs,
+            slots,
+            save_cursors,
+        } => kvs
             .into_iter()
             .zip(slots)
-            .map(|(kv, (cohort, slot_idx))| PrefillBackendState::Single {
-                kv,
-                cohort,
-                slot_idx,
-            })
+            .zip(save_cursors)
+            .map(
+                |((kv, (cohort, slot_idx)), save_cursor)| PrefillBackendState::Single {
+                    kv,
+                    cohort,
+                    slot_idx,
+                    save_cursor,
+                },
+            )
             .collect(),
         ScheduledChunkBackendState::Tp { request_ids } => request_ids
             .into_iter()

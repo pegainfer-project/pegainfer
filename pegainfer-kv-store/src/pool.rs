@@ -91,8 +91,9 @@ pub struct BlockPool {
     /// [`Self::reserve_loaded_blocks`] floor.
     entitled: Arc<AtomicI64>,
     /// Serializes every move that trades availability against the floor:
-    /// opportunistic reserves ([`Self::reserve_loaded_blocks`]), entitlement
-    /// declarations ([`RequestKv::try_admit`]), and admitted draws/returns
+    /// opportunistic reserves ([`Self::reserve_loaded_blocks`]), opportunistic
+    /// GPU-cache pins ([`Self::probe_prefix`]), entitlement declarations
+    /// ([`RequestKv::try_admit`]), and admitted draws/returns
     /// (`EntitledSeq::with_draw` — a returned block and its entitlement
     /// refund must become visible together, or a reserve lands in between
     /// and over-commits the pool).
@@ -151,9 +152,9 @@ impl BlockPool {
     }
 
     /// Blocks promised to admitted requests ([`RequestKv::try_admit`]) but
-    /// not yet drawn. [`Self::reserve_loaded_blocks`] keeps this many out of
-    /// opportunistic reach so an admitted request's page-crossing draw can
-    /// never fail.
+    /// not yet drawn. [`Self::reserve_loaded_blocks`] and [`Self::probe_prefix`]
+    /// keep this many out of opportunistic reach so an admitted request's
+    /// page-crossing draw can never fail.
     pub fn entitled_blocks(&self) -> usize {
         self.entitled.load(Ordering::Acquire).max(0) as usize
     }
@@ -273,6 +274,12 @@ impl BlockPool {
     /// [`Self::probe_prefix`] with the same additional cache scope accepted by
     /// [`Self::new_request_with_cache_salt`]. The producer request and every
     /// restore probe must derive the identical salt.
+    ///
+    /// Opportunistic by contract: inactive-page promotions stay above the
+    /// entitled floor ([`Self::entitled_blocks`]) under [`Self::reserve_gate`]
+    /// so pre-admission GPU pins cannot steal pages promised to admitted
+    /// requests. Already-active prefix blocks cost zero availability and remain
+    /// pin-eligible even at zero headroom.
     pub(crate) fn probe_prefix_with_cache_salt(
         &self,
         prompt_tokens: Vec<u32>,
@@ -286,7 +293,14 @@ impl BlockPool {
         // can reuse at most this many leading blocks — the CPU load must not
         // exceed it, or the trailing loaded block would never be re-matched.
         let cacheable = num_input.saturating_sub(1) / self.block_size;
-        let gpu_guard = self.block_manager.match_blocks(&seq_hashes);
+        let gpu_guard = {
+            let _gate = self.reserve_gate.lock().expect("reserve gate poisoned");
+            let max_inactive = self
+                .available_blocks()
+                .saturating_sub(self.entitled_blocks());
+            self.block_manager
+                .match_blocks_with_inactive_budget(&seq_hashes, max_inactive)
+        };
         let gpu_hit = gpu_guard.len();
         PrefixProbe {
             seq_hashes,
@@ -321,6 +335,11 @@ impl BlockPool {
     /// fold them into the probe's held set, so a following
     /// `new_request().match_and_add_prefix()` reuses the full GPU+CPU prefix.
     ///
+    /// Runs under [`Self::reserve_gate`] and reuses any already-resident block
+    /// before registering, dropping the redundant reservation so
+    /// `BlockDuplicationPolicy::Allow` cannot promote a second physical block
+    /// below [`Self::entitled_blocks`].
+    ///
     /// The probe keeps holding every registered block until the request
     /// prefills, closing the eviction window between registration and re-match.
     pub(crate) fn commit_loaded_blocks(
@@ -329,8 +348,20 @@ impl BlockPool {
         reservation: LoadReservation,
     ) {
         let start = probe.gpu_hit;
+        assert!(
+            start + reservation.blocks.len() <= probe.seq_hashes.len(),
+            "loaded block commit out of bounds: start={start}, count={}, total={}",
+            reservation.blocks.len(),
+            probe.seq_hashes.len(),
+        );
+        let _gate = self.reserve_gate.lock().expect("reserve gate poisoned");
         for (i, block) in reservation.blocks.into_iter().enumerate() {
             let hash = probe.seq_hashes[start + i];
+            if let Some(existing) = self.block_manager.match_blocks(&[hash]).into_iter().next() {
+                drop(block);
+                probe.held.push(existing);
+                continue;
+            }
             let complete = block
                 .stage(hash, self.block_size)
                 .expect("loaded block stage: block_size invariant violated");
@@ -679,10 +710,29 @@ impl RequestKv {
         pool: &BlockPool,
         max_blocks: usize,
     ) -> anyhow::Result<usize> {
-        let blocks = self
-            .inner
-            .with_draw(|seq| seq.match_and_add_prefix_up_to(&pool.block_manager, max_blocks))
-            .map_err(|e| anyhow::anyhow!("match_and_add_prefix_up_to: {e}"))?;
+        let blocks = if self.inner.is_admitted() {
+            self.inner
+                .with_draw(|seq| seq.match_and_add_prefix_up_to(&pool.block_manager, max_blocks))
+                .map_err(|e| anyhow::anyhow!("match_and_add_prefix_up_to: {e}"))?
+        } else {
+            // Unadmitted prefix matching promotes inactive blocks without an
+            // offsetting decrease in `entitled_blocks()`, so serialize under
+            // `reserve_gate` and cap inactive promotions to headroom above
+            // `entitled_blocks()` while preserving all zero-cost active hits.
+            let _gate = pool.reserve_gate.lock().expect("reserve gate poisoned");
+            let max_inactive = pool
+                .available_blocks()
+                .saturating_sub(pool.entitled_blocks());
+            self.inner
+                .with_draw(|seq| {
+                    seq.match_and_add_prefix_up_to_with_inactive_budget(
+                        &pool.block_manager,
+                        max_blocks,
+                        max_inactive,
+                    )
+                })
+                .map_err(|e| anyhow::anyhow!("match_and_add_prefix_up_to: {e}"))?
+        };
         Ok(blocks * self.inner.seq().block_size())
     }
 
@@ -1322,6 +1372,184 @@ mod tests {
         );
     }
 
+    /// Opportunistic GPU-cache probes must also stay above the entitled floor:
+    /// promoting inactive blocks past `entitled_blocks()` would starve live
+    /// admitted requests during mid-decode page-crossing allocations.
+    #[test]
+    fn probe_prefix_respects_entitled_floor_for_inactive_pages() {
+        // 9 blocks minus padding = 8 usable blocks; block_size = 4.
+        let pool = BlockPool::new(4, 9);
+        let cached_prompt: Vec<u32> = (0..17).map(|i| 100 + i).collect();
+
+        // Populate 4 complete blocks into the inactive LRU pool.
+        let mut seed = pool.new_request(cached_prompt.clone(), 1, None);
+        seed.schedule_prefill(16, &pool).unwrap();
+        seed.apply_prefill_chunk(&pool).unwrap();
+        seed.release().unwrap();
+        assert_eq!(pool.available_blocks(), 8);
+
+        // Zero headroom: live request takes 2 blocks now and is entitled to the
+        // remaining 6 (lifetime = ceil((8 + 24) / 4) = 8).
+        let live_prompt: Vec<u32> = (0..8).map(|i| 500 + i).collect();
+        let mut live = pool.new_request(live_prompt.clone(), 24, None);
+        assert!(live.try_admit(&pool, 0).is_ok());
+        live.schedule_prefill(8, &pool).unwrap();
+        live.apply_prefill(900, &pool).unwrap();
+        assert_eq!(pool.available_blocks(), 6);
+        assert_eq!(pool.entitled_blocks(), 6);
+
+        let probe_zero = pool.probe_prefix(cached_prompt.clone(), None);
+        assert_eq!(
+            probe_zero.reusable_blocks(),
+            0,
+            "zero headroom must not promote inactive blocks below the floor"
+        );
+        assert_eq!(pool.available_blocks(), 6);
+        assert_eq!(pool.entitled_blocks(), 6);
+
+        // Live request can still draw every entitled decode page while probe lives.
+        for step in 0..23u32 {
+            live.schedule_decode(&pool)
+                .unwrap_or_else(|e| panic!("decode step {step} starved: {e}"));
+            live.apply_decode(1000 + step, &pool).unwrap();
+        }
+        drop(probe_zero);
+        live.release().unwrap();
+
+        // Re-seed the 4 inactive blocks and leave exactly 2 blocks of headroom
+        // above the live request's entitlement (available=6, entitled=4).
+        let mut seed2 = pool.new_request(cached_prompt.clone(), 1, None);
+        seed2.schedule_prefill(16, &pool).unwrap();
+        seed2.apply_prefill_chunk(&pool).unwrap();
+        seed2.release().unwrap();
+
+        let mut live2 = pool.new_request(live_prompt, 16, None);
+        assert!(live2.try_admit(&pool, 0).is_ok());
+        live2.schedule_prefill(8, &pool).unwrap();
+        live2.apply_prefill(901, &pool).unwrap();
+        assert_eq!(pool.available_blocks(), 6);
+        assert_eq!(pool.entitled_blocks(), 4);
+
+        let probe_partial = pool.probe_prefix(cached_prompt, None);
+        assert_eq!(
+            probe_partial.reusable_blocks(),
+            2,
+            "probe may promote only up to headroom above entitled_blocks()"
+        );
+        assert_eq!(pool.available_blocks(), 4);
+        assert_eq!(pool.entitled_blocks(), 4);
+
+        // Live request completes all remaining decode steps while probe_partial
+        // stays pinned (simulating a deferred FIFO head holding KvPrefix).
+        for step in 0..15u32 {
+            live2
+                .schedule_decode(&pool)
+                .unwrap_or_else(|e| panic!("decode step {step} starved under held probe: {e}"));
+            live2.apply_decode(2000 + step, &pool).unwrap();
+        }
+        drop(probe_partial);
+        live2.release().unwrap();
+    }
+
+    /// Already-active prefix blocks cost zero availability and stay pinned
+    /// even when headroom above `entitled_blocks()` is zero, while trailing
+    /// inactive blocks are shed to preserve the floor.
+    #[test]
+    fn probe_prefix_keeps_already_active_blocks_at_zero_headroom() {
+        // 9 blocks minus padding = 8 usable blocks; block_size = 4.
+        let pool = BlockPool::new(4, 9);
+        let full_prompt: Vec<u32> = (0..17).map(|i| 100 + i).collect();
+
+        // Seed 4 blocks into inactive cache.
+        let mut seed = pool.new_request(full_prompt.clone(), 1, None);
+        seed.schedule_prefill(16, &pool).unwrap();
+        seed.apply_prefill_chunk(&pool).unwrap();
+        seed.release().unwrap();
+
+        // Keep the first 2 blocks active via a running request (consumes 2 blocks;
+        // 6 remain available, including the 2 trailing inactive blocks).
+        let mut active_holder = pool.new_request(full_prompt[..9].to_vec(), 1, None);
+        assert_eq!(active_holder.match_and_add_prefix(&pool).unwrap(), 8);
+        assert_eq!(pool.available_blocks(), 6);
+
+        // Admit another request that entitles all 6 remaining blocks (0 headroom).
+        let other_prompt: Vec<u32> = (0..4).map(|i| 700 + i).collect();
+        let mut entitled_req = pool.new_request(other_prompt, 20, None);
+        assert!(entitled_req.try_admit(&pool, 0).is_ok());
+        assert_eq!(pool.available_blocks(), 6);
+        assert_eq!(pool.entitled_blocks(), 6);
+
+        let probe = pool.probe_prefix(full_prompt, None);
+        assert_eq!(
+            probe.reusable_blocks(),
+            2,
+            "already-active blocks stay pinned while inactive tail is shed"
+        );
+        assert_eq!(pool.available_blocks(), 6);
+        assert_eq!(pool.entitled_blocks(), 6);
+
+        drop(probe);
+        entitled_req.release().unwrap();
+        active_holder.release().unwrap();
+    }
+
+    /// If an inactive block was skipped by `probe_prefix` under zero headroom
+    /// and later reloaded from host after one block freed, committing the load
+    /// must deduplicate against the inactive primary and return the redundant
+    /// reservation rather than holding two blocks and breaching `entitled_blocks()`.
+    #[test]
+    fn commit_loaded_blocks_deduplicates_inactive_primary_without_breaching_floor() {
+        // 4 blocks minus padding = 3 usable blocks; block_size = 4.
+        let pool = BlockPool::new(4, 4);
+        let cached_prompt: Vec<u32> = (0..5).map(|i| 100 + i).collect();
+
+        // Seed 1 complete block into the inactive pool.
+        let mut seed = pool.new_request(cached_prompt.clone(), 1, None);
+        seed.schedule_prefill(4, &pool).unwrap();
+        seed.apply_prefill_chunk(&pool).unwrap();
+        seed.release().unwrap();
+        assert_eq!(pool.available_blocks(), 3);
+
+        // Temporary holder consumes 1 block; admitted live request takes 1 block
+        // now and entitles 1 remaining decode block (available=1 == entitled=1).
+        let mut holder = pool.new_request(vec![900, 901, 902, 903], 1, None);
+        holder.schedule_prefill(4, &pool).unwrap();
+        let mut live = pool.new_request(vec![500, 501, 502, 503], 4, None);
+        assert!(live.try_admit(&pool, 0).is_ok());
+        live.schedule_prefill(4, &pool).unwrap();
+        live.apply_prefill(600, &pool).unwrap();
+        assert_eq!(pool.available_blocks(), 1);
+        assert_eq!(pool.entitled_blocks(), 1);
+
+        // Zero headroom: probe sheds the inactive cached block.
+        let mut probe = pool.probe_prefix(cached_prompt, None);
+        assert_eq!(probe.reusable_blocks(), 0);
+        assert_eq!(pool.available_blocks(), 1);
+
+        // Holder releases 1 block -> headroom=1 -> host-load reservation succeeds.
+        holder.revert_schedule().unwrap();
+        assert_eq!(pool.available_blocks(), 2);
+        let reservation = pool
+            .reserve_loaded_blocks(1)
+            .expect("1 block fits above entitled floor 1");
+        assert_eq!(pool.available_blocks(), 1);
+
+        // Commit must reuse the inactive primary and drop the duplicate slot,
+        // keeping available == entitled == 1 so `live`'s page-crossing decode succeeds.
+        pool.commit_loaded_blocks(&mut probe, reservation);
+        assert_eq!(probe.reusable_blocks(), 1);
+        assert_eq!(pool.available_blocks(), 1);
+        assert_eq!(pool.entitled_blocks(), 1);
+
+        for step in 0..3u32 {
+            live.schedule_decode(&pool)
+                .unwrap_or_else(|e| panic!("decode step {step} starved after commit: {e}"));
+            live.apply_decode(700 + step, &pool).unwrap();
+        }
+        drop(probe);
+        live.release().unwrap();
+    }
+
     /// Both orders of the admit-vs-reserve race resolve safely under the
     /// shared gate: whichever move lands second sees the first and yields.
     #[test]
@@ -1510,5 +1738,258 @@ mod tests {
 
         pool.evict_inactive();
         assert!(!pool.has_resident_prefix(&active_hashes));
+    }
+
+    /// Cold prefill of a prompt whose KV blocks already sit in the inactive
+    /// pool (e.g., after a GDN miss dropped an offload probe) must replace the
+    /// inactive primaries at zero net availability cost instead of resurrecting
+    /// them as keepalives and breaching `entitled_blocks()`.
+    #[test]
+    fn cold_prefill_replacing_inactive_primaries_preserves_entitled_floor() {
+        // 18 blocks minus padding = 17 usable blocks; block_size = 16.
+        // Exact capacity for a 257-token prompt with max_tokens = 1 (17 blocks).
+        let pool = BlockPool::new(16, 18);
+        let prompt: Vec<u32> = (0..257).map(|i| 1_000 + i).collect();
+
+        // Simulate an external KV restore followed by GDN miss: 16 blocks live
+        // in the inactive pool while the cold request does not reuse them.
+        let mut seed = pool.new_request(prompt.clone(), 1, None);
+        seed.schedule_prefill(256, &pool).unwrap();
+        seed.apply_prefill_chunk(&pool).unwrap();
+        seed.release().unwrap();
+        assert_eq!(pool.available_blocks(), 17);
+
+        let mut cold = pool.new_request(prompt, 1, None);
+        assert!(cold.try_admit(&pool, 0).is_ok());
+        assert_eq!(pool.available_blocks(), 17);
+        assert_eq!(pool.entitled_blocks(), 17);
+
+        // First 256-token chunk registers 16 blocks matching the 16 inactive
+        // hashes; available must remain 1 == entitled so the final token fits.
+        cold.schedule_prefill(256, &pool).unwrap();
+        cold.apply_prefill_chunk(&pool).unwrap();
+        assert_eq!(pool.available_blocks(), 1);
+        assert_eq!(pool.entitled_blocks(), 1);
+
+        cold.schedule_prefill(1, &pool)
+            .expect("final token must not starve after replacing inactive primaries");
+        cold.apply_prefill(9_999, &pool).unwrap();
+        cold.release().unwrap();
+        assert_eq!(pool.available_blocks(), 17);
+        assert_eq!(pool.entitled_blocks(), 0);
+    }
+
+    /// Cancelling an unaligned prefill chunk (250 of 256 tokens) must keep the
+    /// partially-computed trailing block private so it never replaces a full
+    /// inactive GPU cache page under that 256-token hash.
+    #[test]
+    fn cancelled_unaligned_chunk_never_overwrites_cached_inactive_block() {
+        let pool = BlockPool::new(16, 40);
+        let prompt256: Vec<u32> = (0..256).map(|i| 2_000 + i).collect();
+
+        // Populate all 16 full blocks into the inactive pool and record block 15's physical ID.
+        let mut seed = pool.new_request(prompt256.clone(), 1, None);
+        seed.schedule_prefill(256, &pool).unwrap();
+        seed.apply_prefill(9_001, &pool).unwrap();
+        let full_block15_id = seed.assigned_block_hashes()[15].0;
+        seed.release().unwrap();
+
+        // Start a fresh 256-token cold prefill, compute only 250 tokens, and cancel.
+        let mut cancelled = pool.new_request(prompt256.clone(), 1, None);
+        cancelled.schedule_prefill(250, &pool).unwrap();
+        cancelled.apply_prefill_chunk(&pool).unwrap();
+        assert_eq!(cancelled.assigned_block_hashes().len(), 15);
+        cancelled.release().unwrap();
+
+        // A later 257-token request matching all 16 cached blocks must still get
+        // the original complete physical page for block 15, not the cancelled chunk's page.
+        let mut prompt257 = prompt256;
+        prompt257.push(9_999);
+        let mut reader = pool.new_request(prompt257, 1, None);
+        assert_eq!(reader.match_and_add_prefix(&pool).unwrap(), 256);
+        assert_eq!(reader.assigned_block_hashes()[15].0, full_block15_id);
+        reader.release().unwrap();
+    }
+
+    /// Regression for GLM5.2 `pad_to_boundary()` when `kv_position % block_size == block_size - 1`
+    /// and the sampled anchor fills the block with 0 pads (`64 → 63+anchor → 65`):
+    /// padding the 63-row partial page must preserve the already-cached complete
+    /// 64-token primary (instead of replacing it with an incomplete page) while
+    /// keeping `available_blocks() >= entitled_blocks()`.
+    #[test]
+    fn pad_to_boundary_preserves_existing_complete_primary_block() {
+        // 4 usable blocks (block_size = 64; +1 padding slot = 5 total).
+        let pool = BlockPool::new(64, 5);
+        let anchor = 77_777u32;
+        let prompt63: Vec<u32> = (0..63).map(|i| 3_000 + i).collect();
+        let mut prompt64 = prompt63.clone();
+        prompt64.push(anchor);
+
+        // 1. Cache a complete 64-token page `X[63] + anchor` and release to inactive.
+        let mut seed = pool.new_request(prompt64.clone(), 1, None);
+        seed.schedule_prefill(64, &pool).unwrap();
+        seed.apply_prefill(88_888, &pool).unwrap();
+        let full_page_id = seed.assigned_block_hashes()[0].0;
+        seed.release().unwrap();
+        assert_eq!(pool.available_blocks(), 4);
+
+        // 2. Admit a sibling request that consumes the remaining 3 blocks so
+        //    the 63-token producer runs at zero slack (`available == entitled`).
+        let mut sibling = pool.new_request(vec![9_000; 129], 1, None);
+        assert!(sibling.try_admit(&pool, 0).is_ok());
+        assert_eq!(pool.entitled_blocks(), 3);
+
+        // 3. Producer prefills `X[63]`, samples the same `anchor`, and calls
+        //    `pad_to_boundary` (0 pads appended, same hash as `prompt64`).
+        let mut producer = pool.new_request(prompt63, 1, None);
+        assert!(producer.try_admit(&pool, 0).is_ok());
+        assert_eq!(pool.entitled_blocks(), 4);
+        producer.schedule_prefill(63, &pool).unwrap();
+        producer.apply_prefill(anchor, &pool).unwrap();
+        assert_eq!(producer.assigned_block_hashes().len(), 0);
+        assert_eq!(pool.available_blocks(), 3);
+        assert_eq!(pool.entitled_blocks(), 3);
+
+        let pads = producer.pad_to_boundary(&pool).unwrap();
+        assert_eq!(pads, 0);
+        assert_eq!(
+            pool.available_blocks(),
+            3,
+            "reusing existing inactive primary and freeing partial block must be net-zero"
+        );
+        assert_eq!(pool.entitled_blocks(), 3);
+        assert_eq!(
+            producer.assigned_block_hashes()[0].0,
+            full_page_id,
+            "padded handoff must reuse the existing complete 64-token primary"
+        );
+        producer.release().unwrap();
+        sibling.release().unwrap();
+
+        // 4. A subsequent 65-token request (`X[63] + anchor + next`) must match
+        //    the original complete 64-token page.
+        let mut prompt65 = prompt64;
+        prompt65.push(99_999);
+        let mut reader = pool.new_request(prompt65, 1, None);
+        assert_eq!(reader.match_and_add_prefix(&pool).unwrap(), 64);
+        assert_eq!(reader.assigned_block_hashes()[0].0, full_page_id);
+        reader.release().unwrap();
+    }
+
+    /// During the transient window after `try_admit(pool, credited_blocks)` and
+    /// before the admitted request calls `match_and_add_prefix`, `entitled_blocks()`
+    /// temporarily exceeds `available_blocks()` by `credited_blocks`. A concurrent
+    /// `probe_prefix` must still keep every zero-cost active prefix hit while
+    /// refusing to promote any trailing inactive block.
+    #[test]
+    fn probe_prefix_preserves_active_hits_during_credited_admit_window() {
+        // 65 usable blocks (+1 padding = 66 total), block_size = 16.
+        let pool = BlockPool::new(16, 66);
+        // Seed 3 blocks: [b0, b1, b2].
+        let prompt3: Vec<u32> = (0..49).map(|i| 4_000 + i).collect();
+        let mut seed = pool.new_request(prompt3.clone(), 1, None);
+        seed.schedule_prefill(49, &pool).unwrap();
+        seed.apply_prefill(1, &pool).unwrap();
+        seed.release().unwrap();
+        assert_eq!(pool.available_blocks(), 65);
+
+        // Request A holds [b0, b1] active via a prefix probe (avail = 63, b2 inactive).
+        let prompt2: Vec<u32> = prompt3[..33].to_vec();
+        let a_hold = pool.probe_prefix(prompt2, None);
+        assert_eq!(a_hold.gpu_hit_blocks(), 2);
+        assert_eq!(pool.available_blocks(), 63);
+
+        // Request A admits with lifetime = 65 blocks and credited_blocks = 2:
+        // temporarily entitled = 65 > available = 63 before A's match_and_add_prefix.
+        let mut req_a = pool.new_request(vec![1; 16], 64 * 16, None);
+        assert!(req_a.try_admit(&pool, 2).is_ok());
+        assert_eq!(pool.available_blocks(), 63);
+        assert_eq!(pool.entitled_blocks(), 65);
+
+        // Request B probes [b0 (active), b1 (active), b2 (inactive)]:
+        // both active hits must survive and b2 must NOT be promoted.
+        let b_probe = pool.probe_prefix(prompt3, None);
+        assert_eq!(
+            b_probe.gpu_hit_blocks(),
+            2,
+            "active prefix hits must be preserved during credited-admit window"
+        );
+        assert_eq!(
+            pool.available_blocks(),
+            63,
+            "trailing inactive block must not be promoted when headroom is zero"
+        );
+
+        drop(b_probe);
+        drop(a_hold);
+        req_a.release().unwrap();
+        assert_eq!(pool.available_blocks(), 65);
+        assert_eq!(pool.entitled_blocks(), 0);
+    }
+
+    /// Unadmitted `match_and_add_prefix_up_to` must truncate queried hashes to
+    /// `max_blocks` before touching `BlockManager` and serialize under
+    /// `reserve_gate` with the entitled-floor inactive budget so concurrent
+    /// `probe_prefix` + unadmitted prefix attachment can never push
+    /// `available_blocks() < entitled_blocks()`.
+    #[test]
+    fn concurrent_unadmitted_prefix_match_and_probe_never_breach_entitled_floor() {
+        // 32 usable blocks (+1 padding = 33), block_size = 16.
+        let pool = std::sync::Arc::new(BlockPool::new(16, 33));
+        // Seed all 32 blocks into the inactive pool.
+        let prompt32: Vec<u32> = (0..=(32 * 16)).map(|i| 5_000 + i as u32).collect();
+        let mut seed = pool.new_request(prompt32.clone(), 0, None);
+        seed.schedule_prefill(32 * 16, &pool).unwrap();
+        seed.apply_prefill_chunk(&pool).unwrap();
+        seed.release().unwrap();
+        assert_eq!(pool.available_blocks(), 32);
+
+        // Admit a sibling request entitling 16 blocks (headroom = 16).
+        let mut sibling = pool.new_request(vec![9_999; 16], 15 * 16, None);
+        assert!(sibling.try_admit(&pool, 0).is_ok());
+        assert_eq!(pool.entitled_blocks(), 16);
+
+        // Hammer concurrent unadmitted `match_and_add_prefix_up_to(..., 16)`
+        // and `probe_prefix(prompt32)` across threads; `available_blocks()`
+        // must never drop below `entitled_blocks() == 16`.
+        let p_match = std::sync::Arc::clone(&pool);
+        let p_probe = std::sync::Arc::clone(&pool);
+        let tok_match = prompt32.clone();
+        let tok_probe = prompt32;
+        let t1 = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let mut req = p_match.new_request(tok_match.clone(), 1, None);
+                let matched_tokens = req.match_and_add_prefix_up_to(&p_match, 16).unwrap();
+                assert!(matched_tokens <= 16 * 16);
+                assert!(
+                    p_match.available_blocks() >= p_match.entitled_blocks(),
+                    "unadmitted match_and_add_prefix_up_to breached entitled floor: avail={} entitled={}",
+                    p_match.available_blocks(),
+                    p_match.entitled_blocks(),
+                );
+                req.release().unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for _ in 0..200 {
+                let probe = p_probe.probe_prefix(tok_probe.clone(), None);
+                assert!(
+                    p_probe.available_blocks() >= p_probe.entitled_blocks(),
+                    "probe_prefix breached entitled floor: avail={} entitled={}",
+                    p_probe.available_blocks(),
+                    p_probe.entitled_blocks(),
+                );
+                drop(probe);
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        // Also verify `sibling` can still allocate all 16 of its entitled blocks.
+        sibling.schedule_prefill(16, &pool).unwrap();
+        sibling.apply_prefill(1, &pool).unwrap();
+        sibling.release().unwrap();
+        assert_eq!(pool.available_blocks(), 32);
+        assert_eq!(pool.entitled_blocks(), 0);
     }
 }

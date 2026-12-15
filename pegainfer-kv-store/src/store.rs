@@ -26,6 +26,11 @@ use crate::tier::HostTier;
 use crate::tier::LeasedBlocks;
 use crate::tier::TierQuery;
 
+/// Monotonic per-process sequence scoping every [`KvStore::resolve_prefix`]
+/// invocation so pegaflow's per-`req_id` prefetch tracker can never collide
+/// across distinct callers (for example DP ranks with overlapping request IDs).
+static NEXT_RESOLVE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// One rank's KV surfaces. `pool` is the same logical pool the rank's
 /// scheduler allocates from; `BlockPool` is internally synchronized, so the
 /// resolve task may allocate concurrently with the scheduler without a lock.
@@ -213,6 +218,11 @@ impl KvStore {
         // `spawn_guarded_query`): a wait abandoned at the deadline leaves
         // the settlement — and the release of a late hit's lease — to the
         // detached task.
+        let resolve_id = NEXT_RESOLVE_ID.fetch_add(1, Ordering::Relaxed);
+        // Prefix with a process-unique `resolve_id` so two callers (for example
+        // DP ranks whose per-scheduler ids both start at `req-0`) can never
+        // share a pegaflow prefetch key.
+        let query_req_id = format!("kv-{resolve_id}:{req_id}");
         let deadline = Instant::now() + self.resolve_deadline;
         let wait_start = Instant::now();
         let mut polls = 0u32;
@@ -225,7 +235,7 @@ impl KvStore {
             let outcome = self
                 .guarded_query(
                     tier,
-                    req_id,
+                    &query_req_id,
                     host_hashes.clone(),
                     policy.wait_for_full_hit,
                     deadline,
@@ -265,6 +275,16 @@ impl KvStore {
                     tokio::time::sleep(self.requery_interval).await;
                 }
                 QueryOutcome::Hit(guard) => {
+                    if guard.blocks() > host_hashes.len() {
+                        log::warn!(
+                            "kv-store resolve {req_id}: tier returned {} blocks for {} queried hashes",
+                            guard.blocks(),
+                            host_hashes.len(),
+                        );
+                        drop(guard);
+                        self.stats.record_degrade(req_id, DegradeReason::TierError);
+                        return finish(probe);
+                    }
                     // The lease is all-or-nothing, so a hit that doesn't fit
                     // the pool right now is declined (the guard's drop
                     // releases, not TTL-parked) and retried after a pause.
@@ -727,5 +747,279 @@ mod tests {
         })
         .expect("the load settles once the tier releases it");
         assert_eq!(store.rank(0).loads.len(), 0, "flush_loads drained the load");
+    }
+
+    /// A tier that returns `Loading` on the first poll for a given `req_id` and
+    /// then completes with the first poll's exact block count (mirroring
+    /// pegaflow's per-`req_id` in-flight prefetch tracker).
+    struct LoadingOnceTier {
+        calls: Arc<AtomicUsize>,
+        recorded_hashes: Arc<std::sync::Mutex<Vec<(String, usize)>>>,
+        on_first_loading: Arc<Notify>,
+    }
+
+    impl HostTier for LoadingOnceTier {
+        fn query(
+            &self,
+            req_id: &str,
+            block_hashes: Vec<Vec<u8>>,
+            _wait_full: bool,
+        ) -> TierFuture<anyhow::Result<TierQuery>> {
+            let n = self.calls.fetch_add(1, Ordering::AcqRel);
+            self.recorded_hashes
+                .lock()
+                .unwrap()
+                .push((req_id.to_owned(), block_hashes.len()));
+            if n == 0 {
+                self.on_first_loading.notify_one();
+                return Box::pin(std::future::ready(Ok(TierQuery::Loading)));
+            }
+            // Return the block count captured by the first poll for this req_id.
+            let first_len = self.recorded_hashes.lock().unwrap()[0].1;
+            Box::pin(std::future::ready(Ok(TierQuery::Hit(LeasedBlocks {
+                blocks: first_len,
+                lease: QueryLeaseId::fresh(),
+            }))))
+        }
+
+        fn load(&self, _hit: LeasedBlocks, _page_ids: Vec<i32>) -> TierFuture<anyhow::Result<()>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn release(&self, _hit: LeasedBlocks) {}
+
+        fn save(
+            &self,
+            _page_ids: Vec<i32>,
+            _block_hashes: Vec<Vec<u8>>,
+            _guards: Box<dyn Any + Send>,
+        ) -> TierFuture<anyhow::Result<()>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+
+        fn flush(&self) -> TierFuture<anyhow::Result<()>> {
+            Box::pin(std::future::ready(Ok(())))
+        }
+    }
+
+    /// While a `Loading` prefetch is in flight, retries must NOT shrink
+    /// `host_hashes` via a GPU re-probe on the same `req_id` — pegaflow keys
+    /// in-flight prefetches by `req_id` and would otherwise return the original
+    /// full lease against a shifted hash slice.
+    #[test]
+    fn loading_poll_keeps_query_window_stable_until_prefetch_settles() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let on_first_loading = Arc::new(Notify::new());
+        let tier = Arc::new(LoadingOnceTier {
+            calls: Arc::clone(&calls),
+            recorded_hashes: Arc::clone(&recorded),
+            on_first_loading: Arc::clone(&on_first_loading),
+        });
+        let store = tier_store_with_deadline(rt.handle().clone(), tier, Duration::from_secs(1));
+        let pool = Arc::clone(&store.rank(0).pool);
+
+        // Seed block 0 (first 16 tokens) into GPU inactive cache, then fill
+        // headroom to zero so poll 1 queries both blocks [0, 1].
+        let prompt: Vec<u32> = (0..33).map(|i| 100 + i).collect();
+        let mut seed = pool.new_request(prompt[..17].to_vec(), 0, None);
+        seed.schedule_prefill(16, &pool).unwrap();
+        seed.apply_prefill_chunk(&pool).unwrap();
+        seed.release().unwrap();
+
+        let mut live = pool.new_request(vec![500; 16], 96, None);
+        assert!(live.try_admit(&pool, 0).is_ok());
+
+        let prefix = rt.block_on(async {
+            let release_task = tokio::spawn(async move {
+                on_first_loading.notified().await;
+                live.release().unwrap();
+            });
+            let prefix = store
+                .resolve_prefix(
+                    0,
+                    "loading-stable",
+                    &prompt,
+                    crate::CacheScope::default(),
+                    crate::ResolvePolicy::default(),
+                    &NeverCancelled,
+                )
+                .await;
+            release_task.await.unwrap();
+            prefix
+        });
+        assert_eq!(prefix.hit_tokens(), 32);
+        let calls_seen = recorded.lock().unwrap();
+        assert_eq!(calls_seen.len(), 2);
+        assert_eq!(calls_seen[0].0, calls_seen[1].0);
+        assert!(calls_seen[0].0.ends_with(":loading-stable"));
+        assert_eq!(calls_seen[0].1, 2);
+        assert_eq!(calls_seen[1].1, 2);
+    }
+
+    /// Two concurrent resolves with identical external ids (for example two DP
+    /// ranks sharing one `PegaflowHost` whose schedulers both start at `req-0`)
+    /// must always receive distinct tier query ids.
+    #[test]
+    fn distinct_resolves_never_collide_on_tier_query_id() {
+        struct RecordIdsTier {
+            ids: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        impl HostTier for RecordIdsTier {
+            fn query(
+                &self,
+                req_id: &str,
+                _block_hashes: Vec<Vec<u8>>,
+                _wait_full: bool,
+            ) -> TierFuture<anyhow::Result<TierQuery>> {
+                self.ids.lock().unwrap().push(req_id.to_owned());
+                Box::pin(std::future::ready(Ok(TierQuery::Miss)))
+            }
+            fn load(
+                &self,
+                _hit: LeasedBlocks,
+                _page_ids: Vec<i32>,
+            ) -> TierFuture<anyhow::Result<()>> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+            fn release(&self, _hit: LeasedBlocks) {}
+            fn save(
+                &self,
+                _page_ids: Vec<i32>,
+                _block_hashes: Vec<Vec<u8>>,
+                _guards: Box<dyn Any + Send>,
+            ) -> TierFuture<anyhow::Result<()>> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+            fn flush(&self) -> TierFuture<anyhow::Result<()>> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let ids = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let store = tier_store_with_deadline(
+            rt.handle().clone(),
+            Arc::new(RecordIdsTier {
+                ids: Arc::clone(&ids),
+            }),
+            Duration::from_millis(100),
+        );
+        let p1: Vec<u32> = (0..17).map(|i| 10 + i).collect();
+        let p2: Vec<u32> = (0..17).map(|i| 100 + i).collect();
+        rt.block_on(async {
+            let (r1, r2) = tokio::join!(
+                store.resolve_prefix(
+                    0,
+                    "req-0",
+                    &p1,
+                    crate::CacheScope::default(),
+                    crate::ResolvePolicy::default(),
+                    &NeverCancelled,
+                ),
+                store.resolve_prefix(
+                    0,
+                    "req-0",
+                    &p2,
+                    crate::CacheScope::default(),
+                    crate::ResolvePolicy::default(),
+                    &NeverCancelled,
+                ),
+            );
+            assert_eq!(r1.hit_tokens(), 0);
+            assert_eq!(r2.hit_tokens(), 0);
+        });
+        let seen = ids.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0], seen[1]);
+    }
+
+    /// A non-page-aligned prefill chunk (e.g. 250 tokens of a 257-token prompt
+    /// with block_size=16) computes only 15 full blocks (`240` tokens). The
+    /// partially-computed trailing block stays unassigned in kvbm, so `seal` /
+    /// `retire` saves only the 15 complete blocks and never publishes partial
+    /// KV under the 256-token hash.
+    #[test]
+    fn seal_skips_partially_computed_trailing_block_on_unaligned_chunk() {
+        struct RecordSavesTier {
+            saved_counts: Arc<std::sync::Mutex<Vec<usize>>>,
+        }
+        impl HostTier for RecordSavesTier {
+            fn query(
+                &self,
+                _req_id: &str,
+                _block_hashes: Vec<Vec<u8>>,
+                _wait_full: bool,
+            ) -> TierFuture<anyhow::Result<TierQuery>> {
+                Box::pin(std::future::ready(Ok(TierQuery::Miss)))
+            }
+            fn load(
+                &self,
+                _hit: LeasedBlocks,
+                _page_ids: Vec<i32>,
+            ) -> TierFuture<anyhow::Result<()>> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+            fn release(&self, _hit: LeasedBlocks) {}
+            fn save(
+                &self,
+                page_ids: Vec<i32>,
+                _block_hashes: Vec<Vec<u8>>,
+                _guards: Box<dyn Any + Send>,
+            ) -> TierFuture<anyhow::Result<()>> {
+                self.saved_counts.lock().unwrap().push(page_ids.len());
+                Box::pin(std::future::ready(Ok(())))
+            }
+            fn flush(&self) -> TierFuture<anyhow::Result<()>> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        let saved_counts = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tier = Arc::new(RecordSavesTier {
+            saved_counts: Arc::clone(&saved_counts),
+        });
+        let pool = Arc::new(BlockPool::new(16, 32));
+        let store = KvStore {
+            ranks: HashMap::from([(
+                0,
+                RankState {
+                    pool: Arc::clone(&pool),
+                    tier: Some(tier),
+                    pinned: Arc::new(AtomicUsize::new(0)),
+                    loads: TaskTracker::new(),
+                },
+            )]),
+            runtime: rt.handle().clone(),
+            stats: Arc::new(KvStoreStats::default()),
+            resolve_deadline: Duration::from_secs(1),
+            requery_interval: Duration::from_millis(5),
+        };
+
+        let prompt: Vec<u32> = (0..257).map(|i| 10 + i).collect();
+        let mut req = pool.new_request(prompt, 1, None);
+        req.schedule_prefill(250, &pool).unwrap();
+        req.apply_prefill_chunk(&pool).unwrap();
+        assert_eq!(req.kv_position(), 250);
+        // Block 15 (tokens 240..256) only has 10 computed rows and must stay
+        // unregistered until the remaining tokens are computed.
+        assert_eq!(req.assigned_block_hashes().len(), 15);
+
+        let cursor = SaveCursor::default();
+        store.retire(0, req, cursor, SaveClass::Cacheable);
+        rt.block_on(store.flush_saves(0)).unwrap();
+
+        assert_eq!(*saved_counts.lock().unwrap(), vec![15]);
     }
 }

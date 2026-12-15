@@ -639,13 +639,56 @@ impl<T: BlockMetadata + Sync> BlockStore<T> {
         self: &Arc<Self>,
         hashes: &[SequenceHash],
     ) -> Vec<Arc<ImmutableBlockInner<T>>> {
+        self.match_prefix_locked_batch_budgeted(hashes, usize::MAX)
+    }
+
+    /// Like [`match_prefix_locked_batch`](Self::match_prefix_locked_batch),
+    /// but caps how many **inactive** blocks may be resurrected to `Primary`.
+    /// Already-active hits cost zero availability and never consume the
+    /// budget, so callers enforcing an entitled-availability floor can keep
+    /// every active prefix hit without transiently dipping `available_len()`.
+    pub(crate) fn match_prefix_locked_batch_budgeted(
+        self: &Arc<Self>,
+        hashes: &[SequenceHash],
+        mut max_inactive_promotions: usize,
+    ) -> Vec<Arc<ImmutableBlockInner<T>>> {
         let mut inner = self.inner.lock();
         let mut out = Vec::with_capacity(hashes.len());
         for &h in hashes {
-            match self.acquire_for_hash_locked(&mut inner, h, /*touch*/ false) {
-                Some(arc) => out.push(arc),
-                None => break,
+            // (1) Active hit: zero availability cost.
+            if let Some(&block_id) = inner.active_by_hash.get(&h) {
+                let live = match &inner.slots[block_id].state {
+                    SlotState::Primary { inner: weak, .. } => weak.upgrade(),
+                    other => panic!("active_by_hash[{h:?}] = {block_id} but slot is {other:?}"),
+                };
+                if let Some(arc) = live {
+                    out.push(arc);
+                    continue;
+                }
+                // Eager Primary → Inactive transition; falls through to the
+                // budgeted inactive lookup below.
+                self.eager_primary_to_inactive_locked(&mut inner, h, block_id);
             }
+
+            // (2) Inactive hit: consumes 1 unit of promotion budget.
+            if max_inactive_promotions == 0 {
+                break;
+            }
+            let Some((_, block_id)) = inner.inactive.find_match(h, /*touch*/ false) else {
+                break;
+            };
+            max_inactive_promotions -= 1;
+            self.metrics.dec_inactive_pool_size();
+            let handle = take_inactive_handle(&mut inner.slots[block_id], block_id);
+            let inner_arc =
+                ImmutableBlockInner::new_primary(self.clone(), block_id, h, handle.clone());
+            inner.slots[block_id].state = SlotState::Primary {
+                seq_hash: h,
+                handle,
+                inner: Arc::downgrade(&inner_arc),
+            };
+            inner.active_by_hash.insert(h, block_id);
+            out.push(inner_arc);
         }
         out
     }
@@ -669,12 +712,48 @@ impl<T: BlockMetadata + Sync> BlockStore<T> {
         debug_assert_eq!(seq_hash, handle.seq_hash());
 
         // Disarm the guard up front so the slot stays in `Staged` state
-        // when we transition; we re-arm only on the Reject path.
+        // until we transition it under the store lock.
         let mut block = block;
         block.disarm();
 
         let mut inner = self.inner.lock();
-        let existing = self.acquire_for_hash_locked(&mut inner, seq_hash, false);
+        let mut evicted_inactive_handle: Option<BlockRegistrationHandle> = None;
+        let existing = match policy {
+            BlockDuplicationPolicy::Reject => {
+                self.acquire_for_hash_locked(&mut inner, seq_hash, false)
+            }
+            BlockDuplicationPolicy::Allow => {
+                // Only attach as a duplicate to an already-active primary (zero
+                // availability cost). If only an inactive primary exists, retire
+                // it to Reset (net availability delta = 0) and promote the
+                // freshly-computed block as Primary instead of resurrecting a
+                // second physical block out of available_blocks().
+                let active_live = if let Some(&existing_id) = inner.active_by_hash.get(&seq_hash) {
+                    let live = match &inner.slots[existing_id].state {
+                        SlotState::Primary { inner: weak, .. } => weak.upgrade(),
+                        other => panic!(
+                            "active_by_hash[{seq_hash:?}] = {existing_id} but slot is {other:?}"
+                        ),
+                    };
+                    if live.is_none() {
+                        self.eager_primary_to_inactive_locked(&mut inner, seq_hash, existing_id);
+                    }
+                    live
+                } else {
+                    None
+                };
+                if active_live.is_none()
+                    && let Some((_, old_id)) = inner.inactive.find_match(seq_hash, false)
+                {
+                    self.metrics.dec_inactive_pool_size();
+                    let old_handle = take_inactive_handle(&mut inner.slots[old_id], old_id);
+                    inner.reset_on_release[old_id] = self.default_reset_on_release;
+                    self.reset_slot_locked(&mut inner, old_id);
+                    evicted_inactive_handle = Some(old_handle);
+                }
+                active_live
+            }
+        };
 
         // Whether we added a new presence-bearing slot (Primary or
         // Duplicate). Reject does not, since the slot returns to Reset.
@@ -710,9 +789,11 @@ impl<T: BlockMetadata + Sync> BlockStore<T> {
                 }
                 BlockDuplicationPolicy::Reject => {
                     self.metrics.inc_registration_dedup();
-                    // Re-arm so the block guard's drop releases the slot
-                    // (Staged → Reset) when it falls out of scope below.
-                    block.rearm();
+                    // Return the staged slot to Reset under the same store lock
+                    // so `available_len()` never dips transiently when
+                    // `existing_primary` was resurrected from Inactive.
+                    inner.reset_on_release[block_id] = self.default_reset_on_release;
+                    self.reset_slot_locked(&mut inner, block_id);
                     existing_primary
                 }
             }
@@ -743,10 +824,12 @@ impl<T: BlockMetadata + Sync> BlockStore<T> {
         if presence_added {
             handle.mark_present::<T>();
         }
+        if let Some(old_handle) = evicted_inactive_handle {
+            old_handle.mark_absent::<T>();
+        }
 
-        // Block guard drops here: armed=false on Allow/fresh paths
-        // (slot already transitioned), armed=true on Reject (releases
-        // Staged → Reset).
+        // Block guard drops here (already disarmed; slot transitioned under
+        // the store lock on every path).
         drop(block);
         result
     }

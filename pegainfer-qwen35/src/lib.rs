@@ -16,6 +16,7 @@ mod ffi;
 mod flashinfer_gdn;
 mod logprobs;
 pub mod model_line;
+mod offload;
 mod ops;
 mod prefill;
 pub mod prefill_buffers;
@@ -41,6 +42,9 @@ pub use capacity::ServingCapacity;
 pub(crate) use config::probe_config_json;
 use log::info;
 use log::warn;
+pub use offload::DEFAULT_GDN_STAGING_SLOTS;
+pub use offload::Qwen35OffloadOptions;
+pub use offload::Qwen35P2pOptions;
 use pegainfer_frontend::engine::Engine;
 use pegainfer_frontend::engine::EngineInfo;
 use pegainfer_frontend::engine::EngineLoadOptions;
@@ -169,6 +173,7 @@ pub struct Qwen35LaunchOptions {
     prefix_cache_mib: usize,
     snapshot_host_mib: usize,
     step_policy: StepPolicy,
+    offload: Option<Qwen35OffloadOptions>,
 }
 
 impl Qwen35LaunchOptions {
@@ -195,6 +200,7 @@ impl Qwen35LaunchOptions {
             snapshot_host_mib: 0,
             gdn_backend: Qwen35GdnBackend::Triton,
             step_policy: StepPolicy::Fixed,
+            offload: None,
         }
     }
 
@@ -204,6 +210,13 @@ impl Qwen35LaunchOptions {
     #[must_use]
     pub fn with_max_model_len(mut self, max_model_len: usize) -> Self {
         self.max_model_len = Some(max_model_len);
+        self
+    }
+
+    /// Enable external hybrid KV + GDN offload over `PegaflowHost`.
+    #[must_use]
+    pub fn with_offload(mut self, offload: Qwen35OffloadOptions) -> Self {
+        self.offload = Some(offload);
         self
     }
 
@@ -384,6 +397,7 @@ fn validate_replica_launch(
     prefix_cache_mib: usize,
     snapshot_host_mib: usize,
     step_policy: StepPolicy,
+    offload: Option<&Qwen35OffloadOptions>,
 ) -> Result<(usize, usize)> {
     check_launch(
         decode_width,
@@ -393,6 +407,7 @@ fn validate_replica_launch(
         tp_world_size,
         decode_overlap,
         step_policy,
+        offload,
     )?;
     let prefix_snapshot_bytes = prefix_cache_mib
         .checked_mul(1024 * 1024)
@@ -425,7 +440,7 @@ pub fn launch_with_options(
     decode_overlap: Qwen35DecodeOverlap,
 ) -> Result<Engine> {
     let replica_ordinals = options.replica_device_ordinals()?;
-    validate_replica_launch(
+    let (prefix_snapshot_bytes, host_snapshot_bytes) = validate_replica_launch(
         options.decode_width,
         options.max_resident,
         options.max_model_len,
@@ -437,8 +452,20 @@ pub fn launch_with_options(
         options.prefix_cache_mib,
         options.snapshot_host_mib,
         options.step_policy,
+        options.offload.as_ref(),
     )?;
     validate_visible_cuda_devices(&replica_ordinals, options.tp_size, options.dp_size)?;
+
+    if let Some(offload_opts) = options.offload.as_ref() {
+        return launch_single_gpu_replicas_with_offload(
+            model_path,
+            &replica_ordinals,
+            &options,
+            offload_opts,
+            prefix_snapshot_bytes,
+            host_snapshot_bytes,
+        );
+    }
 
     if replica_ordinals.len() == 1 {
         let device_ordinals = replica_ordinals
@@ -508,8 +535,98 @@ pub fn launch_with_options(
     merge_replica_engines(replicas)
 }
 
+fn launch_single_gpu_replicas_with_offload(
+    model_path: &Path,
+    replica_ordinals: &[Vec<usize>],
+    options: &Qwen35LaunchOptions,
+    offload_opts: &Qwen35OffloadOptions,
+    prefix_snapshot_bytes: usize,
+    host_snapshot_bytes: usize,
+) -> Result<Engine> {
+    let model_path_str = model_path
+        .to_str()
+        .ok_or_else(|| anyhow!("model path must be valid UTF-8"))?;
+    let multi_dp = replica_ordinals.len() > 1;
+    if multi_dp {
+        info!(
+            "Launching Qwen3.5 data-parallel replicas with hybrid KV+GDN offload: tp_size={}, dp_size={}, devices={:?}",
+            options.tp_size, options.dp_size, replica_ordinals
+        );
+    }
+
+    let checkpoint_id = weights::Qwen35Model::checkpoint_fingerprint_from_dir(model_path_str)?;
+    let mut backends = Vec::with_capacity(replica_ordinals.len());
+    let mut rank_inits = Vec::with_capacity(replica_ordinals.len());
+    for (dp_rank, ordinals) in replica_ordinals.iter().enumerate() {
+        let device_ordinal = ordinals[0];
+        let model = weights::Qwen35Model::from_safetensors_with_runtime_and_capacity(
+            model_path_str,
+            weights::ModelRuntimeConfig {
+                enable_cuda_graph: options.cuda_graph,
+                device_ordinal,
+                gdn_backend: options.gdn_backend,
+                tensor_parallel: None,
+                prefix_snapshot_bytes,
+                offload_staging_slots: offload_opts.staging_slots,
+            },
+            options.decode_width,
+            options.max_resident,
+            options.max_model_len,
+        )?;
+        let snapshot_bytes_per_slot =
+            crate::recurrent_state::bytes_per_request(model.config(), model.geometry);
+        let host_slot_count = crate::recurrent_state::host_snapshot_slots(
+            host_snapshot_bytes,
+            snapshot_bytes_per_slot,
+        )?;
+        let backend = scheduler::SingleGpuBackend::new(
+            model,
+            options.max_prefill_tokens,
+            Qwen35DecodeOverlap::Off,
+            host_slot_count,
+        )?;
+        let init =
+            backend.build_offload_rank_init(dp_rank, offload_opts.staging_slots, &checkpoint_id)?;
+        backends.push(backend);
+        rank_inits.push(init);
+    }
+
+    let runtime = offload::store_runtime_handle();
+    let rank_offloads = offload::build_offload_stores(offload_opts, rank_inits, &runtime)?;
+    for (backend, rank_offload) in backends.iter_mut().zip(rank_offloads) {
+        backend.attach_offload(rank_offload);
+    }
+
+    let mut replicas = Vec::with_capacity(backends.len());
+    for (dp_rank, backend) in backends.into_iter().enumerate() {
+        match scheduler::start_single_backend(
+            backend,
+            42,
+            options.max_prefill_tokens,
+            options.step_policy,
+            multi_dp.then_some(dp_rank),
+        ) {
+            Ok(engine) => replicas.push(engine),
+            Err(err) => {
+                shutdown_engines(replicas);
+                return Err(err)
+                    .with_context(|| format!("failed to start Qwen3.5 offload replica {dp_rank}"));
+            }
+        }
+    }
+    if replicas.len() == 1 {
+        Ok(replicas
+            .into_iter()
+            .next()
+            .expect("single offload replica must exist"))
+    } else {
+        merge_replica_engines(replicas)
+    }
+}
+
 /// Launch rules every caller meets. The CLI checks them before anything loads,
 /// and the launch checks them again for callers that skip the CLI.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn check_launch(
     decode_width: usize,
     max_resident: usize,
@@ -518,6 +635,7 @@ pub(crate) fn check_launch(
     tp_world_size: usize,
     decode_overlap: Qwen35DecodeOverlap,
     step_policy: StepPolicy,
+    offload: Option<&Qwen35OffloadOptions>,
 ) -> Result<()> {
     ServingCapacity::validate_request(decode_width, max_resident, tp_world_size)?;
     if let Some(max_model_len) = max_model_len {
@@ -552,6 +670,17 @@ pub(crate) fn check_launch(
         anyhow::ensure!(
             decode_overlap == Qwen35DecodeOverlap::Off,
             "Qwen3.5 --qwen35-prefill-stall-ms cannot be combined with --decode-overlap=stream"
+        );
+    }
+    if let Some(offload) = offload {
+        offload.validate()?;
+        anyhow::ensure!(
+            tp_world_size == 1,
+            "Qwen3.5 --kv-offload currently requires --tp-size=1"
+        );
+        anyhow::ensure!(
+            decode_overlap == Qwen35DecodeOverlap::Off,
+            "Qwen3.5 --kv-offload currently requires --decode-overlap=off"
         );
     }
     if decode_overlap == Qwen35DecodeOverlap::SharedSm {
@@ -629,6 +758,7 @@ fn start_engine_with_backend(
         prefix_cache_mib,
         snapshot_host_mib,
         step_policy,
+        None,
     )?;
     if tp_world_size > 1 {
         let model_path = model_path
@@ -671,6 +801,7 @@ fn start_engine_with_backend(
             gdn_backend,
             tensor_parallel: None,
             prefix_snapshot_bytes,
+            offload_staging_slots: 0,
         },
         decode_width,
         max_resident,
@@ -752,6 +883,7 @@ mod tests {
             prefix_cache_mib: 0,
             snapshot_host_mib: 0,
             step_policy: StepPolicy::Fixed,
+            offload: None,
         };
 
         let err = options.replica_device_ordinals().unwrap_err().to_string();
@@ -972,6 +1104,7 @@ mod tests {
                 1,
                 Qwen35DecodeOverlap::Off,
                 StepPolicy::stall_bounded_ms(stall_ms),
+                None,
             )
             .expect("a stall bound at or above the keepalive floor should launch");
         }

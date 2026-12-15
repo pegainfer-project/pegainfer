@@ -104,11 +104,20 @@ impl<T: BlockMetadata + Sync> BlockManager<T> {
 
     /// Register a single completed block and return an immutable handle.
     pub fn register_block(&self, block: CompleteBlock<T>) -> ImmutableBlock<T> {
+        self.register_block_with_policy(block, self.duplication_policy)
+    }
+
+    /// Register a single completed block under an explicit duplication policy.
+    pub(crate) fn register_block_with_policy(
+        &self,
+        block: CompleteBlock<T>,
+        policy: BlockDuplicationPolicy,
+    ) -> ImmutableBlock<T> {
         self.metrics.inc_registrations();
         let handle = self
             .block_registry
             .register_sequence_hash(block.sequence_hash());
-        let inner = handle.register_block(block, self.duplication_policy, &self.store);
+        let inner = handle.register_block(block, policy, &self.store);
         ImmutableBlock::from_inner(inner)
     }
 
@@ -122,6 +131,17 @@ impl<T: BlockMetadata + Sync> BlockManager<T> {
     /// lock is released: every returned block is touched exactly once
     /// (including inactive resurrections).
     pub fn match_blocks(&self, seq_hash: &[SequenceHash]) -> Vec<ImmutableBlock<T>> {
+        self.match_blocks_with_inactive_budget(seq_hash, usize::MAX)
+    }
+
+    /// Like [`match_blocks`](Self::match_blocks), but promotes at most
+    /// `max_inactive_promotions` blocks from the inactive pool while keeping
+    /// all zero-cost active prefix hits.
+    pub fn match_blocks_with_inactive_budget(
+        &self,
+        seq_hash: &[SequenceHash],
+        max_inactive_promotions: usize,
+    ) -> Vec<ImmutableBlock<T>> {
         self.metrics
             .inc_match_hashes_requested(seq_hash.len() as u64);
 
@@ -131,7 +151,9 @@ impl<T: BlockMetadata + Sync> BlockManager<T> {
         }
 
         // ONE store-lock acquisition for the whole active+inactive prefix.
-        let inners = self.store.match_prefix_locked_batch(seq_hash);
+        let inners = self
+            .store
+            .match_prefix_locked_batch_budgeted(seq_hash, max_inactive_promotions);
 
         // Frequency-tracker touches, batched, AFTER the store lock is
         // released. Touches every returned hit exactly once — including

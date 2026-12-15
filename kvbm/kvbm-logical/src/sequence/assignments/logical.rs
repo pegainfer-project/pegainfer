@@ -10,6 +10,7 @@ use dynamo_tokens::TokenBlock;
 use super::super::store::BlockStore;
 use crate::BlockId;
 use crate::SequenceHash;
+use crate::blocks::BlockDuplicationPolicy;
 use crate::blocks::BlockError;
 use crate::blocks::BlockMetadata;
 use crate::blocks::CompleteBlock;
@@ -221,11 +222,26 @@ impl<T: BlockMetadata> LogicalBlockAssignments<T> {
     ///
     /// Returns the number of blocks registered.
     pub fn register(&mut self, manager: &BlockManager<T>) -> usize {
+        self.register_with_policy(manager, None)
+    }
+
+    /// Takes all staged blocks (FIFO order), registering each with `manager`
+    /// under `policy_override` (or the manager's configured policy when `None`)
+    /// and storing each under the returned immutable block's canonical
+    /// [`BlockId`].
+    pub(crate) fn register_with_policy(
+        &mut self,
+        manager: &BlockManager<T>,
+        policy_override: Option<BlockDuplicationPolicy>,
+    ) -> usize {
         let count = self.store.staged_count();
 
-        while let Some((block_id, complete)) = self.store.shift_staged() {
-            let immutable = manager.register_block(complete);
-            self.store.insert_assigned(block_id, immutable);
+        while let Some((_staged_id, complete)) = self.store.shift_staged() {
+            let immutable = match policy_override {
+                Some(policy) => manager.register_block_with_policy(complete, policy),
+                None => manager.register_block(complete),
+            };
+            self.store.insert_assigned(immutable.block_id(), immutable);
         }
 
         count

@@ -21,13 +21,13 @@ rand = { workspace = true }
 safetensors = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "time"] }
 
 [dev-dependencies]
 criterion = { workspace = true }
 reqwest = { workspace = true, features = ["json"] }
-sha2 = { workspace = true }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 tokio-util = { workspace = true }
@@ -54,6 +54,10 @@ required-features = ["qwen35"]
 
 [[test]]
 name = "serving_dp"
+required-features = ["qwen35"]
+
+[[test]]
+name = "offload"
 required-features = ["qwen35"]
 
 [[bench]]

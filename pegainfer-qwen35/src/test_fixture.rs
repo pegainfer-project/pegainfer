@@ -114,6 +114,7 @@ impl GdnAcceptance {
                 gdn_backend: options.gdn_backend,
                 tensor_parallel: None,
                 prefix_snapshot_bytes: 0,
+                offload_staging_slots: 0,
             },
             options.decode_width,
             options.max_resident,

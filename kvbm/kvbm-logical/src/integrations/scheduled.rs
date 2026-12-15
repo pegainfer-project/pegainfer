@@ -153,6 +153,7 @@ use dynamo_tokens::SaltHash;
 use dynamo_tokens::Token;
 
 use super::request::RequestSequence;
+use crate::blocks::BlockDuplicationPolicy;
 use crate::blocks::BlockMetadata;
 use crate::manager::BlockManager;
 
@@ -449,6 +450,22 @@ impl<T: BlockMetadata> SchedulableSequence<T> {
         manager: &BlockManager<T>,
         requested_max_blocks: usize,
     ) -> Result<usize, ScheduleError> {
+        self.match_and_add_prefix_up_to_with_inactive_budget(
+            manager,
+            requested_max_blocks,
+            usize::MAX,
+        )
+    }
+
+    /// Like [`match_and_add_prefix_up_to`](Self::match_and_add_prefix_up_to),
+    /// but caps how many **inactive** blocks may be promoted while preserving
+    /// all zero-cost active prefix hits.
+    pub fn match_and_add_prefix_up_to_with_inactive_budget(
+        &mut self,
+        manager: &BlockManager<T>,
+        requested_max_blocks: usize,
+        max_inactive_promotions: usize,
+    ) -> Result<usize, ScheduleError> {
         self.require_idle()?;
 
         let bs = self.inner.block_size();
@@ -456,7 +473,7 @@ impl<T: BlockMetadata> SchedulableSequence<T> {
             (self.inner.num_input_tokens().saturating_sub(1) / bs).min(requested_max_blocks);
         let count = self
             .inner
-            .match_and_add_prefix(manager, max_blocks)
+            .match_and_add_prefix_with_inactive_budget(manager, max_blocks, max_inactive_promotions)
             .unwrap_or_else(|_| panic!("prefix match should not produce duplicates"));
 
         if count > 0 {
@@ -565,8 +582,13 @@ impl<T: BlockMetadata> SchedulableSequence<T> {
 
         let blocks_registered_before = self.inner.assigned_blocks();
 
-        // Stage and register the prefill blocks
-        self.inner.complete_and_register_pending(manager);
+        // Stage and register only blocks whose tokens were fully computed by
+        // this chunk; a partially-computed trailing block stays unassigned
+        // until a later chunk computes its remaining tokens (or `pad_tail_block`
+        // explicitly pads it for handoff).
+        let computed_blocks = new_position / self.inner.block_size();
+        self.inner
+            .complete_and_register_pending_up_to(computed_blocks, manager);
         self.prefill_position = new_position;
         self.kv_position = self.prefill_position;
 
@@ -927,7 +949,14 @@ impl<T: BlockMetadata> SchedulableSequence<T> {
             return Ok(0);
         }
         let appended = self.inner.pad_tail_block(pad);
-        self.inner.complete_and_register_pending(manager);
+        // Preserve any already-cached primary (for example a fully-computed
+        // page sharing the same hash when `kv_position = block_size - 1` plus
+        // the anchor appends 0 pads) rather than replacing it with this
+        // partial boundary page. Under `Reject`, an existing primary is reused
+        // while the partial block returns to Reset atomically (net
+        // availability delta = 0).
+        self.inner
+            .complete_and_register_pending_with_policy(manager, BlockDuplicationPolicy::Reject);
         Ok(appended)
     }
 

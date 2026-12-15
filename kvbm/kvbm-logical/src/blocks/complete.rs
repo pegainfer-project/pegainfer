@@ -69,18 +69,11 @@ impl<T: BlockMetadata + Sync> CompleteBlock<T> {
     }
 
     /// Disarm the guard so Drop is a no-op. Used by registration when
-    /// the slot will be transitioned `Staged → Primary` / `Duplicate`
-    /// under the store mutex; the caller takes responsibility for the
+    /// the slot will be transitioned `Staged → Primary` / `Duplicate` /
+    /// `Reset` under the store mutex; the caller takes responsibility for the
     /// slot's onward state.
     pub(crate) fn disarm(&mut self) {
         self.armed = false;
-    }
-
-    /// Re-arm a previously disarmed guard so Drop releases the slot
-    /// `Staged → Reset`. Used by the registration `Reject` path after
-    /// the lookup commits to dropping the staged block.
-    pub(crate) fn rearm(&mut self) {
-        self.armed = true;
     }
 }
 
