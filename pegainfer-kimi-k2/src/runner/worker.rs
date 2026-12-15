@@ -1022,6 +1022,35 @@ mod tests {
     }
 
     #[test]
+    fn decode_page_table_capacity_covers_shared_long_prefixes() {
+        // Three active rows sharing 447 prefix pages plus unique suffix pages
+        // produce 1349 CSR entries, exceeding a 1239-page physical pool while
+        // fitting comfortably inside the per-row worst-case CSR capacity.
+        let batch_size = 3;
+        let capacity =
+            super::cache::decode_page_table_capacity(batch_size, super::KIMI_KV_PAGE_SIZE).unwrap();
+        let shared: Vec<i32> = (1..=447).collect();
+        let mut row0 = shared.clone();
+        row0.extend([448, 449, 450]);
+        let mut row1 = shared.clone();
+        row1.extend([451, 452, 453]);
+        let mut row2 = shared;
+        row2.extend([454, 455]);
+        let kv_pages = KimiKvStepPages::new(vec![row0, row1, row2], 0);
+        let (page_indices, _, _) = build_page_table(
+            batch_size,
+            super::KIMI_KV_PAGE_SIZE,
+            &kv_pages,
+            |row| row,
+            &[450 * 16, 450 * 16, 449 * 16],
+        )
+        .unwrap();
+        assert_eq!(page_indices.len(), 1349);
+        assert!(page_indices.len() <= capacity);
+        assert_eq!(capacity, batch_size * 512);
+    }
+
+    #[test]
     fn decode_kv_tiles_bounds_every_bucket_within_64_rows() {
         // Each bucket trades rows for tiles while keeping `batch * tiles <= 64`.
         for (batch, tiles) in [

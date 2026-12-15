@@ -131,7 +131,7 @@ fn kimi_dp_max_prompt_tokens_override() -> Result<Option<usize>> {
         return Ok(None);
     };
     let value = value.to_string_lossy();
-    if value.trim().is_empty() {
+    if value.is_empty() {
         return Ok(None);
     }
     parse_dp_max_prompt_tokens(&value).map(Some)
