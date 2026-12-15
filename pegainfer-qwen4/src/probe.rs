@@ -1,6 +1,13 @@
 //! Identity check: the outer `model_type`, `architectures` and the inner
-//! `text_config.model_type` must all name `qwen4_exp`. Every structural rule
-//! lives in [`crate::config`], behind one typed parse.
+//! `text_config.model_type` must name one of the identities this line serves.
+//! Every structural rule lives in [`crate::config`], behind one typed parse.
+//!
+//! Two identities, one architecture: `qwen4_exp` is `Qwen/Qwen3.8-Flash-Next` and
+//! `qwen4_moe` is `Qwen/Qwen4-35B-A3B-FP8`. The two references
+//! (`transformers/models/qwen4_exp` and `transformers/models/qwen4_moe`) are the
+//! same compute class for class — attention, QSA indexer, Gated DeltaNet, PLE
+//! block, hyper-connections, router and experts all diff clean — so one line
+//! serves both and only the config-derived widths differ.
 
 use anyhow::Result;
 use anyhow::bail;
@@ -16,32 +23,47 @@ use anyhow::ensure;
 pub const MODEL_TYPE: &str = "qwen4_exp";
 pub const TEXT_MODEL_TYPE: &str = "qwen4_exp_text";
 
-const ARCHITECTURE: &str = "Qwen4ExpForConditionalGeneration";
+/// The MoE sibling identity, claimed by the same line.
+pub const MOE_MODEL_TYPE: &str = "qwen4_moe";
+pub const MOE_TEXT_MODEL_TYPE: &str = "qwen4_moe_text";
+
+/// `(outer model_type, inner text_config.model_type, architecture)`.
+const IDENTITIES: &[(&str, &str, &str)] = &[
+    (
+        MODEL_TYPE,
+        TEXT_MODEL_TYPE,
+        "Qwen4ExpForConditionalGeneration",
+    ),
+    (
+        MOE_MODEL_TYPE,
+        MOE_TEXT_MODEL_TYPE,
+        "Qwen4MoeForConditionalGeneration",
+    ),
+];
 
 pub(crate) fn probe_config_json(json: &serde_json::Value) -> Result<()> {
     let model_type = json
         .get("model_type")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
-    if model_type != MODEL_TYPE {
-        bail!("not a qwen4_exp config: model_type={model_type}");
-    }
+    let Some((_, text_model_type, architecture)) =
+        IDENTITIES.iter().find(|(outer, _, _)| *outer == model_type)
+    else {
+        bail!("not a qwen4 config: model_type={model_type}");
+    };
     let has_arch = json
         .get("architectures")
         .and_then(serde_json::Value::as_array)
-        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(ARCHITECTURE)));
-    ensure!(
-        has_arch,
-        "qwen4_exp: architectures must contain {ARCHITECTURE}"
-    );
+        .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some(*architecture)));
+    ensure!(has_arch, "qwen4: architectures must contain {architecture}");
     let text_type = json
         .get("text_config")
         .and_then(|text| text.get("model_type"))
         .and_then(serde_json::Value::as_str)
         .unwrap_or("");
     ensure!(
-        text_type == TEXT_MODEL_TYPE,
-        "qwen4_exp: text_config.model_type is {text_type}, expected {TEXT_MODEL_TYPE} — \
+        text_type == *text_model_type,
+        "qwen4: text_config.model_type is {text_type}, expected {text_model_type} — \
          cross-family mismatch"
     );
     Ok(())
@@ -91,11 +113,32 @@ mod tests {
                 Ok(()) => panic!("{model_type} must not be claimed by this line"),
                 Err(error) => error.to_string(),
             };
-            assert!(
-                err.contains("not a qwen4_exp config"),
-                "{model_type}: {err}"
-            );
+            assert!(err.contains("not a qwen4 config"), "{model_type}: {err}");
         }
+    }
+
+    /// The MoE sibling identity is served by this line, not refused.
+    #[test]
+    fn the_moe_sibling_identity_is_claimed() {
+        let cfg = serde_json::json!({
+            "model_type": MOE_MODEL_TYPE,
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "text_config": {"model_type": MOE_TEXT_MODEL_TYPE}
+        });
+        probe_config_json(&cfg).unwrap();
+    }
+
+    /// The two identities must not be mixed: the MoE outer type with the exp
+    /// inner type is a cross-family mismatch, not a second checkpoint shape.
+    #[test]
+    fn a_mixed_identity_bails() {
+        let cfg = serde_json::json!({
+            "model_type": MOE_MODEL_TYPE,
+            "architectures": ["Qwen4MoeForConditionalGeneration"],
+            "text_config": {"model_type": TEXT_MODEL_TYPE}
+        });
+        let err = probe_config_json(&cfg).unwrap_err().to_string();
+        assert!(err.contains("cross-family mismatch"), "{err}");
     }
 
     #[test]

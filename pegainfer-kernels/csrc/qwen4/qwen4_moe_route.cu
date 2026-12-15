@@ -54,16 +54,16 @@
 
 namespace {
 
-constexpr int kExperts = 512;  // num_experts
-constexpr int kTopK = 10;      // num_experts_per_tok
 constexpr int kThreads = 128;
 constexpr int kWarps = kThreads / WARP_SIZE;
-constexpr int kPerThread = kExperts / kThreads;
 
-static_assert(kExperts % kThreads == 0,
-              "one thread owns a whole number of experts");
-static_assert(kTopK <= kThreads,
-              "the fail-closed path writes one slot per thread");
+// The router is compiled per (expert count, top-k) pair: the softmax holds one
+// probability per expert in registers and shared memory, and the top-k passes
+// unroll over `kTopK`. Both pairs this line serves are instantiated below and
+// the launcher dispatches on the runtime geometry; anything else is refused
+// rather than silently run with another pair's shapes.
+//   (512, 10)  Qwen3.8-Flash-Next
+//   (256,  8)  Qwen4-35B-A3B-FP8
 
 // The canonical tie rule: descending probability, ascending expert index.
 __device__ __forceinline__ bool route_better(float value, int expert,
@@ -74,6 +74,7 @@ __device__ __forceinline__ bool route_better(float value, int expert,
 // Block-wide best (value, index) under `route_better`, broadcast to every
 // thread. Fixed shuffle tree plus a fixed second level over the warps, so the
 // result — including which index wins an exact tie — is deterministic.
+template <int kExperts>
 __device__ __forceinline__ void block_reduce_best(float value, int index,
                                                   float (&s_v)[kWarps],
                                                   int (&s_i)[kWarps],
@@ -142,6 +143,7 @@ __device__ __forceinline__ float block_reduce_sum(float value,
 // and no gather ever indexes it by a winner value. One thread per slot; needs
 // `kTopK <= kThreads`, and no barrier, because every caller invokes it
 // block-uniformly.
+template <int kTopK>
 __device__ __forceinline__ void fail_row_closed(__nv_bfloat16* weights,
                                                 int* ids, int row, int tid) {
   if (tid < kTopK) {
@@ -151,10 +153,19 @@ __device__ __forceinline__ void fail_row_closed(__nv_bfloat16* weights,
   }
 }
 
+template <int kExperts, int kTopK>
 __global__ void qwen4_moe_route_kernel(const __nv_bfloat16* __restrict__ logits,
                                           __nv_bfloat16* __restrict__ weights,
                                           int* __restrict__ ids, int rows,
                                           int renorm) {
+  constexpr int kPerThread = kExperts / kThreads;
+  constexpr int kLane = kExperts / WARP_SIZE;
+  static_assert(kExperts % kThreads == 0,
+                "one thread owns a whole number of experts");
+  static_assert(kTopK <= kThreads,
+                "the fail-closed path writes one slot per thread");
+  static_assert(kExperts % WARP_SIZE == 0,
+                "the top-k lane sweep covers every expert");
   const int row = blockIdx.x;
   if (row >= rows) return;
   const int tid = threadIdx.x;
@@ -195,7 +206,7 @@ __global__ void qwen4_moe_route_kernel(const __nv_bfloat16* __restrict__ logits,
   // but only the flood depends on a sentinel surviving comparisons against
   // NaN. A new router should copy this early return, not the flood.
   if (__syncthreads_or(poisoned)) {
-    fail_row_closed(weights, ids, row, tid);
+    fail_row_closed<kTopK>(weights, ids, row, tid);
     return;
   }
 
@@ -213,7 +224,7 @@ __global__ void qwen4_moe_route_kernel(const __nv_bfloat16* __restrict__ logits,
   }
   float peak;
   int peak_at;
-  block_reduce_best(peak_value, peak_expert, s_v, s_i, b_v, b_i, peak, peak_at);
+  block_reduce_best<kExperts>(peak_value, peak_expert, s_v, s_i, b_v, b_i, peak, peak_at);
 
   float partial = 0.0f;
 #pragma unroll
@@ -253,7 +264,6 @@ __global__ void qwen4_moe_route_kernel(const __nv_bfloat16* __restrict__ logits,
 
   if (tid >= WARP_SIZE) return;
   const int lane = tid;
-  constexpr int kLane = kExperts / WARP_SIZE;
   float vals[kLane];
 #pragma unroll
   for (int i = 0; i < kLane; ++i) {
@@ -373,8 +383,9 @@ __global__ void qwen4_moe_shared_combine_vec_kernel(
 
 extern "C" {
 
-// `logits` is `[rows, 512]` bf16 as the router GEMM stores it; `weights` and
-// `ids` are `[rows, 10]`. `renorm` is the checkpoint's `norm_topk_prob`.
+// `logits` is `[rows, experts]` bf16 as the router GEMM stores it; `weights`
+// and `ids` are `[rows, top_k]`. `renorm` is the checkpoint's `norm_topk_prob`.
+// Only the instantiated (experts, top_k) pairs are served.
 CUresult qwen4_moe_route_cuda(const __nv_bfloat16* logits,
                                  __nv_bfloat16* weights, int* ids, int rows,
                                  int experts, int top_k, int renorm,
@@ -382,15 +393,20 @@ CUresult qwen4_moe_route_cuda(const __nv_bfloat16* logits,
   if (logits == nullptr || weights == nullptr || ids == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  if (rows < 0 || experts != kExperts || top_k != kTopK) {
+  if (rows < 0 || renorm != 0 && renorm != 1) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  if (renorm != 0 && renorm != 1) {
+  if (experts == 512 && top_k == 10) {
+    if (rows == 0) return CUDA_SUCCESS;
+    qwen4_moe_route_kernel<512, 10><<<rows, kThreads, 0, stream>>>(
+        logits, weights, ids, rows, renorm);
+  } else if (experts == 256 && top_k == 8) {
+    if (rows == 0) return CUDA_SUCCESS;
+    qwen4_moe_route_kernel<256, 8><<<rows, kThreads, 0, stream>>>(
+        logits, weights, ids, rows, renorm);
+  } else {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  if (rows == 0) return CUDA_SUCCESS;
-  qwen4_moe_route_kernel<<<rows, kThreads, 0, stream>>>(
-      logits, weights, ids, rows, renorm);
   return map_cuda_error(cudaGetLastError());
 }
 

@@ -243,9 +243,21 @@ pub use norm::rms_norm_rows_into;
 // "hc" is the Qwen4 hyper-connection block (`Qwen4ExpTextGatedResidual`); the
 // three ops are its elementwise tail — see `ops/qwen4.rs`.
 #[cfg(feature = "qwen4")]
+pub use qwen4::COMPILED_PLE_GEOMETRIES;
+#[cfg(feature = "qwen4")]
+pub use qwen4::COMPILED_QSA_GEOMETRIES;
+#[cfg(feature = "qwen4")]
+pub use qwen4::COMPILED_ROUTE_GEOMETRIES;
+#[cfg(feature = "qwen4")]
+pub use qwen4::FP8_SCALE_BLOCK;
+#[cfg(feature = "qwen4")]
 pub use qwen4::HcMixScratch;
 #[cfg(feature = "qwen4")]
 pub use qwen4::PleBlockGeometry;
+#[cfg(feature = "qwen4")]
+pub use qwen4::Qwen4Fp8Experts;
+#[cfg(feature = "qwen4")]
+pub use qwen4::Qwen4GroupedFp8Scratch;
 #[cfg(feature = "qwen4")]
 pub use qwen4::Qwen4GroupedGemmScratch;
 #[cfg(feature = "qwen4")]
@@ -274,6 +286,8 @@ pub use qwen4::qsa_indexer_select_into;
 pub use qwen4::qsa_sparse_attention_into;
 #[cfg(feature = "qwen4")]
 pub use qwen4::qwen4_moe_combine_into;
+#[cfg(feature = "qwen4")]
+pub use qwen4::qwen4_moe_grouped_fp8_gemm_into;
 #[cfg(feature = "qwen4")]
 pub use qwen4::qwen4_moe_grouped_gemm_into;
 #[cfg(feature = "qwen4")]
