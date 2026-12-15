@@ -307,8 +307,10 @@ pub fn gemm_nz(
     check(d, w, nblocks * kpad * 16)?;
     check(d, x, dims(&[rows, k])?)?;
     check(d, out, dims(&[rows, n])?)?;
+    // Distinct from the ND `mm` tag: the same dimensions and addresses must
+    // not reuse an ND executor for NZ storage.
     let cache_key = key(
-        "mm",
+        "mmnz",
         &[rows as i64, n as i64, k as i64],
         &[
             w.as_ptr() as usize,
