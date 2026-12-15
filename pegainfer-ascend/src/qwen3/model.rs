@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 use anyhow::ensure;
 use half::bf16;
 
@@ -72,8 +73,8 @@ pub struct Model {
     final_norm: Weight,
     cos: Arc<Buffer<bf16>>,
     sin: Arc<Buffer<bf16>>,
-    /// Causal mask for PromptFlashAttentionV3, `[mask_dim, mask_dim]` int8.
-    /// CANN requires at least 2048x2048; the side is max(context, 2048).
+    /// Causal mask for PromptFlashAttentionV3, fixed `[2048, 2048]` int8
+    /// (the compressed mask sparse_mode=3 requires, valid for any context).
     mask: Buffer<i8>,
     scratch: Scratch,
     lengths: Vec<usize>,
@@ -456,7 +457,11 @@ impl Model {
             predictions: device.alloc(max_rows)?,
         };
         let (cos, sin) = rotary_tables(&device, options.max_context, c.head_dim, c.rope_theta)?;
-        let mask_dim = options.max_context.max(2048);
+        // PFA V3 sparse_mode=3 requires the fixed compressed [2048, 2048]
+        // causal mask: any other side fails ACLNN mask validation with
+        // 561103 (validated in aclnn-smoke: [4096, 4096] is rejected even for
+        // short queries). The compressed mask covers any context length.
+        let mask_dim = 2048;
         let mut causal = vec![0i8; mask_dim * mask_dim];
         for i in 0..mask_dim {
             let row = i * mask_dim;

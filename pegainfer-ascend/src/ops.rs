@@ -1117,8 +1117,8 @@ fn prefill_rows(
 ) -> Result<()> {
     let mask_dim = (mask.len() as f64).sqrt() as usize;
     ensure!(
-        mask_dim * mask_dim == mask.len() && mask_dim >= s.context,
-        "attention mask geometry"
+        mask_dim == 2048 && mask.len() == 2048 * 2048,
+        "PFA requires the fixed compressed [2048, 2048] causal mask"
     );
     let row_elems = s.heads * s.dim;
     let slot_elems = s.context * s.kv_heads * s.dim;
