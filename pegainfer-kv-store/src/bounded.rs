@@ -26,6 +26,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -47,6 +48,11 @@ use crate::tier::HostTier;
 use crate::tier::LeasedBlocks;
 use crate::tier::PegaflowTier;
 use crate::tier::TierQuery;
+
+/// Monotonic per-process sequence scoping every [`BoundedStore::resolve_slot`]
+/// invocation so pegaflow's per-`req_id` prefetch tracker can never collide
+/// across DP ranks or concurrent callers sharing the same external `req_id`.
+static NEXT_BOUNDED_RESOLVE_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Thread-safe allocator over `0..num_slots` fixed-size GPU staging slots.
 ///
@@ -478,6 +484,8 @@ impl BoundedStore {
             return None;
         }
 
+        let resolve_id = NEXT_BOUNDED_RESOLVE_ID.fetch_add(1, Ordering::Relaxed);
+        let query_req_id = format!("bd-{resolve_id}:{req_id}");
         let deadline = Instant::now() + self.resolve_deadline;
         let wait_start = Instant::now();
         let mut polls = 0u32;
@@ -488,7 +496,13 @@ impl BoundedStore {
                 return None;
             }
             let outcome = self
-                .guarded_query(&state.tier, req_id, key.to_vec(), wait_for_hit, deadline)
+                .guarded_query(
+                    &state.tier,
+                    &query_req_id,
+                    key.to_vec(),
+                    wait_for_hit,
+                    deadline,
+                )
                 .await;
             match outcome {
                 QueryOutcome::TimedOut => {
@@ -921,5 +935,70 @@ mod tests {
         assert!(resolved.is_none());
         assert_eq!(queries.load(Ordering::Acquire), 0);
         assert_eq!(pool.available_slots(), 1);
+    }
+
+    /// Two concurrent DP ranks issuing `resolve_slot` with the same external
+    /// `req_id` (e.g. `"req-0:b512"`) must send distinct tier query IDs so a
+    /// shared `PegaflowHost` prefetch tracker can never cross-wire their GDN
+    /// slabs.
+    #[test]
+    fn distinct_resolves_never_collide_on_tier_query_id() {
+        struct RecordIdsTier {
+            ids: Arc<Mutex<Vec<String>>>,
+        }
+        impl HostTier for RecordIdsTier {
+            fn query(
+                &self,
+                req_id: &str,
+                _block_hashes: Vec<Vec<u8>>,
+                _wait_full: bool,
+            ) -> TierFuture<anyhow::Result<TierQuery>> {
+                self.ids.lock().unwrap().push(req_id.to_owned());
+                Box::pin(std::future::ready(Ok(TierQuery::Miss)))
+            }
+            fn load(
+                &self,
+                _hit: LeasedBlocks,
+                _page_ids: Vec<i32>,
+            ) -> TierFuture<anyhow::Result<()>> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+            fn release(&self, _hit: LeasedBlocks) {}
+            fn save(
+                &self,
+                _page_ids: Vec<i32>,
+                _block_hashes: Vec<Vec<u8>>,
+                _guards: Box<dyn Any + Send>,
+            ) -> TierFuture<anyhow::Result<()>> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+            fn flush(&self) -> TierFuture<anyhow::Result<()>> {
+                Box::pin(std::future::ready(Ok(())))
+            }
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let ids = Arc::new(Mutex::new(Vec::new()));
+        let tier = Arc::new(RecordIdsTier {
+            ids: Arc::clone(&ids),
+        });
+        let pool = Arc::new(SlotPool::new(2, 512));
+        let store = mock_store(rt.handle().clone(), pool, tier, Duration::from_millis(100));
+        rt.block_on(async {
+            let (r1, r2) = tokio::join!(
+                store.resolve_slot(0, "req-0:b512", b"k1", false, &NeverCancelled),
+                store.resolve_slot(0, "req-0:b512", b"k2", false, &NeverCancelled),
+            );
+            assert!(r1.is_none());
+            assert!(r2.is_none());
+        });
+        let seen = ids.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_ne!(seen[0], seen[1]);
+        assert!(seen[0].ends_with(":req-0:b512"));
+        assert!(seen[1].ends_with(":req-0:b512"));
     }
 }
