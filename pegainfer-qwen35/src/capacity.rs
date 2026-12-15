@@ -65,6 +65,10 @@ pub struct ServingCapacity {
     pub prefix_snapshot_slots: usize,
     /// Prefix snapshot pool size in bytes.
     pub prefix_snapshot_bytes: usize,
+    /// Number of GPU staging slots reserved for external offload (0 when disabled).
+    pub offload_staging_slots: usize,
+    /// Offload staging arena size in bytes.
+    pub offload_staging_bytes: usize,
     /// Total graph decode buffers and pointer tables size across all cohorts (bytes).
     pub graph_buffers_bytes: usize,
     /// Prefill scratch reservation in bytes.
@@ -137,6 +141,7 @@ impl ServingCapacity {
         split_decode_max_batch: usize,
         prefill_scratch_bytes: usize,
         prefix_snapshot_budget_bytes: usize,
+        offload_staging_slots: usize,
         free_bytes: usize,
     ) -> Result<Self> {
         let world_size = geometry.world_size();
@@ -186,6 +191,11 @@ impl ServingCapacity {
             .ok_or_else(|| {
                 anyhow::anyhow!("Qwen3.5 prefix-snapshot byte accounting overflowed usize")
             })?;
+        let offload_staging_bytes = offload_staging_slots
+            .checked_mul(per_request_state_bytes)
+            .ok_or_else(|| {
+                anyhow::anyhow!("Qwen3.5 offload-staging byte accounting overflowed usize")
+            })?;
 
         let num_full_layers = config.num_full_attention_layers();
         let kv_layout = pegainfer_kv_cache::KvLayout::new(
@@ -216,6 +226,7 @@ impl ServingCapacity {
         let runtime_workspace_bytes = RUNTIME_WORKSPACE_BYTES;
         let fixed_bytes = recurrent_state_bytes
             .checked_add(prefix_snapshot_bytes)
+            .and_then(|v| v.checked_add(offload_staging_bytes))
             .and_then(|v| v.checked_add(graph_buffers_bytes))
             .and_then(|v| v.checked_add(prefill_scratch_bytes))
             .and_then(|v| v.checked_add(runtime_workspace_bytes))
@@ -253,6 +264,7 @@ impl ServingCapacity {
             "insufficient device memory for Qwen3.5 ({mode}): {} MiB free, need at least {} MiB \
              [recurrent_state={} MiB ({state_slots} slots + {padding_state_slots} padding + {tp_extra_state_slots} tp_graph), \
              prefix_snapshots={} MiB ({prefix_snapshot_slots} slots), \
+             offload_staging={} MiB ({offload_staging_slots} slots), \
              graph_buffers={} MiB ({cohort_count} cohort(s) buckets={:?}), \
              prefill_scratch={} MiB, workspace={} MiB, \
              min_kv={} MiB ({min_kv_pages} pages for max_model_len={max_model_len})]; \
@@ -262,6 +274,7 @@ impl ServingCapacity {
             to_mib(required_bytes),
             to_mib(recurrent_state_bytes),
             to_mib(prefix_snapshot_bytes),
+            to_mib(offload_staging_bytes),
             to_mib(graph_buffers_bytes),
             &cohort_graph_buckets[..cohort_count],
             to_mib(prefill_scratch_bytes),
@@ -295,6 +308,8 @@ impl ServingCapacity {
             recurrent_state_bytes,
             prefix_snapshot_slots,
             prefix_snapshot_bytes,
+            offload_staging_slots,
+            offload_staging_bytes,
             graph_buffers_bytes,
             prefill_scratch_bytes,
             runtime_workspace_bytes,
@@ -321,12 +336,14 @@ impl ServingCapacity {
         let total_planned = self.kv_bytes
             + self.recurrent_state_bytes
             + self.prefix_snapshot_bytes
+            + self.offload_staging_bytes
             + self.graph_buffers_bytes
             + self.prefill_scratch_bytes
             + self.runtime_workspace_bytes;
         info!(
             "Qwen3.5 capacity ({mode}): decode_width={}, max_resident={}, cohorts={} ({:?}, buckets={:?}), \
              state_slots={} (+{} padding, +{} tp_graph, {} MiB), prefix_snapshots={} ({} MiB), \
+             offload_staging={} ({} MiB), \
              kv={} pages ({} req pages, {} tokens, {} MiB), \
              graph_buffers={} MiB, prefill_scratch={} MiB, workspace={} MiB, \
              max_model_len={}, planned={} MiB / free={} MiB",
@@ -341,6 +358,8 @@ impl ServingCapacity {
             to_mib(self.recurrent_state_bytes),
             self.prefix_snapshot_slots,
             to_mib(self.prefix_snapshot_bytes),
+            self.offload_staging_slots,
+            to_mib(self.offload_staging_bytes),
             self.kv_pages,
             self.kv_request_pages,
             self.kv_request_pages * self.kv_page_size,
@@ -452,6 +471,7 @@ mod tests {
             SPLIT_DECODE_BASE_MAX_BATCH,
             scratch,
             0,
+            0,
             free_bytes,
         )
         .expect("4B on H20 must fit dual 64-row cohorts");
@@ -496,6 +516,7 @@ mod tests {
             SPLIT_DECODE_BASE_MAX_BATCH,
             scratch,
             0,
+            0,
             h20_free_bytes,
         )
         .expect_err("27B TP1 with 42 GiB free must fail fast at max_resident=128")
@@ -511,6 +532,7 @@ mod tests {
             true,
             SPLIT_DECODE_BASE_MAX_BATCH,
             scratch,
+            0,
             0,
             h20_free_bytes,
         )
@@ -530,6 +552,7 @@ mod tests {
             true,
             SPLIT_DECODE_BASE_MAX_BATCH,
             scratch,
+            0,
             0,
             h200_free_bytes,
         )
@@ -557,6 +580,7 @@ mod tests {
             SPLIT_DECODE_BASE_MAX_BATCH,
             scratch,
             0,
+            0,
             free_bytes,
         )
         .expect("TP2 must fit single 64-slot cohort");
@@ -574,6 +598,7 @@ mod tests {
             false,
             SPLIT_DECODE_BASE_MAX_BATCH,
             scratch,
+            0,
             0,
             free_bytes,
         )
@@ -597,6 +622,7 @@ mod tests {
             true,
             SPLIT_DECODE_BASE_MAX_BATCH,
             scratch,
+            0,
             0,
             free_bytes,
         )
@@ -622,6 +648,7 @@ mod tests {
             true,
             SPLIT_DECODE_BASE_MAX_BATCH,
             scratch,
+            0,
             0,
             free_bytes,
         )
@@ -661,6 +688,7 @@ mod tests {
                 SPLIT_DECODE_BASE_MAX_BATCH,
                 scratch,
                 0,
+                0,
                 budget,
             );
             if planned.is_ok() {
@@ -683,6 +711,7 @@ mod tests {
             SPLIT_DECODE_BASE_MAX_BATCH,
             scratch,
             0,
+            0,
             budget,
         )
         .expect_err("the checkpoint ceiling must not fit the short-context budget")
@@ -700,6 +729,7 @@ mod tests {
             true,
             SPLIT_DECODE_BASE_MAX_BATCH,
             scratch,
+            0,
             0,
             budget,
         )
@@ -729,6 +759,7 @@ mod tests {
             SPLIT_DECODE_BASE_MAX_BATCH,
             scratch,
             0,
+            0,
             free_bytes,
         )
         .expect_err("a ceiling above the checkpoint must be rejected")
@@ -747,10 +778,63 @@ mod tests {
             SPLIT_DECODE_BASE_MAX_BATCH,
             scratch,
             0,
+            0,
             free_bytes,
         )
         .expect_err("a zero ceiling must be rejected")
         .to_string();
         assert!(err.contains("must be at least 1"), "got: {err}");
+    }
+
+    #[test]
+    fn offload_staging_slots_reserve_vram_before_kv() {
+        let cfg = qwen35_4b_config();
+        let geom = LocalGeometry::try_new(&cfg, TensorParallelConfig::default()).unwrap();
+        let scratch = prefill_scratch_bytes(&cfg, geom, SCRATCH_ESTIMATE_SEQ);
+        let free_bytes = 40 * 1024 * 1024 * 1024;
+        let base = ServingCapacity::plan(
+            &cfg,
+            geom,
+            DEFAULT_DECODE_WIDTH,
+            DEFAULT_SINGLE_GPU_MAX_RESIDENT,
+            None,
+            true,
+            SPLIT_DECODE_BASE_MAX_BATCH,
+            scratch,
+            0,
+            0,
+            free_bytes,
+        )
+        .expect("baseline must fit");
+        let staged = ServingCapacity::plan(
+            &cfg,
+            geom,
+            DEFAULT_DECODE_WIDTH,
+            DEFAULT_SINGLE_GPU_MAX_RESIDENT,
+            None,
+            true,
+            SPLIT_DECODE_BASE_MAX_BATCH,
+            scratch,
+            0,
+            8,
+            free_bytes,
+        )
+        .expect("8 offload staging slots must fit");
+        assert_eq!(staged.offload_staging_slots, 8);
+        assert_eq!(
+            staged.offload_staging_bytes,
+            8 * recurrent_state::bytes_per_request(&cfg, geom)
+        );
+        assert!(staged.kv_pages < base.kv_pages);
+        assert!(
+            staged.kv_bytes
+                + staged.recurrent_state_bytes
+                + staged.prefix_snapshot_bytes
+                + staged.offload_staging_bytes
+                + staged.graph_buffers_bytes
+                + staged.prefill_scratch_bytes
+                + staged.runtime_workspace_bytes
+                <= free_bytes
+        );
     }
 }

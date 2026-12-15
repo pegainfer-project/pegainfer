@@ -46,6 +46,8 @@ pub(crate) struct ModelRuntimeConfig {
     pub(crate) gdn_backend: crate::Qwen35GdnBackend,
     /// Per-rank GPU budget reserved for complete recurrent/conv snapshots.
     pub(crate) prefix_snapshot_bytes: usize,
+    /// Per-rank GPU staging slots reserved for external `BoundedStore` offload.
+    pub(crate) offload_staging_slots: usize,
 }
 
 impl Default for ModelRuntimeConfig {
@@ -56,6 +58,7 @@ impl Default for ModelRuntimeConfig {
             device_ordinal: 0,
             gdn_backend: crate::Qwen35GdnBackend::Triton,
             prefix_snapshot_bytes: 0,
+            offload_staging_slots: 0,
         }
     }
 }
@@ -397,6 +400,7 @@ impl Qwen35Model {
             split_decode_max_batch,
             scratch_reserve,
             runtime.prefix_snapshot_bytes,
+            runtime.offload_staging_slots,
             free_bytes,
         )?;
         capacity.log_ledger(geometry);
@@ -455,6 +459,21 @@ impl Qwen35Model {
 
     pub(crate) fn capacity(&self) -> &ServingCapacity {
         &self.capacity
+    }
+
+    /// Compute the content-derived checkpoint fingerprint once from a model
+    /// directory before loading DP replicas.
+    pub(crate) fn checkpoint_fingerprint_from_dir(model_path: &str) -> Result<String> {
+        let mut config = Config35::from_file(model_path)?;
+        let effective_vocab =
+            pegainfer_frontend::decodable_vocab::decodable_vocab_width(model_path)?;
+        config
+            .bound_selection_vocab(effective_vocab)
+            .map_err(anyhow::Error::from)?;
+        let (shard_paths, weight_map) = load_shard_info_fixed(model_path)?;
+        let mmaps = mmap_shards(&shard_paths)?;
+        let shards = deserialize_shards(&mmaps)?;
+        crate::offload::checkpoint_fingerprint(&config, &shards, &weight_map)
     }
 
     /// Only the GEMM tuning helper samples this directly; logits go through
