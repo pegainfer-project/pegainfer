@@ -238,7 +238,7 @@ enum KimiRankCommand {
         cached_tokens: usize,
         ep_recv_tokens: usize,
         kv_pages: KimiKvStepPages,
-        row: KimiRowOptions,
+        row: Option<KimiRowOptions>,
         seed: u64,
         resp: Sender<Result<KimiOneTokenForwardReport>>,
     },
@@ -415,7 +415,7 @@ impl KimiRankWorker {
         cached_tokens: usize,
         ep_recv_tokens: usize,
         kv_pages: KimiKvStepPages,
-        row: KimiRowOptions,
+        row: Option<KimiRowOptions>,
         seed: u64,
     ) -> Result<Receiver<Result<KimiOneTokenForwardReport>>> {
         let (resp_tx, resp_rx) = bounded(1);
@@ -1019,6 +1019,35 @@ mod tests {
         assert!(build_page_table(2, 16, &kv_pages, |_| 2, &[1]).is_err());
         assert!(build_page_table(2, 16, &kv_pages, |row| row, &[1, 1, 1]).is_err());
         assert!(build_page_table(2, 16, &kv_pages, |_| 0, &[1, 1]).is_err());
+    }
+
+    #[test]
+    fn decode_page_table_capacity_covers_shared_long_prefixes() {
+        // Three active rows sharing 447 prefix pages plus unique suffix pages
+        // produce 1349 CSR entries, exceeding a 1239-page physical pool while
+        // fitting comfortably inside the per-row worst-case CSR capacity.
+        let batch_size = 3;
+        let capacity =
+            super::cache::decode_page_table_capacity(batch_size, super::KIMI_KV_PAGE_SIZE).unwrap();
+        let shared: Vec<i32> = (1..=447).collect();
+        let mut row0 = shared.clone();
+        row0.extend([448, 449, 450]);
+        let mut row1 = shared.clone();
+        row1.extend([451, 452, 453]);
+        let mut row2 = shared;
+        row2.extend([454, 455]);
+        let kv_pages = KimiKvStepPages::new(vec![row0, row1, row2], 0);
+        let (page_indices, _, _) = build_page_table(
+            batch_size,
+            super::KIMI_KV_PAGE_SIZE,
+            &kv_pages,
+            |row| row,
+            &[450 * 16, 450 * 16, 449 * 16],
+        )
+        .unwrap();
+        assert_eq!(page_indices.len(), 1349);
+        assert!(page_indices.len() <= capacity);
+        assert_eq!(capacity, batch_size * 512);
     }
 
     #[test]

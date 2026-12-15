@@ -214,7 +214,7 @@ impl KimiRankThreadState {
         cached_tokens: usize,
         ep_recv_tokens: usize,
         kv_pages: &KimiKvStepPages,
-        row: KimiRowOptions,
+        row: Option<KimiRowOptions>,
         seed: u64,
     ) -> Result<KimiOneTokenForwardReport> {
         self.forward_prompt_next_token_inner(
@@ -485,7 +485,7 @@ impl KimiRankThreadState {
         cached_tokens: usize,
         ep_recv_tokens: usize,
         kv_pages: &KimiKvStepPages,
-        row: KimiRowOptions,
+        row: Option<KimiRowOptions>,
         seed: u64,
     ) -> Result<KimiOneTokenForwardReport> {
         ensure!(!input_ids.is_empty(), "Kimi prompt forward requires tokens");
@@ -674,6 +674,29 @@ impl KimiRankThreadState {
         drop(pass_buffers);
         drop(normed);
         drop(next_hidden);
+
+        let Some(row) = row else {
+            // Non-final prefill chunk or dummy padding rank: KV pages are
+            // populated, so skip `lm_head`, sampling, and logprobs D2H.
+            drop(hidden);
+            device_ctx
+                .sync()
+                .with_context(|| format!("Kimi rank {rank} sync after prefill chunk"))?;
+            return Ok(KimiOneTokenForwardReport {
+                rank,
+                batch_row: slot,
+                input_token_id,
+                local_next_token_id: 0,
+                local_next_token_global_id: cache.vocab_start as u32,
+                local_top_logit_f32: 0.0,
+                vocab_start: cache.vocab_start,
+                vocab_rows: cache.vocab_rows,
+                dense_layers_executed,
+                moe_layers_executed,
+                logprob: None,
+            });
+        };
+
         let mut last_hidden = GpuTensor::<KIMI_K2_HIDDEN>::zeros(&device_ctx, 1)?;
         {
             let offset = (seq_len - 1) * KIMI_K2_HIDDEN;
