@@ -12,16 +12,14 @@ use super::config::Config;
 use crate::device::Buffer;
 use crate::device::Device;
 use crate::ops;
-use crate::ops::AttentionShape;
 
 type Weight = Arc<Buffer<bf16>>;
 type GateUpParts = HashMap<usize, (Option<Vec<u8>>, Option<Vec<u8>>)>;
+type QkvParts = HashMap<usize, (Option<Vec<u8>>, Option<Vec<u8>>, Option<Vec<u8>>)>;
 struct Layer {
     input_norm: Weight,
     post_norm: Weight,
-    q: Weight,
-    k: Weight,
-    v: Weight,
+    qkv: Weight,
     o: Weight,
     q_norm: Weight,
     k_norm: Weight,
@@ -45,18 +43,17 @@ pub struct TokenInput {
 }
 struct Scratch {
     ids: Buffer<u32>,
-    slots: Buffer<i32>,
-    positions: Buffer<i32>,
     selection: Buffer<u32>,
     hidden: Buffer<bf16>,
     norm: Buffer<bf16>,
     residual: Buffer<bf16>,
     projected: Buffer<bf16>,
-    q: Buffer<bf16>,
+    qkv: Buffer<bf16>,
     qn: Buffer<bf16>,
-    k: Buffer<bf16>,
-    kn: Buffer<bf16>,
-    v: Buffer<bf16>,
+    cos_sin_rows: Buffer<bf16>,
+    rope_idx: Buffer<u32>,
+    kv_index: Buffer<i64>,
+    block_table: Buffer<i32>,
     attn: Buffer<bf16>,
     gate_up: Buffer<bf16>,
     activation: Buffer<bf16>,
@@ -72,8 +69,7 @@ pub struct Model {
     embedding: Weight,
     head: Weight,
     final_norm: Weight,
-    cos: Arc<Buffer<bf16>>,
-    sin: Arc<Buffer<bf16>>,
+    rope_cache: Arc<Buffer<bf16>>,
     /// Causal mask for PromptFlashAttentionV3, fixed `[2048, 2048]` int8
     /// (the compressed mask sparse_mode=3 requires, valid for any context).
     mask: Buffer<i8>,
@@ -81,6 +77,10 @@ pub struct Model {
     lengths: Vec<usize>,
     last_output_rows: usize,
     poisoned: bool,
+    block_size: usize,
+    blocks_per_slot: usize,
+    padded_context: usize,
+    block_num: usize,
 }
 fn product(values: &[usize]) -> Result<usize> {
     values.iter().try_fold(1usize, |a, &b| {
@@ -143,27 +143,37 @@ fn pack_nz(bytes: &[u8], k: usize, n: usize) -> Vec<u8> {
     out
 }
 
-fn rotary_tables(
+fn rope_cache_table(
     device: &Device,
     context: usize,
     dim: usize,
     theta: f32,
-) -> Result<(Buffer<bf16>, Buffer<bf16>)> {
-    let mut cos = vec![bf16::ZERO; context * dim];
-    let mut sin = vec![bf16::ZERO; context * dim];
+) -> Result<Buffer<bf16>> {
+    // QkvRmsNormRopeCache takes per-row cos/sin of width dim (half rotation
+    // uses duplicated halves). Rows 0..context are cos(pos); rows
+    // context..2*context are sin(pos).
+    let mut table = vec![bf16::ZERO; 2 * context * dim];
     for pos in 0..context {
         for d in 0..dim / 2 {
             let freq = 1.0 / (theta as f64).powf((2 * d) as f64 / dim as f64);
             let angle = pos as f64 * freq;
             let c = bf16::from_f32(angle.cos() as f32);
             let s = bf16::from_f32(angle.sin() as f32);
-            cos[pos * dim + d] = c;
-            cos[pos * dim + d + dim / 2] = c;
-            sin[pos * dim + d] = s;
-            sin[pos * dim + d + dim / 2] = s;
+            table[pos * dim + d] = c;
+            table[pos * dim + d + dim / 2] = c;
+            table[(context + pos) * dim + d] = s;
+            table[(context + pos) * dim + d + dim / 2] = s;
         }
     }
-    Ok((device.from_slice(&cos)?, device.from_slice(&sin)?))
+    device.from_slice(&table)
+}
+
+/// Paged KV cache geometry: each slot owns `blocks_per_slot` blocks of
+/// `block_size` tokens; `block_size` is 16-aligned (<= 1024).
+fn kv_layout(context: usize) -> (usize, usize, usize) {
+    let block_size = (context.min(1024) / 16 * 16).max(16);
+    let blocks_per_slot = context.div_ceil(block_size);
+    (block_size, blocks_per_slot, blocks_per_slot * block_size)
 }
 impl Model {
     pub fn load(path: impl AsRef<Path>, options: ModelOptions) -> Result<Self> {
@@ -238,6 +248,7 @@ impl Model {
             product(&[c.num_attention_heads, c.head_dim])?,
             product(&[c.num_key_value_heads, c.head_dim])?,
         );
+        let (q_dim, k_dim) = (q, k);
         ensure!(
             i32::try_from(q).is_ok() && i32::try_from(k).is_ok(),
             "projection dimension exceeds HIP ABI"
@@ -271,15 +282,17 @@ impl Model {
         let weight_bytes = specs
             .values()
             .try_fold(0usize, |s, d| sum(&[s, product(&[product(d)?, 2])?]))?;
-        let kv_elements = product(&[options.slots, options.max_context, k])?;
+        let (block_size, blocks_per_slot, padded_context) = kv_layout(options.max_context);
+        let block_num = product(&[options.slots, blocks_per_slot])?;
+        let kv_elements = product(&[options.slots, padded_context, k])?;
         let max_rows = options.chunk_size.max(options.slots);
         let scratch_bytes = product(&[
             max_rows,
             sum(&[
-                product(&[6, h])?,
-                product(&[3, q])?,
-                product(&[3, k])?,
-                product(&[3, i])?,
+                product(&[7, h])?,
+                product(&[5, q])?,
+                product(&[5, k])?,
+                product(&[4, i])?,
                 c.decodable_vocab,
             ])?,
             2,
@@ -310,6 +323,7 @@ impl Model {
         );
         let mut weights = HashMap::<String, Weight>::new();
         let mut gate_up_parts = GateUpParts::new();
+        let mut qkv_parts = QkvParts::new();
         let mut tied_head: Option<Vec<u8>> = None;
         // Fuse, upload and release completed gate/up pairs as soon as both
         // halves are seen, so at most one layer's parts stay on the host at
@@ -346,6 +360,43 @@ impl Model {
                 }
                 Ok(())
             };
+        // Same streaming fuse for q/k/v projections into one [h, q+2k] NZ weight.
+        let fuse_ready_qkv =
+            |weights: &mut HashMap<String, Weight>, parts: &mut QkvParts| -> Result<()> {
+                let ready = parts
+                    .iter()
+                    .filter(|(_, (q, k, v))| q.is_some() && k.is_some() && v.is_some())
+                    .map(|(l, _)| *l)
+                    .collect::<Vec<_>>();
+                for l in ready {
+                    let (q, k, v) = parts
+                        .remove(&l)
+                        .with_context(|| format!("missing qkv for layer {l}"))?;
+                    let q = q.with_context(|| format!("missing q for layer {l}"))?;
+                    let k = k.with_context(|| format!("missing k for layer {l}"))?;
+                    let v = v.with_context(|| format!("missing v for layer {l}"))?;
+                    ensure!(
+                        q.len() == h * q_dim * 2
+                            && k.len() == h * k_dim * 2
+                            && v.len() == h * k_dim * 2,
+                        "qkv size for layer {l}"
+                    );
+                    let mut combined = Vec::with_capacity((q_dim + 2 * k_dim) * h * 2);
+                    for row in 0..h {
+                        combined.extend_from_slice(&q[row * q_dim * 2..(row + 1) * q_dim * 2]);
+                        combined.extend_from_slice(&k[row * k_dim * 2..(row + 1) * k_dim * 2]);
+                        combined.extend_from_slice(&v[row * k_dim * 2..(row + 1) * k_dim * 2]);
+                    }
+                    drop(q);
+                    drop(k);
+                    drop(v);
+                    weights.insert(
+                        format!("model.layers.{l}.self_attn.qkv.weight"),
+                        Arc::new(device.from_bytes(&pack_nz(&combined, h, q_dim + 2 * k_dim))?),
+                    );
+                }
+                Ok(())
+            };
         for file in files {
             let handle = std::fs::File::open(&file)?;
             // Checkpoints must remain immutable for the lifetime of this mapping.
@@ -361,6 +412,30 @@ impl Model {
                         t.dtype(),
                         t.shape()
                     );
+                    let qkv_part = name.ends_with(".self_attn.q_proj.weight")
+                        || name.ends_with(".self_attn.k_proj.weight")
+                        || name.ends_with(".self_attn.v_proj.weight");
+                    if qkv_part {
+                        ensure!(!weights.contains_key(name), "duplicate tensor {name}");
+                        let raw = transpose(t.data(), shape[0], shape[1]);
+                        let layer = name
+                            .split('.')
+                            .nth(2)
+                            .and_then(|value| value.parse::<usize>().ok())
+                            .context("qkv layer index")?;
+                        let entry = qkv_parts.entry(layer).or_default();
+                        if name.ends_with("q_proj.weight") {
+                            ensure!(entry.0.is_none(), "duplicate q {name}");
+                            entry.0 = Some(raw);
+                        } else if name.ends_with("k_proj.weight") {
+                            ensure!(entry.1.is_none(), "duplicate k {name}");
+                            entry.1 = Some(raw);
+                        } else {
+                            ensure!(entry.2.is_none(), "duplicate v {name}");
+                            entry.2 = Some(raw);
+                        }
+                        continue;
+                    }
                     let gate_or_up = name.ends_with(".mlp.gate_proj.weight")
                         || name.ends_with(".mlp.up_proj.weight");
                     let data = if gate_or_up {
@@ -408,18 +483,28 @@ impl Model {
             }
             // Drain pairs completed by this shard before reading the next one.
             fuse_ready_pairs(&mut weights, &mut gate_up_parts)?;
+            fuse_ready_qkv(&mut weights, &mut qkv_parts)?;
         }
         for name in specs.keys() {
-            if name.ends_with(".mlp.gate_proj.weight") || name.ends_with(".mlp.up_proj.weight") {
+            if name.ends_with(".mlp.gate_proj.weight")
+                || name.ends_with(".mlp.up_proj.weight")
+                || name.ends_with(".self_attn.q_proj.weight")
+                || name.ends_with(".self_attn.k_proj.weight")
+                || name.ends_with(".self_attn.v_proj.weight")
+            {
                 continue;
             }
             ensure!(weights.contains_key(name), "missing tensor {name}");
         }
-        // Whatever the shards left incomplete (gate/up split across files).
+        // Whatever the shards left incomplete (split across files).
         fuse_ready_pairs(&mut weights, &mut gate_up_parts)?;
+        fuse_ready_qkv(&mut weights, &mut qkv_parts)?;
         for l in 0..c.num_hidden_layers {
             if !weights.contains_key(&format!("model.layers.{l}.mlp.gate_up.weight")) {
                 bail!("missing gate/up for layer {l}");
+            }
+            if !weights.contains_key(&format!("model.layers.{l}.self_attn.qkv.weight")) {
+                bail!("missing qkv for layer {l}");
             }
         }
         let embedding = weights.remove("model.embed_tokens.weight").unwrap();
@@ -447,9 +532,7 @@ impl Model {
             layers.push(Layer {
                 input_norm: take("input_layernorm"),
                 post_norm: take("post_attention_layernorm"),
-                q: take("self_attn.q_proj"),
-                k: take("self_attn.k_proj"),
-                v: take("self_attn.v_proj"),
+                qkv: take("self_attn.qkv"),
                 o: take("self_attn.o_proj"),
                 q_norm: take("self_attn.q_norm"),
                 k_norm: take("self_attn.k_norm"),
@@ -459,20 +542,23 @@ impl Model {
                 values: device.alloc(kv_elements)?,
             });
         }
+        let nqkv_dim = product(&[
+            c.num_attention_heads + 2 * c.num_key_value_heads,
+            c.head_dim,
+        ])?;
         let scratch = Scratch {
             ids: device.alloc(max_rows)?,
-            slots: device.alloc(max_rows)?,
-            positions: device.alloc(max_rows)?,
             selection: device.alloc(max_rows)?,
             hidden: device.alloc(max_rows * h)?,
             norm: device.alloc(max_rows * h)?,
             residual: device.alloc(max_rows * h)?,
             projected: device.alloc(max_rows * h)?,
-            q: device.alloc(max_rows * q)?,
+            qkv: device.alloc(max_rows * nqkv_dim)?,
             qn: device.alloc(max_rows * q)?,
-            k: device.alloc(max_rows * k)?,
-            kn: device.alloc(max_rows * k)?,
-            v: device.alloc(max_rows * k)?,
+            cos_sin_rows: device.alloc(max_rows * 2 * c.head_dim)?,
+            rope_idx: device.alloc(max_rows * 2)?,
+            kv_index: device.alloc(max_rows)?,
+            block_table: device.alloc(max_rows * blocks_per_slot)?,
             attn: device.alloc(max_rows * q)?,
             gate_up: device.alloc(max_rows * 2 * i)?,
             activation: device.alloc(max_rows * i)?,
@@ -480,7 +566,7 @@ impl Model {
             logits: device.alloc(max_rows * c.decodable_vocab)?,
             predictions: device.alloc(max_rows)?,
         };
-        let (cos, sin) = rotary_tables(&device, options.max_context, c.head_dim, c.rope_theta)?;
+        let rope_cache = rope_cache_table(&device, options.max_context, c.head_dim, c.rope_theta)?;
         // PFA V3 sparse_mode=3 requires the fixed compressed [2048, 2048]
         // causal mask: any other side fails ACLNN mask validation with
         // 561103 (validated in aclnn-smoke: [4096, 4096] is rejected even for
@@ -503,13 +589,16 @@ impl Model {
             embedding,
             head,
             final_norm,
-            cos: Arc::new(cos),
-            sin: Arc::new(sin),
+            rope_cache: Arc::new(rope_cache),
             mask,
             scratch,
             lengths: vec![0; options.slots],
             last_output_rows: 0,
             poisoned: false,
+            block_size,
+            blocks_per_slot,
+            padded_context,
+            block_num,
         })
     }
     pub fn options(&self) -> ModelOptions {
@@ -536,71 +625,33 @@ impl Model {
     }
     /// Append a ragged batch; every slot's positions must extend its current prefix.
     /// `outputs` selects rows whose next-token logits the caller needs.
-    pub fn forward(&mut self, input: &[TokenInput], outputs: &[usize]) -> Result<Vec<u32>> {
-        ensure!(
-            !self.poisoned,
-            "model has a failed GPU step; reload it before reuse"
-        );
-        let rows = input.len();
-        ensure!(
-            rows > 0 && rows <= self.options.chunk_size.max(self.options.slots),
-            "forward exceeds row capacity"
-        );
-        ensure!(
-            !outputs.is_empty() && outputs.len() <= rows && outputs.iter().all(|&r| r < rows),
-            "invalid output row selection"
-        );
-        let mut next = self.lengths.clone();
-        for t in input {
-            ensure!(
-                t.slot < self.options.slots
-                    && t.position < self.options.max_context
-                    && (t.token as usize) < self.config.vocab_size,
-                "token/slot/position out of bounds"
-            );
-            ensure!(
-                t.position == next[t.slot],
-                "noncontiguous KV append for slot {}: got {}, expected {}",
-                t.slot,
-                t.position,
-                next[t.slot]
-            );
-            next[t.slot] += 1;
-        }
-        // Any subsequent error may leave partially written KV. Validation errors
-        // above are recoverable; GPU execution errors require a fresh model.
-        self.poisoned = true;
-        self.last_output_rows = 0;
+    #[allow(clippy::too_many_arguments)]
+    fn run_layers(
+        &mut self,
+        rows: usize,
+        outputs_len: usize,
+        host_slots: &[i32],
+        host_positions: &[i32],
+        temps: &mut Vec<usize>,
+    ) -> Result<()> {
         let s = &mut self.scratch;
         let c = &self.config;
         let d = &self.device;
-        let cos = Arc::clone(&self.cos);
-        let sin = Arc::clone(&self.sin);
+        let rope_table = Arc::clone(&self.rope_cache);
         let mask = &self.mask;
-        s.ids
-            .write(&input.iter().map(|t| t.token).collect::<Vec<_>>())?;
-        s.slots
-            .write(&input.iter().map(|t| t.slot as i32).collect::<Vec<_>>())?;
-        s.positions
-            .write(&input.iter().map(|t| t.position as i32).collect::<Vec<_>>())?;
-        s.selection
-            .write(&outputs.iter().map(|&r| r as u32).collect::<Vec<_>>())?;
-        let host_slots = input.iter().map(|t| t.slot as i32).collect::<Vec<_>>();
-        let host_positions = input.iter().map(|t| t.position as i32).collect::<Vec<_>>();
-        let (h, i, q, k) = (
+        let (h, i, q) = (
             c.hidden_size,
             c.intermediate_size,
-            c.num_attention_heads * c.head_dim,
-            c.num_key_value_heads * c.head_dim,
+            product(&[c.num_attention_heads, c.head_dim])?,
         );
-        let shape = AttentionShape {
-            rows,
-            heads: c.num_attention_heads,
-            kv_heads: c.num_key_value_heads,
-            dim: c.head_dim,
-            context: self.options.max_context,
-            capacity: self.options.slots,
-        };
+        let nq = c.num_attention_heads;
+        let nk = c.num_key_value_heads;
+        let dim = c.head_dim;
+        let nqkv_dim = (nq + 2 * nk) * dim;
+        let context = self.options.max_context;
+        let block_size = self.block_size;
+        let blocks_per_slot = self.blocks_per_slot;
+        let block_num = self.block_num;
         ops::embedding(
             d,
             &self.embedding,
@@ -638,61 +689,109 @@ impl Model {
                         c.rms_norm_eps,
                     )?;
                 }
-                ops::gemm_nz(d, &layer.q, &s.norm, &mut s.q, rows, q, h)?;
-                ops::gemm_nz(d, &layer.k, &s.norm, &mut s.k, rows, k, h)?;
-                ops::gemm_nz(d, &layer.v, &s.norm, &mut s.v, rows, k, h)?;
-                ops::norm(
+                ops::gemm_nz(d, &layer.qkv, &s.norm, &mut s.qkv, rows, nqkv_dim, h)?;
+                // Gather per-row cos/sin (cos rows then sin rows) from the
+                // combined rotary table.
+                ops::embedding(
                     d,
-                    &s.q,
+                    &rope_table,
+                    &s.rope_idx,
+                    &mut s.cos_sin_rows,
+                    2 * rows,
+                    dim,
+                    2 * context,
+                )?;
+                ops::qkv_rms_norm_rope_cache(
+                    d,
+                    &s.qkv,
                     &layer.q_norm,
-                    &mut s.qn,
-                    rows * c.num_attention_heads,
-                    c.head_dim,
-                    c.rms_norm_eps,
-                )?;
-                ops::norm(
-                    d,
-                    &s.k,
                     &layer.k_norm,
-                    &mut s.kn,
-                    rows * c.num_key_value_heads,
-                    c.head_dim,
-                    c.rms_norm_eps,
-                )?;
-                ops::rope(
-                    d,
+                    &s.cos_sin_rows,
+                    &s.kv_index,
                     &mut s.qn,
-                    &mut s.kn,
-                    &s.positions,
-                    &cos,
-                    &sin,
-                    rows,
-                    c.num_attention_heads,
-                    c.num_key_value_heads,
-                    c.head_dim,
-                    self.options.max_context,
-                )?;
-                ops::cache(
-                    d,
-                    &s.kn,
-                    &s.v,
                     &mut layer.keys,
                     &mut layer.values,
-                    &host_slots,
-                    &s.positions,
-                    shape,
+                    rows,
+                    nq,
+                    nk,
+                    dim,
+                    c.rms_norm_eps,
+                    block_size,
+                    block_num,
                 )?;
-                ops::attention_grouped(
-                    d,
-                    &s.qn,
-                    &layer.keys,
-                    &layer.values,
-                    &mut s.attn,
-                    &host_slots,
-                    &host_positions,
-                    shape,
-                    mask,
-                )?;
+                // Attention: contiguous single-token runs batch into one
+                // decode FIA call; longer same-slot runs are prefill calls.
+                let mut r = 0usize;
+                while r < rows {
+                    let mut e = r + 1;
+                    while e < rows
+                        && host_slots[e] == host_slots[r]
+                        && host_positions[e] == host_positions[e - 1] + 1
+                    {
+                        e += 1;
+                    }
+                    if e - r > 1 {
+                        let seq_kv = i64::from(host_positions[e - 1]) + 1;
+                        ops::attention_fia_prefill(
+                            d,
+                            &s.qn,
+                            &layer.keys,
+                            &layer.values,
+                            &mut s.attn,
+                            &s.block_table,
+                            mask,
+                            r,
+                            e - r,
+                            seq_kv,
+                            rows,
+                            nq,
+                            nk,
+                            dim,
+                            block_size,
+                            blocks_per_slot,
+                            block_num,
+                            temps,
+                        )?;
+                        r = e;
+                    } else {
+                        let start = r;
+                        let mut batch = 0usize;
+                        let mut seqs = Vec::new();
+                        while r < rows {
+                            if r + 1 < rows
+                                && host_slots[r + 1] == host_slots[r]
+                                && host_positions[r + 1] == host_positions[r] + 1
+                            {
+                                break;
+                            }
+                            batch += 1;
+                            seqs.push(i64::from(host_positions[r]) + 1);
+                            r += 1;
+                            if r >= rows {
+                                break;
+                            }
+                        }
+                        ops::attention_fia_decode(
+                            d,
+                            &s.qn,
+                            &layer.keys,
+                            &layer.values,
+                            &mut s.attn,
+                            &s.block_table,
+                            start,
+                            batch,
+                            &seqs,
+                            rows,
+                            nq,
+                            nk,
+                            dim,
+                            block_size,
+                            blocks_per_slot,
+                            block_num,
+                            temps,
+                        )?;
+                    }
+                }
                 ops::gemm_nz(d, &layer.o, &s.attn, &mut s.projected, rows, h, q)?;
                 ops::add_norm(
                     d,
@@ -731,7 +830,7 @@ impl Model {
             &s.norm,
             &s.selection,
             &mut s.selected,
-            outputs.len(),
+            outputs_len,
             h,
             rows,
         )?;
@@ -740,7 +839,7 @@ impl Model {
             &self.head,
             &s.selected,
             &mut s.logits,
-            outputs.len(),
+            outputs_len,
             c.decodable_vocab,
             h,
         )?;
@@ -748,12 +847,101 @@ impl Model {
             d,
             &s.logits,
             &mut s.predictions,
-            outputs.len(),
+            outputs_len,
             c.decodable_vocab,
         )?;
+        Ok(())
+    }
+
+    pub fn forward(&mut self, input: &[TokenInput], outputs: &[usize]) -> Result<Vec<u32>> {
+        ensure!(
+            !self.poisoned,
+            "model has a failed GPU step; reload it before reuse"
+        );
+        let rows = input.len();
+        ensure!(
+            rows > 0 && rows <= self.options.chunk_size.max(self.options.slots),
+            "forward exceeds row capacity"
+        );
+        ensure!(
+            !outputs.is_empty() && outputs.len() <= rows && outputs.iter().all(|&r| r < rows),
+            "invalid output row selection"
+        );
+        let mut next = self.lengths.clone();
+        for t in input {
+            ensure!(
+                t.slot < self.options.slots
+                    && t.position < self.options.max_context
+                    && (t.token as usize) < self.config.vocab_size,
+                "token/slot/position out of bounds"
+            );
+            ensure!(
+                t.position == next[t.slot],
+                "noncontiguous KV append for slot {}: got {}, expected {}",
+                t.slot,
+                t.position,
+                next[t.slot]
+            );
+            next[t.slot] += 1;
+        }
+        // Any subsequent error may leave partially written KV. Validation errors
+        // above are recoverable; GPU execution errors require a fresh model.
+        self.poisoned = true;
+        self.last_output_rows = 0;
+        let context = self.options.max_context;
+        let padded_context = self.padded_context;
+        let blocks_per_slot = self.blocks_per_slot;
+        {
+            let s = &mut self.scratch;
+            s.ids
+                .write(&input.iter().map(|t| t.token).collect::<Vec<_>>())?;
+            s.selection
+                .write(&outputs.iter().map(|&r| r as u32).collect::<Vec<_>>())?;
+            let mut ridx = Vec::with_capacity(2 * rows);
+            for t in input {
+                ridx.push(t.position as u32);
+            }
+            for t in input {
+                ridx.push((context + t.position) as u32);
+            }
+            s.rope_idx.write(&ridx)?;
+            let kids = input
+                .iter()
+                .map(|t| t.slot as i64 * padded_context as i64 + t.position as i64)
+                .collect::<Vec<_>>();
+            s.kv_index.write(&kids)?;
+            let mut bt = Vec::with_capacity(rows * blocks_per_slot);
+            for t in input {
+                for k in 0..blocks_per_slot {
+                    bt.push((t.slot * blocks_per_slot + k) as i32);
+                }
+            }
+            s.block_table.write(&bt)?;
+        }
+        let host_slots = input.iter().map(|t| t.slot as i32).collect::<Vec<_>>();
+        let host_positions = input.iter().map(|t| t.position as i32).collect::<Vec<_>>();
+        let mut temps: Vec<usize> = Vec::new();
+        let result = self.run_layers(
+            rows,
+            outputs.len(),
+            &host_slots,
+            &host_positions,
+            &mut temps,
+        );
+        if let Err(err) = result {
+            for t in temps {
+                crate::device::destroy_int_array(t);
+            }
+            return Err(err);
+        }
         // One synchronization per forward; individual ops no longer sync.
-        d.flush_deferred()?;
-        let ids = s.predictions.read(outputs.len())?;
+        let flushed = self.device.flush_deferred();
+        let ids = self.scratch.predictions.read(outputs.len());
+        for t in temps {
+            crate::device::destroy_int_array(t);
+        }
+        flushed?;
+        let ids = ids?;
         self.lengths = next;
         self.last_output_rows = outputs.len();
         self.poisoned = false;

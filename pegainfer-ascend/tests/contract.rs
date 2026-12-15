@@ -501,61 +501,68 @@ fn rope_matches_reference_for_positions() -> Result<()> {
     let device = Device::new(0)?;
     let (rows, q_heads, kv_heads, dim, context) = (2usize, 2usize, 1usize, 128usize, 8usize);
     let theta = 1e6f32;
-    let mut cos = vec![bf16::ZERO; context * dim];
-    let mut sin = vec![bf16::ZERO; context * dim];
+    // RopeWithSinCosCache rows are [cos(dim/2) | sin(dim/2)].
+    let mut table = vec![bf16::ZERO; context * dim];
     for pos in 0..context {
         for d in 0..dim / 2 {
             let freq = 1.0 / (theta as f64).powf((2 * d) as f64 / dim as f64);
             let a = pos as f64 * freq;
-            let c = bf16::from_f32(a.cos() as f32);
-            let s = bf16::from_f32(a.sin() as f32);
-            cos[pos * dim + d] = c;
-            cos[pos * dim + d + dim / 2] = c;
-            sin[pos * dim + d] = s;
-            sin[pos * dim + d + dim / 2] = s;
+            table[pos * dim + d] = bf16::from_f32(a.cos() as f32);
+            table[pos * dim + dim / 2 + d] = bf16::from_f32(a.sin() as f32);
         }
     }
-    let cosr: Vec<f32> = cos.iter().map(|x| x.to_f32()).collect();
-    let sinr: Vec<f32> = sin.iter().map(|x| x.to_f32()).collect();
+    let table_r: Vec<f32> = table.iter().map(|x| x.to_f32()).collect();
     let q = fill(rows * q_heads * dim, 111);
     let k = fill(rows * kv_heads * dim, 112);
-    let mut dq = device.from_slice(&q)?;
-    let mut dk = device.from_slice(&k)?;
-    let positions = device.from_slice(&[0i32, 1i32])?;
-    let dc = device.from_slice(&cos)?;
-    let ds = device.from_slice(&sin)?;
+    let dq = device.from_slice(&q)?;
+    let dk = device.from_slice(&k)?;
+    let mut qo_buf = device.alloc::<bf16>(rows * q_heads * dim)?;
+    let mut ko_buf = device.alloc::<bf16>(rows * kv_heads * dim)?;
+    let positions = device.from_slice(&[0i64, 1i64])?;
+    let dt = device.from_slice(&table)?;
     ops::rope(
-        &device, &mut dq, &mut dk, &positions, &dc, &ds, rows, q_heads, kv_heads, dim, context,
+        &device,
+        &dq,
+        &dk,
+        &mut qo_buf,
+        &mut ko_buf,
+        &positions,
+        &dt,
+        rows,
+        q_heads,
+        kv_heads,
+        dim,
+        context,
     )?;
-    let qo = dq.read(rows * q_heads * dim)?;
-    let ko = dk.read(rows * kv_heads * dim)?;
+    let qo = qo_buf.read(rows * q_heads * dim)?;
+    let ko = ko_buf.read(rows * kv_heads * dim)?;
+    let rot_ref = |data: &[bf16], pos: usize, h: usize, heads: usize, d: usize| -> f32 {
+        let base = (pos * heads + h) * dim;
+        let half = dim / 2;
+        let j = d % half;
+        let x1 = data[base + j].to_f32();
+        let x2 = data[base + half + j].to_f32();
+        let c = table_r[pos * dim + j];
+        let s = table_r[pos * dim + half + j];
+        if d < half {
+            x1 * c - x2 * s
+        } else {
+            x2 * c + x1 * s
+        }
+    };
     let mut worst = 0.0f32;
     let mut row_worst = vec![0.0f32; rows];
     for pos in 0..rows {
         for h in 0..q_heads {
             for d in 0..dim {
-                let x = q[(pos * q_heads + h) * dim + d].to_f32();
-                let rot = if d < dim / 2 {
-                    -q[(pos * q_heads + h) * dim + d + dim / 2].to_f32()
-                } else {
-                    q[(pos * q_heads + h) * dim + d - dim / 2].to_f32()
-                };
-                let want = x * cosr[pos * dim + d] + rot * sinr[pos * dim + d];
+                let want = rot_ref(&q, pos, h, q_heads, d);
                 let e = (qo[(pos * q_heads + h) * dim + d].to_f32() - want).abs();
                 worst = worst.max(e);
                 row_worst[pos] = row_worst[pos].max(e);
             }
         }
-    }
-    for pos in 0..rows {
         for d in 0..dim {
-            let x = k[pos * kv_heads * dim + d].to_f32();
-            let rot = if d < dim / 2 {
-                -k[pos * kv_heads * dim + d + dim / 2].to_f32()
-            } else {
-                k[pos * kv_heads * dim + d - dim / 2].to_f32()
-            };
-            let want = x * cosr[pos * dim + d] + rot * sinr[pos * dim + d];
+            let want = rot_ref(&k, pos, 0, kv_heads, d);
             worst = worst.max((ko[pos * kv_heads * dim + d].to_f32() - want).abs());
         }
     }

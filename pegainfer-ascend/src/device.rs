@@ -80,6 +80,9 @@ struct Inner {
     /// IFA takes a host `aclIntArray`; one is cached per sequence length and
     /// freed in `Drop`.
     int_arrays: Mutex<HashMap<i64, usize>>,
+    /// Multi-value `aclIntArray`s cached by their full contents (constant
+    /// attributes like headNums and per-row-count shapes). Freed in `Drop`.
+    int_arrays_vec: Mutex<HashMap<Vec<i64>, usize>>,
 }
 // All access is serialized by `lock`; the raw handles are only touched under it.
 unsafe impl Send for Inner {}
@@ -118,6 +121,12 @@ impl Drop for Inner {
             descs.clear();
         }
         if let Ok(arrays) = self.int_arrays.get_mut() {
+            for &array in arrays.values() {
+                let _ = sys::aclDestroyIntArray(array as *const sys::aclIntArray);
+            }
+            arrays.clear();
+        }
+        if let Ok(arrays) = self.int_arrays_vec.get_mut() {
             for &array in arrays.values() {
                 let _ = sys::aclDestroyIntArray(array as *const sys::aclIntArray);
             }
@@ -405,6 +414,7 @@ impl Device {
                 deferred: Mutex::new(Vec::new()),
                 descs: Mutex::new(HashMap::new()),
                 int_arrays: Mutex::new(HashMap::new()),
+                int_arrays_vec: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -629,11 +639,41 @@ impl Device {
         Ok(ptr)
     }
 
+    /// Cache a multi-value `aclIntArray` keyed by its full contents (bounded
+    /// by the distinct value vectors: constant attributes and per-row-count
+    /// shapes).
+    pub(crate) fn int_array_values(&self, values: &[i64]) -> Result<usize> {
+        let mut cache = self
+            .inner
+            .int_arrays_vec
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Ascend int-array cache poisoned"))?;
+        if let Some(&ptr) = cache.get(values) {
+            return Ok(ptr);
+        }
+        let ptr = { sys::aclCreateIntArray(values.as_ptr(), values.len()) } as usize;
+        ensure!(ptr != 0, "aclCreateIntArray returned null");
+        cache.insert(values.to_vec(), ptr);
+        Ok(ptr)
+    }
+
     pub(crate) fn keep_tensors(&self, tensors: Vec<OwnedTensor>) {
         if let Ok(mut keep) = self.inner.keepalive.lock() {
             keep.extend(tensors);
         }
     }
+}
+
+/// Allocate a one-shot `aclIntArray`; the caller destroys it once the stream
+/// has synchronized (the values are baked into the launched task).
+pub(crate) fn int_array_temp(values: &[i64]) -> Result<usize> {
+    let ptr = { sys::aclCreateIntArray(values.as_ptr(), values.len()) } as usize;
+    ensure!(ptr != 0, "aclCreateIntArray returned null");
+    Ok(ptr)
+}
+
+pub(crate) fn destroy_int_array(ptr: usize) {
+    let _ = sys::aclDestroyIntArray(ptr as *const sys::aclIntArray);
 }
 
 /// Plain numeric types for which every bit pattern is valid and zero is valid.
@@ -642,6 +682,7 @@ impl Device {
 pub unsafe trait DeviceRepr: Copy + Default + Send + Sync + 'static {}
 unsafe impl DeviceRepr for u32 {}
 unsafe impl DeviceRepr for i32 {}
+unsafe impl DeviceRepr for i64 {}
 unsafe impl DeviceRepr for f32 {}
 unsafe impl DeviceRepr for i8 {}
 unsafe impl DeviceRepr for half::bf16 {}
