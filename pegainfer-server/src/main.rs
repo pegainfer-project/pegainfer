@@ -320,7 +320,7 @@ async fn main() -> anyhow::Result<()> {
         pegainfer_frontend::vllm::cancel_token_on_signal(&shutdown);
         #[cfg(all(unix, feature = "ascend"))]
         install_ascend_signal_shutdown(shutdown.clone());
-        pegainfer_frontend::vllm::serve_model_with_lora_routes(
+        Box::pin(pegainfer_frontend::vllm::serve_model_with_lora_routes(
             engine,
             model_path.to_string_lossy().into_owned(),
             served_model_name.into_iter().collect(),
@@ -329,7 +329,7 @@ async fn main() -> anyhow::Result<()> {
             port,
             max_model_len,
             shutdown,
-        )
+        ))
         .await
     } else {
         let shutdown = tokio_util::sync::CancellationToken::new();
