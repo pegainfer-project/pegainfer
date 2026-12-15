@@ -120,7 +120,7 @@ impl Tensors {
     /// Move the descriptors out so they can be dropped after the stream is
     /// synchronized, instead of destroying them immediately after enqueue.
     fn release(mut self) -> Vec<OwnedTensor> {
-        self.tensors.drain(..).collect()
+        std::mem::take(&mut self.tensors)
     }
 }
 
@@ -216,8 +216,8 @@ pub fn embedding(
                     tw.as_ptr(),
                     ti.as_ptr(),
                     to.as_ptr(),
-                    &mut ws,
-                    &mut ex,
+                    &raw mut ws,
+                    &raw mut ex,
                 ))?;
                 crate::device::check(sys::aclSetAclOpExecutorRepeatable(ex))?;
                 // The repeatable executor keeps references to these
@@ -341,8 +341,8 @@ pub fn gemm_nz(
                 tw.as_ptr(),
                 to.as_ptr(),
                 0,
-                &mut ws,
-                &mut ex,
+                &raw mut ws,
+                &raw mut ex,
             ))?;
             crate::device::check(sys::aclSetAclOpExecutorRepeatable(ex))?;
             // The repeatable executor keeps references to these descriptors;
@@ -410,8 +410,8 @@ pub fn norm(
                     f64::from(eps),
                     ty.as_ptr(),
                     tr.as_ptr(),
-                    &mut ws,
-                    &mut ex,
+                    &raw mut ws,
+                    &raw mut ex,
                 ))?;
                 crate::device::check(sys::aclSetAclOpExecutorRepeatable(ex))?;
                 d.keep_tensors(vec![tx, tw, ty, tr]);
@@ -1249,8 +1249,8 @@ pub fn top1(
                     1,
                     false,
                     to.as_ptr(),
-                    &mut ws,
-                    &mut ex,
+                    &raw mut ws,
+                    &raw mut ex,
                 ))?;
                 crate::device::check(sys::aclSetAclOpExecutorRepeatable(ex))?;
                 d.keep_tensors(vec![tx, to]);
