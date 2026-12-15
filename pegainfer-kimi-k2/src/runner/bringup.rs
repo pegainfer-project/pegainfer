@@ -68,6 +68,7 @@ const KIMI_TP8_ARENA_HEADROOM_BYTES: usize = 5 * (1 << 30) / 2;
 const KIMI_DP8_ARENA_HEADROOM_BYTES: usize = 12 * (1 << 30) / 10;
 const KIMI_KV_POOL_PAGES_ENV: &str = "PEGAINFER_KIMI_KV_POOL_PAGES";
 const KIMI_VRAM_RESERVE_MIB_ENV: &str = "PEGAINFER_KIMI_VRAM_RESERVE_MIB";
+const KIMI_MAX_PROMPT_TOKENS_ENV: &str = "PEGAINFER_KIMI_MAX_PROMPT_TOKENS";
 
 /// Bytes one physical MLA page costs on a rank: 61 layers × 16 tokens ×
 /// (512 ckv + 64 kpe) bf16.
@@ -111,22 +112,56 @@ fn kimi_vram_reserve_bytes_override() -> Result<Option<usize>> {
     })
 }
 
+fn parse_dp_max_prompt_tokens(raw: &str) -> Result<usize> {
+    let trimmed = raw.trim();
+    let limit = trimmed.parse::<usize>().with_context(|| {
+        format!(
+            "environment variable {KIMI_MAX_PROMPT_TOKENS_ENV}={raw:?} must be an integer in 1..={KIMI_MAX_REQUEST_TOKENS}"
+        )
+    })?;
+    ensure!(
+        (1..=KIMI_MAX_REQUEST_TOKENS).contains(&limit),
+        "environment variable {KIMI_MAX_PROMPT_TOKENS_ENV}={limit} must be in 1..={KIMI_MAX_REQUEST_TOKENS}"
+    );
+    Ok(limit)
+}
+
+fn kimi_dp_max_prompt_tokens_override() -> Result<Option<usize>> {
+    let Some(value) = std::env::var_os(KIMI_MAX_PROMPT_TOKENS_ENV) else {
+        return Ok(None);
+    };
+    let value = value.to_string_lossy();
+    if value.trim().is_empty() {
+        return Ok(None);
+    }
+    parse_dp_max_prompt_tokens(&value).map(Some)
+}
+
 /// Worst-case transient prefill peak, mirroring `prefill_buffers.rs` and
 /// `moe_deepep.rs` buffer by buffer. TP8 runs an 8192-token NCCL MoE prefill;
-/// DP8 chunks prompts into <= 2048-token DeepEP steps across a context up to
-/// `KIMI_MAX_REQUEST_TOKENS` (8192). Because per-token `seq_len` scratch
-/// (~197 KiB) dominates `cached_tokens` gather/decompress scratch (~34 KiB),
-/// the worst-case vertex over `seq_len <= 2048, cached + seq <= 8192` is
-/// `(seq_len = 2048, cached_tokens = 6144, kv_len = 8192)`.
-fn kimi_prefill_peak_bytes(dims: &KimiLocalDims, is_deepep: bool) -> Result<usize> {
+/// DP8 defaults to a 2048-token DeepEP prefill with a conservative 2048-token
+/// cached-prefix allowance, and when `PEGAINFER_KIMI_MAX_PROMPT_TOKENS` raises
+/// the prompt ceiling up to `KIMI_MAX_REQUEST_TOKENS` (8192), chunks prompts
+/// into <= 2048-token DeepEP steps whose final chunk attends over up to
+/// `kv_len = dp_max_prompt_tokens` with `dp_max_prompt_tokens - 2048` cached
+/// tokens.
+fn kimi_prefill_peak_bytes(
+    dims: &KimiLocalDims,
+    is_deepep: bool,
+    dp_max_prompt_tokens: usize,
+) -> Result<usize> {
     let bf16 = std::mem::size_of::<half::bf16>();
     let f32_bytes = std::mem::size_of::<f32>();
     let hidden = KIMI_K2_HIDDEN;
     let (seq_len, kv_len, cached_tokens, block_size) = if is_deepep {
+        let kv_len = dp_max_prompt_tokens.max(DEEPEP_MAX_DISPATCH_TOKENS);
+        let cached_tokens = kv_len
+            .saturating_sub(DEEPEP_MAX_DISPATCH_TOKENS)
+            .max(DEEPEP_MAX_DISPATCH_TOKENS);
         (
             DEEPEP_MAX_DISPATCH_TOKENS,
-            KIMI_MAX_REQUEST_TOKENS,
-            KIMI_MAX_REQUEST_TOKENS - DEEPEP_MAX_DISPATCH_TOKENS,
+            kv_len,
+            cached_tokens,
             DEEPEP_MARLIN_BLOCK,
         )
     } else {
@@ -196,8 +231,9 @@ fn kimi_prefill_peak_bytes(dims: &KimiLocalDims, is_deepep: bool) -> Result<usiz
 pub(crate) fn kimi_default_vram_reserve_bytes(
     local_dims: &KimiLocalDims,
     is_deepep: bool,
+    dp_max_prompt_tokens: usize,
 ) -> Result<usize> {
-    let prefill = kimi_prefill_peak_bytes(local_dims, is_deepep)?;
+    let prefill = kimi_prefill_peak_bytes(local_dims, is_deepep, dp_max_prompt_tokens)?;
     let headroom = if is_deepep {
         KIMI_DP8_ARENA_HEADROOM_BYTES
     } else {
@@ -257,9 +293,22 @@ pub(crate) fn start_engine(model_path: &Path, options: &EngineLoadOptions) -> Re
         options.device_ordinals
     );
 
+    let dp_max_prompt_override = kimi_dp_max_prompt_tokens_override()?;
     match (parallel.tp_world(), parallel.dp_world()) {
-        (8, 1) => start_engine_tp8_dp1(model_path, options, parallel),
-        (1, 8) => start_engine_tp1_dp8(model_path, options, parallel),
+        (8, 1) => {
+            ensure!(
+                dp_max_prompt_override.is_none(),
+                "{KIMI_MAX_PROMPT_TOKENS_ENV} is a TP1/DP8 launch option; \
+                 TP8/DP1 always serves prompts up to {KIMI_MAX_REQUEST_TOKENS} tokens"
+            );
+            start_engine_tp8_dp1(model_path, options, parallel)
+        }
+        (1, 8) => start_engine_tp1_dp8(
+            model_path,
+            options,
+            parallel,
+            dp_max_prompt_override.unwrap_or(DEEPEP_MAX_DISPATCH_TOKENS),
+        ),
         _ => bail!(
             "Kimi-K2 TP{}/DP{} not yet supported (v1: TP8DP1 or TP1DP8)",
             parallel.tp_world(),
@@ -367,8 +416,9 @@ fn start_engine_tp1_dp8(
     model_path: &Path,
     options: &EngineLoadOptions,
     parallel: ParallelConfig,
+    max_prompt_tokens: usize,
 ) -> Result<Engine> {
-    info!("starting TP1/DP8 engine");
+    info!("starting TP1/DP8 engine (max_prompt_tokens={max_prompt_tokens})");
     ensure!(
         options.ep_backend == EpBackend::DeepEp,
         "Kimi-K2 TP1/DP8 requires --ep-backend=deepep"
@@ -382,7 +432,7 @@ fn start_engine_tp1_dp8(
     )?;
     let stop_token_ids = pegainfer_frontend::eos::eos_token_ids(model_path, KIMI_K2_VOCAB)?;
     info!("stop tokens: {stop_token_ids:?}");
-    let (executors, kv_pool_pages) = build_tp1_dp8_executors(&config)?;
+    let (executors, kv_pool_pages) = build_tp1_dp8_executors(&config, max_prompt_tokens)?;
     let pools = (0..dp_world)
         .map(|_| BlockPool::new(KIMI_KV_PAGE_SIZE, kv_pool_pages))
         .collect::<Result<Vec<_>>>()?;
@@ -395,6 +445,7 @@ fn start_engine_tp1_dp8(
         options.seed,
         pools,
         DpLoadBalancer::new(dp_world),
+        max_prompt_tokens,
     );
 
     info!("TP1 DP{dp_world} coordinated engine started");
@@ -421,7 +472,8 @@ fn build_tp8_dp1_executor(
     let weight_reports =
         maybe_load_rank_weights(&config.model_path, &config.rank_sliced_load_plans, &workers)?;
     init_tp_nccl(&workers)?;
-    let kv_pool_pages = allocate_measured_kv_pool(&workers, &config.local_dims, false)?;
+    let kv_pool_pages =
+        allocate_measured_kv_pool(&workers, &config.local_dims, false, KIMI_MAX_REQUEST_TOKENS)?;
     let executor: Box<dyn ForwardExecutor + Send> = Box::new(Tp8Dp1ForwardExecutor {
         workers,
         weight_reports,
@@ -435,6 +487,7 @@ fn build_tp8_dp1_executor(
 
 fn build_tp1_dp8_executors(
     config: &KimiK2RunnerConfig,
+    max_prompt_tokens: usize,
 ) -> Result<(Vec<Box<dyn ForwardExecutor + Send>>, usize)> {
     let started = Instant::now();
     info!("start build TP1/DP8 executors");
@@ -442,21 +495,22 @@ fn build_tp1_dp8_executors(
     let weight_reports =
         maybe_load_rank_weights(&config.model_path, &config.rank_sliced_load_plans, &workers)?;
     install_deepep_backends(&workers)?;
-    let kv_pool_pages = match allocate_measured_kv_pool(&workers, &config.local_dims, true) {
-        Ok(pages) => pages,
-        Err(err) => {
-            // DeepEP's `ctx_destroy` runs an 8-rank collective NVLink barrier.
-            // Signal every rank before joining so dropping `workers` doesn't
-            // stall rank 0 waiting on peers that have not seen `Shutdown`.
-            for worker in &workers {
-                worker.send_shutdown();
+    let kv_pool_pages =
+        match allocate_measured_kv_pool(&workers, &config.local_dims, true, max_prompt_tokens) {
+            Ok(pages) => pages,
+            Err(err) => {
+                // DeepEP's `ctx_destroy` runs an 8-rank collective NVLink barrier.
+                // Signal every rank before joining so dropping `workers` doesn't
+                // stall rank 0 waiting on peers that have not seen `Shutdown`.
+                for worker in &workers {
+                    worker.send_shutdown();
+                }
+                for worker in &mut workers {
+                    let _ = worker.join_shutdown();
+                }
+                return Err(err);
             }
-            for worker in &mut workers {
-                let _ = worker.join_shutdown();
-            }
-            return Err(err);
-        }
-    };
+        };
 
     let mut executors: Vec<Box<dyn ForwardExecutor + Send>> =
         Vec::with_capacity(config.parallel.dp_world());
@@ -477,6 +531,7 @@ fn allocate_measured_kv_pool(
     workers: &[KimiRankWorker],
     local_dims: &KimiLocalDims,
     is_deepep: bool,
+    dp_max_prompt_tokens: usize,
 ) -> Result<usize> {
     let started = Instant::now();
     let receivers = workers
@@ -498,9 +553,14 @@ fn allocate_measured_kv_pool(
     let override_pages = kimi_kv_pool_pages_override()?;
     let reserve_bytes = match kimi_vram_reserve_bytes_override()? {
         Some(bytes) => bytes,
-        None => kimi_default_vram_reserve_bytes(local_dims, is_deepep)?,
+        None => kimi_default_vram_reserve_bytes(local_dims, is_deepep, dp_max_prompt_tokens)?,
     };
-    let floor_pages = kimi_min_kv_pool_pages(KIMI_MAX_REQUEST_TOKENS);
+    let floor_tokens = if is_deepep {
+        dp_max_prompt_tokens
+    } else {
+        KIMI_MAX_REQUEST_TOKENS
+    };
+    let floor_pages = kimi_min_kv_pool_pages(floor_tokens);
     let kv_pool_pages =
         kimi_measured_kv_pool_pages(min_free_bytes, reserve_bytes, floor_pages, override_pages)?;
     let bytes_per_page = kimi_kv_bytes_per_page();
@@ -725,10 +785,20 @@ mod tests {
         }
     }
 
-    fn accepts_prompt(pages: usize, prompt_tokens: usize) -> bool {
+    fn accepts_prompt(
+        pages: usize,
+        prompt_tokens: usize,
+        max_prompt_tokens: Option<usize>,
+    ) -> bool {
         let pool = BlockPool::new(KIMI_KV_PAGE_SIZE, pages).expect("block pool");
         let req = request(vec![0u32; prompt_tokens], 1);
-        validate_kv_capacity(&req, pool.block_size(), pool.max_request_blocks()).is_ok()
+        validate_kv_capacity(
+            &req,
+            pool.block_size(),
+            pool.max_request_blocks(),
+            max_prompt_tokens,
+        )
+        .is_ok()
     }
 
     #[test]
@@ -737,10 +807,47 @@ mod tests {
     }
 
     #[test]
-    fn min_kv_pool_pages_covers_the_request_ceiling() {
+    fn min_kv_pool_pages_covers_the_tp8_request_ceiling() {
         assert_eq!(kimi_min_kv_pool_pages(KIMI_MAX_REQUEST_TOKENS), 514);
-        assert!(accepts_prompt(514, KIMI_MAX_REQUEST_TOKENS));
-        assert!(!accepts_prompt(513, KIMI_MAX_REQUEST_TOKENS));
+        assert!(accepts_prompt(514, KIMI_MAX_REQUEST_TOKENS, None));
+        assert!(!accepts_prompt(513, KIMI_MAX_REQUEST_TOKENS, None));
+    }
+
+    #[test]
+    fn min_kv_pool_pages_covers_the_dp8_prompt_ceilings() {
+        assert_eq!(kimi_min_kv_pool_pages(DEEPEP_MAX_DISPATCH_TOKENS), 130);
+        assert!(accepts_prompt(
+            130,
+            DEEPEP_MAX_DISPATCH_TOKENS,
+            Some(DEEPEP_MAX_DISPATCH_TOKENS)
+        ));
+        assert!(!accepts_prompt(
+            129,
+            DEEPEP_MAX_DISPATCH_TOKENS,
+            Some(DEEPEP_MAX_DISPATCH_TOKENS)
+        ));
+        assert!(accepts_prompt(
+            514,
+            KIMI_MAX_REQUEST_TOKENS,
+            Some(KIMI_MAX_REQUEST_TOKENS)
+        ));
+    }
+
+    #[test]
+    fn parse_dp_max_prompt_tokens_validates_bounds() {
+        assert_eq!(parse_dp_max_prompt_tokens("1").unwrap(), 1);
+        assert_eq!(parse_dp_max_prompt_tokens(" 2048 ").unwrap(), 2048);
+        assert_eq!(parse_dp_max_prompt_tokens("4096").unwrap(), 4096);
+        assert_eq!(
+            parse_dp_max_prompt_tokens("8192").unwrap(),
+            KIMI_MAX_REQUEST_TOKENS
+        );
+        for bad in ["0", "8193", "-1", "8k", ""] {
+            assert!(
+                parse_dp_max_prompt_tokens(bad).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 
     #[test]
@@ -816,7 +923,8 @@ mod tests {
     #[test]
     fn default_vram_reserve_covers_the_tp8_prefill_peak() {
         let dims = KimiK2ParallelShape::tp8_ep8().local_dims();
-        let reserve = kimi_default_vram_reserve_bytes(&dims, false).unwrap();
+        let reserve =
+            kimi_default_vram_reserve_bytes(&dims, false, KIMI_MAX_REQUEST_TOKENS).unwrap();
         assert!(
             (6 * GIB..=7 * GIB).contains(&reserve),
             "TP8 reserve {reserve} outside 6..=7 GiB"
@@ -826,10 +934,21 @@ mod tests {
     #[test]
     fn default_vram_reserve_covers_the_dp8_prefill_peak() {
         let dims = KimiK2ParallelShape::tp1_dp8().local_dims();
-        let reserve = kimi_default_vram_reserve_bytes(&dims, true).unwrap();
+        let default_reserve =
+            kimi_default_vram_reserve_bytes(&dims, true, DEEPEP_MAX_DISPATCH_TOKENS).unwrap();
+        let chunked_reserve =
+            kimi_default_vram_reserve_bytes(&dims, true, KIMI_MAX_REQUEST_TOKENS).unwrap();
         assert!(
-            (3 * GIB..=4 * GIB).contains(&reserve),
-            "DP8 reserve {reserve} outside 3..=4 GiB"
+            (3 * GIB..=4 * GIB).contains(&default_reserve),
+            "DP8 default 2048 reserve {default_reserve} outside 3..=4 GiB"
+        );
+        assert!(
+            (3 * GIB..=4 * GIB).contains(&chunked_reserve),
+            "DP8 8192 reserve {chunked_reserve} outside 3..=4 GiB"
+        );
+        assert!(
+            chunked_reserve > default_reserve,
+            "raising DP8 prompt ceiling to 8192 must grow the reserve ({chunked_reserve} <= {default_reserve})"
         );
     }
 }

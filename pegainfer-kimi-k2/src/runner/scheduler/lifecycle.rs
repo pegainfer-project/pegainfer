@@ -101,6 +101,7 @@ pub(in crate::runner) fn validate_kv_capacity(
     req: &Request,
     block_size: usize,
     max_request_blocks: usize,
+    max_prompt_tokens: Option<usize>,
 ) -> Result<(), RejectReason> {
     let max_kv_tokens = request_max_kv_tokens(req);
     if max_kv_tokens > KIMI_MAX_REQUEST_TOKENS {
@@ -108,6 +109,15 @@ pub(in crate::runner) fn validate_kv_capacity(
             prompt_tokens: req.prompt_tokens.len(),
             max_tokens: req.max_tokens,
             limit: KIMI_MAX_REQUEST_TOKENS,
+        });
+    }
+
+    if let Some(limit) = max_prompt_tokens
+        && req.prompt_tokens.len() > limit
+    {
+        return Err(RejectReason::PrefillStepBudget {
+            prompt_tokens: req.prompt_tokens.len(),
+            limit,
         });
     }
 

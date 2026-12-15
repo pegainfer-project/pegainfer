@@ -35,6 +35,7 @@ use crate::runner::executor::ForwardExecutor;
 use crate::runner::load_balancer::DpLoadBalancer;
 use crate::runner::moe_deepep::DEEPEP_MAX_DISPATCH_TOKENS;
 use crate::runner::moe_deepep::DEEPEP_PREFILL_MAX_RECV_TOKENS;
+use crate::runner::worker::KIMI_MAX_REQUEST_TOKENS;
 use crate::runner::worker::KimiKvStepPages;
 use crate::runner::worker::KimiOneTokenForwardReport;
 use crate::runner::worker::KimiRowOptions;
@@ -70,6 +71,9 @@ pub(in crate::runner) struct DpCoordinator {
     /// inside device collectives — so teardown must leak the rank threads
     /// instead of joining them.
     poisoned: bool,
+    /// Maximum prompt length admitted on this DP coordinator (defaults to
+    /// `DEEPEP_MAX_DISPATCH_TOKENS = 2048`; opt-in up to `KIMI_MAX_REQUEST_TOKENS = 8192`).
+    max_prompt_tokens: usize,
     /// Drives non-greedy sampling: every step command carries a fresh philox
     /// seed per rank (rows within a rank decorrelate through the philox
     /// subsequence; ranks must not share a seed or same-index rows across
@@ -258,11 +262,16 @@ impl DpCoordinator {
         seed: u64,
         pools: Vec<BlockPool>,
         lb: DpLoadBalancer,
+        max_prompt_tokens: usize,
     ) -> Self {
         let dp_world = pools.len();
         assert!(
             executors.is_empty() || executors.len() == dp_world,
             "Kimi-K2 DP coordinator needs one executor per KV pool"
+        );
+        assert!(
+            (1..=KIMI_MAX_REQUEST_TOKENS).contains(&max_prompt_tokens),
+            "Kimi-K2 DP max_prompt_tokens {max_prompt_tokens} must be in 1..={KIMI_MAX_REQUEST_TOKENS}"
         );
         let mut ranks = Vec::with_capacity(dp_world);
         for _ in 0..dp_world {
@@ -284,6 +293,7 @@ impl DpCoordinator {
             lb,
             prefix_cache: PrefixCacheCounters::default(),
             poisoned: false,
+            max_prompt_tokens,
             rng: rand::SeedableRng::seed_from_u64(seed),
         };
         coordinator.spawn_forward_threads();
@@ -396,6 +406,7 @@ impl DpCoordinator {
                 &queued.request,
                 self.pools[0].block_size(),
                 self.pools[0].max_request_blocks(),
+                Some(self.max_prompt_tokens),
             ) {
                 ledger.reject(id, reason);
                 continue;
@@ -1824,8 +1835,14 @@ mod tests {
             Box::new(TestExecutor::new(1, Arc::clone(&calls))),
         ];
         let pools = vec![test_pool(), test_pool()];
-        let mut coordinator =
-            DpCoordinator::new(executors, Vec::new(), 7, pools, DpLoadBalancer::new(2));
+        let mut coordinator = DpCoordinator::new(
+            executors,
+            Vec::new(),
+            7,
+            pools,
+            DpLoadBalancer::new(2),
+            DEEPEP_MAX_DISPATCH_TOKENS,
+        );
 
         let padding_page = coordinator.pools[0].padding_block_id();
         let states = (0..MAX_BATCH_PER_DP)
@@ -2019,8 +2036,14 @@ mod tests {
             Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
         ];
         let pools = vec![test_pool(), test_pool()];
-        let coordinator =
-            DpCoordinator::new(executors, Vec::new(), 23, pools, DpLoadBalancer::new(2));
+        let coordinator = DpCoordinator::new(
+            executors,
+            Vec::new(),
+            23,
+            pools,
+            DpLoadBalancer::new(2),
+            DEEPEP_MAX_DISPATCH_TOKENS,
+        );
         let mut harness = Harness::spawn(coordinator);
 
         // Hold the scheduler inside a decode step so both burst requests are
@@ -2098,8 +2121,14 @@ mod tests {
             BlockPool::new(16, 300).expect("pool 0"),
             BlockPool::new(16, 300).expect("pool 1"),
         ];
-        let coordinator =
-            DpCoordinator::new(executors, Vec::new(), 29, pools, DpLoadBalancer::new(2));
+        let coordinator = DpCoordinator::new(
+            executors,
+            Vec::new(),
+            29,
+            pools,
+            DpLoadBalancer::new(2),
+            DEEPEP_MAX_DISPATCH_TOKENS,
+        );
         let mut harness = Harness::spawn(coordinator);
 
         // Two 1200-token prompts exceed DEEPEP_PREFILL_MAX_RECV_TOKENS (2055)
@@ -2181,8 +2210,14 @@ mod tests {
             Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
         ];
         let pools = vec![test_pool(), test_pool()];
-        let coordinator =
-            DpCoordinator::new(executors, Vec::new(), 31, pools, DpLoadBalancer::new(2));
+        let coordinator = DpCoordinator::new(
+            executors,
+            Vec::new(),
+            31,
+            pools,
+            DpLoadBalancer::new(2),
+            DEEPEP_MAX_DISPATCH_TOKENS,
+        );
         let mut harness = Harness::spawn(coordinator);
 
         // Hold one active request on the default tie-break rank (rank 1) while
@@ -2261,8 +2296,14 @@ mod tests {
             Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_decode_failure()),
         ];
         let pools = vec![test_pool(), test_pool()];
-        let coordinator =
-            DpCoordinator::new(executors, Vec::new(), 11, pools, DpLoadBalancer::new(2));
+        let coordinator = DpCoordinator::new(
+            executors,
+            Vec::new(),
+            11,
+            pools,
+            DpLoadBalancer::new(2),
+            DEEPEP_MAX_DISPATCH_TOKENS,
+        );
         let mut harness = Harness::spawn(coordinator);
 
         let (_control, pending) = harness.submit(request(vec![1, 2, 3], 4));
@@ -2286,8 +2327,14 @@ mod tests {
         let executors: Vec<Box<dyn ForwardExecutor + Send>> =
             vec![Box::new(TestExecutor::new(0, Arc::clone(&calls)))];
         let pools = vec![test_pool()];
-        let mut coordinator =
-            DpCoordinator::new(executors, Vec::new(), 17, pools, DpLoadBalancer::new(1));
+        let mut coordinator = DpCoordinator::new(
+            executors,
+            Vec::new(),
+            17,
+            pools,
+            DpLoadBalancer::new(1),
+            DEEPEP_MAX_DISPATCH_TOKENS,
+        );
         let baseline_available = coordinator.pools[0].available_blocks();
         let baseline_budget = coordinator.rank_kv_budget(0);
         assert_eq!(baseline_budget, baseline_available);
@@ -2338,14 +2385,13 @@ mod tests {
             19,
             vec![pool],
             DpLoadBalancer::new(1),
+            DEEPEP_MAX_DISPATCH_TOKENS,
         );
         let mut harness = Harness::spawn(coordinator);
 
-        // Context-length boundary: prompt > KIMI_MAX_REQUEST_TOKENS (8192) rejected before forward.
+        // Default DP prompt cap: prompt > DEEPEP_MAX_DISPATCH_TOKENS (2048) rejected before forward.
         let (_c_cap, over_cap) = harness.submit(request(
-            (0..=crate::runner::worker::KIMI_MAX_REQUEST_TOKENS)
-                .map(|i| i as u32)
-                .collect(),
+            (0..=DEEPEP_MAX_DISPATCH_TOKENS).map(|i| i as u32).collect(),
             1,
         ));
         let (cap_tokens, cap_term) = harness.collect(over_cap);
@@ -2353,10 +2399,9 @@ mod tests {
         assert!(matches!(
             cap_term,
             Terminal::Rejected {
-                reason: RejectReason::ContextLength {
-                    prompt_tokens: 8193,
-                    max_tokens: 1,
-                    limit: 8192,
+                reason: RejectReason::PrefillStepBudget {
+                    prompt_tokens: 2049,
+                    limit: 2048,
                 },
                 ..
             }
@@ -2448,8 +2493,14 @@ mod tests {
             .iter()
             .map(|pool| (pool.total_blocks() - pool.available_blocks()) as u64)
             .sum::<u64>();
-        let coordinator =
-            DpCoordinator::new(executors, Vec::new(), 13, pools, DpLoadBalancer::new(2));
+        let coordinator = DpCoordinator::new(
+            executors,
+            Vec::new(),
+            13,
+            pools,
+            DpLoadBalancer::new(2),
+            DEEPEP_MAX_DISPATCH_TOKENS,
+        );
         let harness = Harness::spawn(coordinator);
 
         let (a_control, _a) = harness.submit(request(vec![1, 2, 3, 4, 5], 8));
@@ -2493,8 +2544,14 @@ mod tests {
             Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
         ];
         let pools = vec![test_pool(), test_pool()];
-        let coordinator =
-            DpCoordinator::new(executors, Vec::new(), 37, pools, DpLoadBalancer::new(2));
+        let coordinator = DpCoordinator::new(
+            executors,
+            Vec::new(),
+            37,
+            pools,
+            DpLoadBalancer::new(2),
+            DEEPEP_MAX_DISPATCH_TOKENS,
+        );
         let mut harness = Harness::spawn(coordinator);
 
         // One active request on one rank + padding on the idle rank: both must
@@ -2571,9 +2628,35 @@ mod tests {
             BlockPool::new(16, 600).expect("pool 0"),
             BlockPool::new(16, 600).expect("pool 1"),
         ];
-        let coordinator =
-            DpCoordinator::new(executors, Vec::new(), 41, pools, DpLoadBalancer::new(2));
+        let coordinator = DpCoordinator::new(
+            executors,
+            Vec::new(),
+            41,
+            pools,
+            DpLoadBalancer::new(2),
+            KIMI_MAX_REQUEST_TOKENS,
+        );
         let mut harness = Harness::spawn(coordinator);
+
+        // Context-length boundary: prompt > KIMI_MAX_REQUEST_TOKENS (8192) is
+        // rejected with ContextLength even when the DP prompt cap is raised to 8192.
+        let (_c_ctx, over_ctx) = harness.submit(request(
+            (0..=KIMI_MAX_REQUEST_TOKENS).map(|i| i as u32).collect(),
+            1,
+        ));
+        let (ctx_tokens, ctx_term) = harness.collect(over_ctx);
+        assert!(ctx_tokens.is_empty());
+        assert!(matches!(
+            ctx_term,
+            Terminal::Rejected {
+                reason: RejectReason::ContextLength {
+                    prompt_tokens: 8193,
+                    max_tokens: 1,
+                    limit: 8192,
+                },
+                ..
+            }
+        ));
 
         // Solo 5000-token prompt (max_tokens = 2) splits into 3 chunks:
         // 2048 (cached=0, non-final), 2048 (cached=2048, non-final), 904 (cached=4096, final).
@@ -2674,8 +2757,14 @@ mod tests {
             BlockPool::new(16, 600).expect("pool 0"),
             BlockPool::new(16, 600).expect("pool 1"),
         ];
-        let coordinator =
-            DpCoordinator::new(executors, Vec::new(), 43, pools, DpLoadBalancer::new(2));
+        let coordinator = DpCoordinator::new(
+            executors,
+            Vec::new(),
+            43,
+            pools,
+            DpLoadBalancer::new(2),
+            KIMI_MAX_REQUEST_TOKENS,
+        );
         let mut harness = Harness::spawn(coordinator);
 
         // Start an active decoding request (max_tokens = 6) and hold it on step 1.
@@ -2752,8 +2841,14 @@ mod tests {
             .iter()
             .map(|p| (p.total_blocks() - p.available_blocks()) as u64)
             .sum();
-        let coordinator =
-            DpCoordinator::new(executors, Vec::new(), 47, pools, DpLoadBalancer::new(2));
+        let coordinator = DpCoordinator::new(
+            executors,
+            Vec::new(),
+            47,
+            pools,
+            DpLoadBalancer::new(2),
+            KIMI_MAX_REQUEST_TOKENS,
+        );
         let harness = Harness::spawn(coordinator);
 
         // Submit a 5000-token prompt; it blocks inside chunk 1 on `prefill_gate`.
@@ -2803,8 +2898,14 @@ mod tests {
             BlockPool::new(16, 600).expect("pool 0"),
             BlockPool::new(16, 600).expect("pool 1"),
         ];
-        let coordinator =
-            DpCoordinator::new(executors, Vec::new(), 53, pools, DpLoadBalancer::new(2));
+        let coordinator = DpCoordinator::new(
+            executors,
+            Vec::new(),
+            53,
+            pools,
+            DpLoadBalancer::new(2),
+            KIMI_MAX_REQUEST_TOKENS,
+        );
         let mut harness = Harness::spawn(coordinator);
 
         // Hold decode so both prompts land in `pending` before the first prefill step.
@@ -2892,8 +2993,14 @@ mod tests {
             BlockPool::new(16, 600).expect("pool 0"),
             BlockPool::new(16, 600).expect("pool 1"),
         ];
-        let coordinator =
-            DpCoordinator::new(executors, Vec::new(), 59, pools, DpLoadBalancer::new(2));
+        let coordinator = DpCoordinator::new(
+            executors,
+            Vec::new(),
+            59,
+            pools,
+            DpLoadBalancer::new(2),
+            KIMI_MAX_REQUEST_TOKENS,
+        );
         let mut harness = Harness::spawn(coordinator);
 
         // Long 5000-token prompt (3 chunks: 2048, 2048, 904) parks in chunk 1.

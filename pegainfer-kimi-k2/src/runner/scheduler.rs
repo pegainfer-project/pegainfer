@@ -179,6 +179,7 @@ impl KimiK2Scheduler {
                 &queued.request,
                 self.pool.block_size(),
                 self.pool.max_request_blocks(),
+                None,
             ) {
                 ledger.reject(id, reason);
                 continue;
