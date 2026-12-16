@@ -929,6 +929,12 @@ impl Model {
             &mut temps,
         );
         if let Err(err) = result {
+            // A failed step may still have attention tasks queued that read the
+            // per-run length arrays asynchronously (the aclIntArray handles are
+            // not guaranteed to be value-copied into the executor), so drain the
+            // stream before releasing them. Best effort: the model is poisoned
+            // either way, but the arrays must outlive any in-flight read.
+            let _ = self.device.synchronize();
             for t in temps {
                 crate::device::destroy_int_array(t);
             }
