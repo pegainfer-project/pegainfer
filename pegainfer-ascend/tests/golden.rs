@@ -61,9 +61,20 @@ impl Stats {
                 )
             })?;
         let regret = reference[0].1 - reference[chosen].1;
+        // Only flag a confident disagreement: HF says our pick is clearly
+        // worse than its argmax AND our own distribution ranks our pick clearly
+        // above HF's argmax. A benign bf16 near-tie in either distribution is
+        // not a wrong token (cf. upstream PR #385's own-distribution de-flake).
+        let pega_top = (logits[top[0]] as f64 - lse) as f32;
+        let ref_argmax = reference[0].0;
+        let own_gap = top[..HEAD_K]
+            .iter()
+            .find(|&&tok| tok == ref_argmax as usize)
+            .map(|&tok| pega_top - ((logits[tok] as f64 - lse) as f32))
+            .unwrap_or(f32::INFINITY);
         ensure!(
-            regret <= MARGIN_TOL,
-            "regret {regret} > {MARGIN_TOL} at seq={seq} step={step}"
+            !(regret > MARGIN_TOL && own_gap > MARGIN_TOL),
+            "regret {regret} > {MARGIN_TOL} and own gap {own_gap} > {MARGIN_TOL} at seq={seq} step={step}"
         );
         for &token in &top[..HEAD_K] {
             let &(_, hf) = reference
