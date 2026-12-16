@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,6 +17,15 @@ use crate::ops::AttentionShape;
 
 type Weight = Arc<Buffer<bf16>>;
 type GateUpParts = HashMap<usize, (Option<Vec<u8>>, Option<Vec<u8>>)>;
+
+/// Reject a checkpoint tensor name seen before. Names are tracked in their
+/// original (pre-fusion) form, so a shard that repeats a gate/up pair is caught
+/// even after the pair has been replaced by `...gate_up.weight` in `weights`.
+fn mark_seen(seen: &mut HashSet<String>, name: &str) -> Result<()> {
+    ensure!(seen.insert(name.to_string()), "duplicate tensor {name}");
+    Ok(())
+}
+
 struct Layer {
     input_norm: Weight,
     post_norm: Weight,
@@ -310,6 +320,7 @@ impl Model {
         );
         let mut weights = HashMap::<String, Weight>::new();
         let mut gate_up_parts = GateUpParts::new();
+        let mut seen_original = HashSet::<String>::new();
         let mut tied_head: Option<Vec<u8>> = None;
         // Fuse, upload and release completed gate/up pairs as soon as both
         // halves are seen, so at most one layer's parts stay on the host at
@@ -353,7 +364,7 @@ impl Model {
             let tensors = safetensors::SafeTensors::deserialize(&map)?;
             for name in tensors.names() {
                 if let Some(shape) = specs.get(name) {
-                    ensure!(!weights.contains_key(name), "duplicate tensor {name}");
+                    mark_seen(&mut seen_original, name)?;
                     let t = tensors.tensor(name)?;
                     ensure!(
                         t.shape() == shape && t.dtype() == safetensors::Dtype::BF16,
@@ -751,8 +762,8 @@ impl Model {
             outputs.len(),
             c.decodable_vocab,
         )?;
-        // One synchronization per forward; individual ops no longer sync.
-        d.flush_deferred()?;
+        // `Buffer::read` synchronizes the stream and releases the deferred
+        // descriptors at the sampling boundary — one sync per forward, not two.
         let ids = s.predictions.read(outputs.len())?;
         self.lengths = next;
         self.last_output_rows = outputs.len();
@@ -767,5 +778,24 @@ impl Model {
             .chunks(width)
             .map(|row| row.iter().map(|x| x.to_f32()).collect())
             .collect())
+    }
+}
+
+#[cfg(test)]
+mod loader_name_tests {
+    use std::collections::HashSet;
+
+    use super::mark_seen;
+
+    #[test]
+    fn duplicate_original_names_across_shards_are_rejected() {
+        let mut seen = HashSet::new();
+        // First shard: both halves of layer 3's gate/up pair.
+        mark_seen(&mut seen, "model.layers.3.mlp.gate_proj.weight").unwrap();
+        mark_seen(&mut seen, "model.layers.3.mlp.up_proj.weight").unwrap();
+        // A later shard repeats the same pair. It must be rejected even though
+        // the fused `...gate_up.weight` name already replaced them in `weights`.
+        assert!(mark_seen(&mut seen, "model.layers.3.mlp.gate_proj.weight").is_err());
+        assert!(mark_seen(&mut seen, "model.layers.6.mlp.up_proj.weight").is_ok());
     }
 }

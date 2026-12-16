@@ -580,7 +580,9 @@ impl Device {
     }
 
     /// Synchronize the stream, then release descriptors deferred since the
-    /// last call. This is the per-forward boundary.
+    /// last call. Called at every `Buffer::read` boundary (and hence once per
+    /// `Model::forward`), so a caller that reads after a deferring op — not only
+    /// `Model::forward` — cannot accumulate descriptors indefinitely.
     pub(crate) fn flush_deferred(&self) -> Result<()> {
         self.synchronize()?;
         let mut deferred = self
@@ -687,9 +689,10 @@ impl<T: DeviceRepr> Buffer<T> {
     }
     pub fn read(&self, len: usize) -> Result<Vec<T>> {
         ensure!(len <= self.len, "host read exceeds device buffer");
-        // Reads are the sampling / test boundary: make every enqueued op
-        // visible before the D2H copy.
-        self.device.synchronize()?;
+        // Reads are the sampling / test boundary: synchronize, release deferred
+        // descriptors, then copy. This is the only sync a read caller needs, so
+        // it also drains the deferred list a deferring op may have filled.
+        self.device.flush_deferred()?;
         let mut data = vec![T::default(); len];
         let raw = self.raw;
         let bytes = std::mem::size_of_val(data.as_slice());
