@@ -58,15 +58,18 @@ fn key(op: &str, shapes: &[i64], ptrs: &[usize]) -> u64 {
 }
 
 /// ACLNN keeps pointers to the shape/stride arrays, so they must outlive the
-/// tensor descriptor. `Tensors` owns both for the duration of one call, unless
-/// the descriptors are `release`d to the device's deferred list.
+/// tensor descriptor. `Tensors` owns both and hands them to the device's
+/// deferred list on drop, so a descriptor survives until the next stream
+/// synchronisation even if an op bails out early after enqueuing a prior task.
 struct Tensors {
+    device: Device,
     tensors: Vec<OwnedTensor>,
 }
 
 impl Tensors {
-    fn new() -> Self {
+    fn new(device: &Device) -> Self {
         Self {
+            device: device.clone(),
             tensors: Vec::new(),
         }
     }
@@ -110,17 +113,12 @@ impl Tensors {
 
 impl Drop for Tensors {
     fn drop(&mut self) {
-        // Dropping each `OwnedTensor` destroys the descriptor and frees the
-        // arrays it owns.
-        self.tensors.clear();
-    }
-}
-
-impl Tensors {
-    /// Move the descriptors out so they can be dropped after the stream is
-    /// synchronized, instead of destroying them immediately after enqueue.
-    fn release(mut self) -> Vec<OwnedTensor> {
-        std::mem::take(&mut self.tensors)
+        // Hand the descriptors to the device so they are destroyed only after
+        // the next `flush_deferred` synchronises the stream. This keeps them
+        // alive even when an op returns early (e.g. a later task in the same
+        // call fails) while an earlier task still references them.
+        let tensors = std::mem::take(&mut self.tensors);
+        self.device.defer_tensors(tensors);
     }
 }
 
@@ -447,7 +445,7 @@ pub fn add_norm(
     check(d, y_out, n)?;
     ensure!(eps.is_finite() && eps > 0., "invalid norm epsilon");
     d.run(|stream| {
-        let mut t = Tensors::new();
+        let mut t = Tensors::new(d);
         let rstd = d.scratch_locked(rows * 4)?;
         let ta = t.mk(
             &[rows as i64, h as i64],
@@ -488,7 +486,6 @@ pub fn add_norm(
             },
             |p, n, ex, st| sys::aclnnAddRmsNorm(p, n, ex, st),
         );
-        d.defer_tensors(t.release());
         result
     })
 }
@@ -591,7 +588,7 @@ pub fn swiglu(
     check(d, x, dims(&[rows, 2 * i])?)?;
     check(d, out, dims(&[rows, i])?)?;
     d.run(|stream| {
-        let mut t = Tensors::new();
+        let mut t = Tensors::new(d);
         let tx = t.mk(
             &[rows as i64, (2 * i) as i64],
             sys::ACL_BF16,
@@ -623,7 +620,6 @@ pub fn swiglu(
             },
             |p, n, ex, st| sys::aclnnClippedSwiglu(p, n, ex, st),
         );
-        d.defer_tensors(t.release());
         result
     })
 }
@@ -700,7 +696,7 @@ pub fn rope(
     check(d, sin, dims(&[context, dim])?)?;
     ensure!(dim.is_multiple_of(2), "invalid rotary geometry");
     d.run(|stream| {
-        let mut t = Tensors::new();
+        let mut t = Tensors::new(d);
         // cos and sin have identical sizes; a single scratch block split in two
         // prevents the size-keyed scratch cache from handing back the same
         // address for both (which would make RoPE read sin as cos).
@@ -791,7 +787,6 @@ pub fn rope(
             },
             |p, n, ex, s| sys::aclnnApplyRotaryPosEmbV2(p, n, ex, s),
         );
-        d.defer_tensors(t.release());
         result
     })
 }
@@ -835,7 +830,7 @@ pub fn cache(
         let slot = usize::try_from(slots[row])?;
         ensure!(slot < s.capacity, "slot out of range");
         d.run(|stream| {
-            let mut t = Tensors::new();
+            let mut t = Tensors::new(d);
             let kc = t.mk_at(
                 &[s.kv_heads as i64, s.context as i64, s.dim as i64],
                 sys::ACL_BF16,
@@ -904,7 +899,6 @@ pub fn cache(
                 |ws, ex| sys::aclnnIndexCopyGetWorkspaceSize(vc, 1, index, src_v, vc_out, ws, ex),
                 |p, n, ex, s| sys::aclnnIndexCopy(p, n, ex, s),
             );
-            d.defer_tensors(t.release());
             result
         })?;
     }
@@ -1135,7 +1129,7 @@ fn prefill_rows(
     let values_ptr = values.as_ptr() as usize + slot * slot_elems * 2;
     let scale = 1.0 / (s.dim as f64).sqrt();
     d.run(|stream| {
-        let mut t = Tensors::new();
+        let mut t = Tensors::new(d);
         // Q/out are row-major [rows, heads, dim]; present them as BNSD
         // [1, heads, rows, dim] through strides [heads*rows*dim, dim,
         // heads*dim, 1]. PFA V3 honours these strides (validated in
@@ -1213,7 +1207,6 @@ fn prefill_rows(
             },
             |p, n, ex, st| sys::aclnnPromptFlashAttentionV3(p, n, ex, st),
         );
-        d.defer_tensors(t.release());
         result
     })
 }

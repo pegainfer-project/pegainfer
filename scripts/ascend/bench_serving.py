@@ -99,6 +99,7 @@ def main():
 
     with (output / "server.log").open("w") as log:
         proc = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT)
+        report: dict = {}
         try:
             deadline = time.monotonic() + 120
             while time.monotonic() < deadline:

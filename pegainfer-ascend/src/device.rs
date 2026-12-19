@@ -538,9 +538,11 @@ impl Device {
         Ok(raw)
     }
 
-    /// Reuse a device workspace for an ACLNN op, keyed by byte size. The
-    /// caller must hold the device lock; every op synchronizes before the
-    /// workspace can be handed to the next one.
+    /// Reuse a device workspace for an ACLNN op, keyed by byte size. Safe even
+    /// though ops no longer synchronise per launch: every op is enqueued on the
+    /// single device stream and the runtime executes them strictly in order, so
+    /// a size-keyed workspace is only in use by one op at a time. The device
+    /// lock additionally serialises host-side lookups.
     pub(crate) fn workspace_locked(&self, bytes: u64) -> Result<*mut std::ffi::c_void> {
         if bytes == 0 {
             return Ok(std::ptr::null_mut());
