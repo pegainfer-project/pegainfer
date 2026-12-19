@@ -69,6 +69,11 @@ struct Inner {
     /// addresses, so their inputs must stay at a stable address. Freed in
     /// `Drop`.
     scratch: Mutex<HashMap<usize, usize>>,
+    /// Reused ACLNN workspaces, keyed by byte size. Freed in `Drop`.
+    workspaces: Mutex<HashMap<usize, usize>>,
+    /// Descriptors for ops submitted asynchronously and not synchronized
+    /// yet. They stay alive until the forward boundary flushes them.
+    deferred: Mutex<Vec<OwnedTensor>>,
     /// Attention descriptors. Destroying them between IFA calls aborts on
     /// CANN 9.2.1, so they are cached and reused by address. Freed in `Drop`.
     descs: Mutex<HashMap<u64, Arc<Descs>>>,
@@ -124,6 +129,17 @@ impl Drop for Inner {
             }
             scratch.clear();
         }
+        if let Ok(workspaces) = self.workspaces.get_mut() {
+            for &ptr in workspaces.values() {
+                let _ = sys::aclrtFree(ptr as *mut c_void);
+            }
+            workspaces.clear();
+        }
+        if let Ok(deferred) = self.deferred.get_mut() {
+            // Dropping each `OwnedTensor` destroys the descriptor and frees
+            // the shape/stride arrays it owns.
+            deferred.clear();
+        }
 
         let _ = sys::aclrtDestroyStream(self.stream);
         let _ = sys::aclrtDestroyContext(self.context);
@@ -147,9 +163,12 @@ pub(crate) fn strides(shape: &[i64]) -> Vec<i64> {
 pub(crate) struct OwnedTensor {
     tensor: *mut sys::aclTensor,
     // ACLNN references these arrays for the descriptor's lifetime; they are
-    // never read here but must outlive `tensor`.
+    // never read here but must outlive `tensor`. For ND tensors the view dims
+    // double as the storage dims; FRACTAL_NZ weights carry a separate storage
+    // shape and no strides.
     _dims: Box<[i64]>,
     _strides: Box<[i64]>,
+    _storage: Box<[i64]>,
     // A tensor that is a member of a tensor list is released by the list, so
     // only the arrays are owned here.
     destroy_tensor: bool,
@@ -157,7 +176,20 @@ pub(crate) struct OwnedTensor {
 
 impl OwnedTensor {
     pub(crate) fn new(shape: &[i64], dtype: u32, ptr: *mut c_void) -> Result<Self> {
-        Self::build(shape, dtype, ptr, true)
+        let stride = strides(shape);
+        Self::build(shape, &stride, dtype, ptr, true)
+    }
+
+    /// Like [`OwnedTensor::new`], but with an explicit stride (element
+    /// counts). PFA passes row-major query/output buffers as BNSD through
+    /// non-standard strides.
+    pub(crate) fn strided(
+        shape: &[i64],
+        stride: &[i64],
+        dtype: u32,
+        ptr: *mut c_void,
+    ) -> Result<Self> {
+        Self::build(shape, stride, dtype, ptr, true)
     }
 
     /// Transfer ownership of the tensor handle to the list that now contains
@@ -166,9 +198,16 @@ impl OwnedTensor {
         self.destroy_tensor = false;
     }
 
-    fn build(shape: &[i64], dtype: u32, ptr: *mut c_void, destroy_tensor: bool) -> Result<Self> {
+    fn build(
+        shape: &[i64],
+        stride: &[i64],
+        dtype: u32,
+        ptr: *mut c_void,
+        destroy_tensor: bool,
+    ) -> Result<Self> {
+        ensure!(shape.len() == stride.len(), "stride rank mismatch");
         let dims = shape.to_vec().into_boxed_slice();
-        let st = strides(shape).into_boxed_slice();
+        let st = stride.to_vec().into_boxed_slice();
         let tensor = sys::aclCreateTensor(
             dims.as_ptr(),
             shape.len(),
@@ -185,7 +224,40 @@ impl OwnedTensor {
             tensor,
             _dims: dims,
             _strides: st,
+            _storage: Box::default(),
             destroy_tensor,
+        })
+    }
+
+    /// A FRACTAL_NZ weight descriptor: the logical view is `[k, n]` while the
+    /// backing storage holds the packed `[1, ceil(n/16), ceil(k/16)*16, 16]`
+    /// blocks, and no stride is given.
+    pub(crate) fn fractal_nz(
+        view: &[i64],
+        storage: &[i64],
+        dtype: u32,
+        ptr: *mut c_void,
+    ) -> Result<Self> {
+        let view_dims = view.to_vec().into_boxed_slice();
+        let storage_dims = storage.to_vec().into_boxed_slice();
+        let tensor = sys::aclCreateTensor(
+            view_dims.as_ptr(),
+            view.len(),
+            dtype,
+            std::ptr::null(),
+            0,
+            sys::ACL_FORMAT_FRACTAL_NZ,
+            storage_dims.as_ptr(),
+            storage.len(),
+            ptr,
+        );
+        ensure!(!tensor.is_null(), "aclCreateTensor returned null");
+        Ok(Self {
+            tensor,
+            _dims: view_dims,
+            _strides: Box::default(),
+            _storage: storage_dims,
+            destroy_tensor: true,
         })
     }
 
@@ -329,6 +401,8 @@ impl Device {
                 gemm_cache: Mutex::new(HashMap::new()),
                 keepalive: Mutex::new(Vec::new()),
                 scratch: Mutex::new(HashMap::new()),
+                workspaces: Mutex::new(HashMap::new()),
+                deferred: Mutex::new(Vec::new()),
                 descs: Mutex::new(HashMap::new()),
                 int_arrays: Mutex::new(HashMap::new()),
             }),
@@ -464,6 +538,66 @@ impl Device {
         Ok(raw)
     }
 
+    /// Reuse a device workspace for an ACLNN op, keyed by byte size. Safe even
+    /// though ops no longer synchronise per launch: every op is enqueued on the
+    /// single device stream and the runtime executes them strictly in order, so
+    /// a size-keyed workspace is only in use by one op at a time. The device
+    /// lock additionally serialises host-side lookups.
+    pub(crate) fn workspace_locked(&self, bytes: u64) -> Result<*mut std::ffi::c_void> {
+        if bytes == 0 {
+            return Ok(std::ptr::null_mut());
+        }
+        let bytes = usize::try_from(bytes)?;
+        let mut map = self
+            .inner
+            .workspaces
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Ascend workspace cache poisoned"))?;
+        if let Some(&ptr) = map.get(&bytes) {
+            return Ok(ptr as *mut std::ffi::c_void);
+        }
+        let mut raw = std::ptr::null_mut();
+        check(sys::aclrtMalloc(
+            &raw mut raw,
+            bytes,
+            sys::ACL_MEM_MALLOC_HUGE_FIRST,
+        ))?;
+        map.insert(bytes, raw as usize);
+        Ok(raw)
+    }
+
+    /// Keep descriptors alive until the next `flush_deferred` (which first
+    /// synchronizes the stream). Used by ops that no longer synchronize after
+    /// every launch.
+    pub(crate) fn defer_tensors(&self, tensors: Vec<OwnedTensor>) {
+        if tensors.is_empty() {
+            return;
+        }
+        let mut deferred = self
+            .inner
+            .deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        deferred.extend(tensors);
+    }
+
+    /// Synchronize the stream, then release descriptors deferred since the
+    /// last call. Called at every `Buffer::read` boundary (and hence once per
+    /// `Model::forward`), so a caller that reads after a deferring op — not only
+    /// `Model::forward` — cannot accumulate descriptors indefinitely.
+    pub(crate) fn flush_deferred(&self) -> Result<()> {
+        self.synchronize()?;
+        let mut deferred = self
+            .inner
+            .deferred
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Dropping the `OwnedTensor`s destroys the descriptors only after the
+        // stream has synchronized.
+        deferred.clear();
+        Ok(())
+    }
+
     pub(crate) fn cached_descs(
         &self,
         key: u64,
@@ -557,6 +691,10 @@ impl<T: DeviceRepr> Buffer<T> {
     }
     pub fn read(&self, len: usize) -> Result<Vec<T>> {
         ensure!(len <= self.len, "host read exceeds device buffer");
+        // Reads are the sampling / test boundary: synchronize, release deferred
+        // descriptors, then copy. This is the only sync a read caller needs, so
+        // it also drains the deferred list a deferring op may have filled.
+        self.device.flush_deferred()?;
         let mut data = vec![T::default(); len];
         let raw = self.raw;
         let bytes = std::mem::size_of_val(data.as_slice());
