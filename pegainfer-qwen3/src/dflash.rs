@@ -137,12 +137,6 @@ impl DFlashKvMaterializeScratch {
 }
 
 impl DFlashRequestState {
-    /// Token lifetime this request's buffers were sized for; the lane charges
-    /// its draft-state budget per this token count.
-    pub(crate) fn max_cache_len(&self) -> usize {
-        self.max_cache_len
-    }
-
     /// Adopt a matched prefix's pages. The paged draft attention reads them in
     /// place, so a restore moves no K/V — it only records the page list.
     pub(crate) fn restore_pages(
@@ -571,7 +565,6 @@ impl DFlashDraftModel {
                 ],
                 0,
                 &scratch.locs,
-                0,
                 token_count,
             )?;
         }
@@ -705,6 +698,47 @@ impl DFlashDraftModel {
             );
         }
 
+        // Map the block's rows to pool slots once: a block starting mid-page
+        // fills the partial page's unregistered tail first, then the in-fill
+        // page. The same slots serve every layer.
+        let page = pool.block_size;
+        for (i, state) in states.iter().enumerate() {
+            let row_offset = i * block_size;
+            let scratch_page = pool.scratch_page(i);
+            for j in 0..block_size {
+                let pos = state.committed_len + j;
+                let page_idx = pos / page;
+                let offset = pos % page;
+                let page_id = if page_idx < state.pages.len() {
+                    let id = state.pages[page_idx];
+                    anyhow::ensure!(
+                        id >= 0 && (id as usize) < pool.total_blocks,
+                        "DFlash draft page {id} out of range {}",
+                        pool.total_blocks
+                    );
+                    id
+                } else {
+                    anyhow::ensure!(
+                        page_idx == state.pages.len(),
+                        "DFlash draft position {pos} maps past the in-fill page"
+                    );
+                    scratch_page
+                };
+                let loc = page_id * page as i32 + offset as i32;
+                anyhow::ensure!(
+                    loc >= 0 && (loc as usize) < pool.slots(),
+                    "DFlash draft slot {loc} out of range {}",
+                    pool.slots()
+                );
+                scratch.block_locs_host[row_offset + j] = loc;
+            }
+        }
+        let mut block_locs_dst = scratch.block_locs.slice_mut(..batch_block_rows);
+        ctx.stream.memcpy_htod(
+            &scratch.block_locs_host[..batch_block_rows],
+            &mut block_locs_dst,
+        )?;
+
         scratch.activate_dense(batch_block_rows);
 
         // Build the batched token id buffer: each request's block is
@@ -760,8 +794,9 @@ impl DFlashDraftModel {
             );
 
             // Dense: K/V projections over the whole batch into the staging
-            // buffers, then per-request norm/RoPE and a scatter into the paged
-            // draft pool (the committed pages plus this slot's in-fill page).
+            // buffers, then per-request norm/RoPE and one batch scatter into
+            // the paged draft pool (the committed pages plus each slot's
+            // in-fill page).
             ops::gemm_rows_into(
                 ctx,
                 &layer.attention.qkv_proj,
@@ -799,56 +834,17 @@ impl DFlashDraftModel {
                     state.committed_len,
                     self.config.rms_norm_eps,
                 )?;
-
-                // Map the block's rows: a block starting mid-page fills the
-                // partial page's unregistered tail first, then the in-fill page.
-                let page = pool.block_size;
-                let scratch_page = pool.scratch_page(i);
-                for j in 0..block_size {
-                    let pos = state.committed_len + j;
-                    let page_idx = pos / page;
-                    let offset = pos % page;
-                    let page_id = if page_idx < state.pages.len() {
-                        let id = state.pages[page_idx];
-                        anyhow::ensure!(
-                            id >= 0 && (id as usize) < pool.total_blocks,
-                            "DFlash draft page {id} out of range {}",
-                            pool.total_blocks
-                        );
-                        id
-                    } else {
-                        anyhow::ensure!(
-                            page_idx == state.pages.len(),
-                            "DFlash draft position {pos} maps past the in-fill page"
-                        );
-                        scratch_page
-                    };
-                    let loc = page_id * page as i32 + offset as i32;
-                    anyhow::ensure!(
-                        loc >= 0 && (loc as usize) < pool.slots(),
-                        "DFlash draft slot {loc} out of range {}",
-                        pool.slots()
-                    );
-                    scratch.block_locs_host[row_offset + j] = loc;
-                }
-                ctx.stream.memcpy_htod(
-                    &scratch.block_locs_host[row_offset..row_offset + block_size],
-                    &mut scratch
-                        .block_locs
-                        .slice_mut(row_offset..row_offset + block_size),
-                )?;
-                pegainfer_kernels::ops::draft_kv_scatter_into(
-                    ctx,
-                    &mut [
-                        (&scratch.k_stage, &mut pool.k[layer_idx]),
-                        (&scratch.v_stage, &mut pool.v[layer_idx]),
-                    ],
-                    row_offset,
-                    &scratch.block_locs,
-                    row_offset,
-                    block_size,
-                )?;
             }
+            pegainfer_kernels::ops::draft_kv_scatter_into(
+                ctx,
+                &mut [
+                    (&scratch.k_stage, &mut pool.k[layer_idx]),
+                    (&scratch.v_stage, &mut pool.v[layer_idx]),
+                ],
+                0,
+                &scratch.block_locs,
+                batch_block_rows,
+            )?;
             // One paged non-causal attention call covers the whole batch: every
             // draft query sees the prefix pages plus the entire block.
             pegainfer_kernels::ops::paged_prefill_noncausal_split_into(
@@ -1130,10 +1126,6 @@ mod tests {
             reservation.kv_bytes_per_token, 20_480,
             "one paged draft K/V copy per target token slot"
         );
-        assert_eq!(
-            reservation.request_state_bytes_per_token, 0,
-            "requests share the paged pool and own no per-token GPU state"
-        );
         // Weights (~1.1 GiB) dominate the fixed term at batch=1; the batched
         // scratch and materialize staging add across the decode batch.
         let fixed_batch1 =
@@ -1146,7 +1138,7 @@ mod tests {
         );
         assert!(
             (2_900_000_000..3_120_000_000).contains(&reservation.fixed_bytes),
-            "weights + batched scratch + per-request block headroom + materialize, got {}",
+            "weights + batched scratch + in-fill pages + materialize, got {}",
             reservation.fixed_bytes
         );
     }

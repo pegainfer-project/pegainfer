@@ -16,10 +16,6 @@ use crate::sizing;
 ///   per-decode-slot in-fill pages.
 pub(crate) struct DFlashMemoryReservation {
     pub(crate) kv_bytes_per_token: usize,
-    /// The subset of [`Self::kv_bytes_per_token`] each *request* owns. The paged
-    /// draft K/V is shared and a request carries only its host-side page list,
-    /// so this is 0.
-    pub(crate) request_state_bytes_per_token: usize,
     pub(crate) fixed_bytes: usize,
     /// Drafter block size, surfaced so startup budgets (hedge scratch pages,
     /// verify-plan metadata) can share the config read.
@@ -65,9 +61,6 @@ impl DFlashMemoryReservation {
         // token slot. The in-fill pages are a fixed per-batch cost below.
         let draft_kv = sizing::product(&[config.num_hidden_layers, 2, kv_dim, BF16])?;
         let kv_bytes_per_token = draft_kv;
-        // A request owns only its host-side page list now; its draft K/V is
-        // read from the shared paged pool.
-        let request_state_bytes_per_token = 0usize;
 
         // Lane-level batched dense scratch: every dense buffer is sized for the
         // whole decode batch (`max_batch * block_size` rows), allocated once.
@@ -165,7 +158,6 @@ impl DFlashMemoryReservation {
         };
         Ok(Self {
             kv_bytes_per_token,
-            request_state_bytes_per_token,
             fixed_bytes: sizing::sum(&[
                 weights,
                 scratch_total,

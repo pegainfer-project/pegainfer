@@ -74,12 +74,6 @@ pub(super) struct DFlashLaneState {
     /// Target KV page size and pool block count.
     page_size: usize,
     total_blocks: usize,
-    /// Bytes the KV reservation set aside for request-owned draft state. The
-    /// paged draft K/V is shared; a request only carries its host-side page
-    /// list, so this is normally 0.
-    draft_state_budget_bytes: usize,
-    /// Per-token charge for one request's draft state.
-    draft_state_bytes_per_token: usize,
 }
 
 impl DFlashLaneState {
@@ -90,9 +84,6 @@ impl DFlashLaneState {
         page_size: usize,
         total_blocks: usize,
         max_prefill_tokens: usize,
-        _prefix_cache: bool,
-        draft_state_budget_bytes: usize,
-        draft_state_bytes_per_token: usize,
     ) -> Result<Self> {
         // The draft block lands in one in-fill page beyond the committed KV, so
         // a block spanning more than one page has no place to go.
@@ -136,8 +127,7 @@ impl DFlashLaneState {
             super::auto_hedge::AutoHedge::new(max_chains)
         });
         // The paged draft pool is mandatory: it is the drafter's only K/V
-        // store. `prefix_cache` only governs whether the executor matches and
-        // registers target prefixes.
+        // store.
         let draft_pool =
             model.new_draft_kv_pool(ctx, total_blocks, max_decode_batch_size, page_size)?;
         log::info!(
@@ -149,13 +139,6 @@ impl DFlashLaneState {
         );
         let materialize_rows = max_prefill_tokens.max(model.block_size() + 1);
         let materialize = model.new_materialize_scratch(ctx, materialize_rows)?;
-        if draft_state_budget_bytes > 0 {
-            log::info!(
-                "Qwen3 DFlash draft state budget: {} MiB ({} B/token per request)",
-                draft_state_budget_bytes / (1024 * 1024),
-                draft_state_bytes_per_token
-            );
-        }
         Ok(Self {
             model,
             requests: HashMap::new(),
@@ -173,29 +156,7 @@ impl DFlashLaneState {
             materialize,
             page_size,
             total_blocks,
-            draft_state_budget_bytes,
-            draft_state_bytes_per_token,
         })
-    }
-
-    /// Whether one more request of `max_cache_len` tokens fits under the draft
-    /// state budget. A request that does not fit takes the capture-miss path:
-    /// it keeps its target KV hit and plain-decodes.
-    fn can_create_state(&self, max_cache_len: usize) -> bool {
-        if self.draft_state_bytes_per_token == 0 {
-            return true;
-        }
-        let needed = max_cache_len.saturating_mul(self.draft_state_bytes_per_token);
-        let used: usize = self
-            .requests
-            .values()
-            .map(|state| {
-                state
-                    .max_cache_len()
-                    .saturating_mul(self.draft_state_bytes_per_token)
-            })
-            .sum();
-        used.saturating_add(needed) <= self.draft_state_budget_bytes
     }
 
     /// Adopt a matched prefix's pages. The executor has already checked every
@@ -230,14 +191,6 @@ impl DFlashLaneState {
             let max_cache_len =
                 (req.prompt_tokens.len() + req.max_output_tokens + self.model.block_size())
                     .min(self.model.max_position_embeddings());
-            if !self.can_create_state(max_cache_len) {
-                log::debug!(
-                    "Qwen3 DFlash draft state budget is full; {:?} keeps its KV hit but will not \
-                     draft",
-                    req.request_id
-                );
-                continue;
-            }
             let mut state = self.model.new_request_state(max_cache_len)?;
             if let Err(error) = state.restore_pages(pages, cached, block) {
                 log::warn!(
@@ -330,14 +283,6 @@ impl LocalQwen3Lane {
                     (req.prompt_tokens.len() + req.max_output_tokens + dflash.model.block_size())
                         .min(dflash.model.max_position_embeddings());
                 let existing = dflash.requests.remove(&req.request_id);
-                if existing.is_none() && !dflash.can_create_state(max_cache_len) {
-                    log::debug!(
-                        "Qwen3 DFlash draft state budget is full; {:?} will plain-decode",
-                        req.request_id
-                    );
-                    token_offset += req.chunk_tokens;
-                    continue;
-                }
                 let mut state = if let Some(state) = existing {
                     state
                 } else {
