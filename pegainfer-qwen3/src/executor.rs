@@ -1032,12 +1032,6 @@ pub struct Qwen3Executor {
     /// In-flight async prefill state. Populated by the SplitConcurrent step,
     /// consumed by `poll_async_prefill`.
     async_prefill: Option<cudarc::driver::CudaEvent>,
-    /// Bytes the KV budget set aside for request-owned draft state (the pool
-    /// shrink from `dflash_kv_bytes_per_token`). Zero without a drafter.
-    draft_state_budget_bytes: usize,
-    /// Per-token bytes one request's draft state owns; charged against
-    /// `draft_state_budget_bytes`.
-    draft_request_state_bytes_per_token: usize,
     /// Per target block: the SequenceHash whose draft K/V rows are in the paged
     /// draft pool. `None` means the block was never materialized.
     draft_kv_tags: Vec<Option<[u8; 16]>>,
@@ -1164,7 +1158,6 @@ impl Qwen3Executor {
         offload_opts: &Qwen3OffloadOptions,
         max_prefill_tokens: usize,
         dflash_kv_bytes_per_token: usize,
-        dflash_request_state_bytes_per_token: usize,
         memory_options: Qwen3MemoryOptions,
         hedge_scratch_pages: usize,
     ) -> Result<Self> {
@@ -1174,16 +1167,6 @@ impl Qwen3Executor {
             dflash_kv_bytes_per_token,
             memory_options,
         )?;
-        // The pool was shrunk by the draft's per-token term for every pool
-        // block; that is the memory set aside for request-owned draft state.
-        // Charge each request against this budget so shared prefixes (where the
-        // pool only bills one physical copy) cannot allocate more lane state
-        // than was reserved.
-        let draft_state_budget_bytes = crate::sizing::product(&[
-            budget.num_blocks,
-            budget.block_size,
-            dflash_kv_bytes_per_token,
-        ])?;
         let kv_mgr = KvCacheManager::new_with_scratch_pages(
             &model.device_ctx().stream,
             budget.num_layers,
@@ -1275,8 +1258,6 @@ impl Qwen3Executor {
             vllm_compat,
             overlap: None,
             async_prefill: None,
-            draft_state_budget_bytes,
-            draft_request_state_bytes_per_token: dflash_request_state_bytes_per_token,
             draft_kv_tags: vec![None; total_blocks],
             draft_state_requests: HashSet::new(),
             draft_kv_tag_cursor: HashMap::new(),
@@ -1408,17 +1389,14 @@ impl Qwen3Executor {
             let max_verify_batch = *BATCH_BUCKETS.last().unwrap();
             // The draft K/V lives in a paged pool addressed by the target's
             // block IDs; there is no separate side-cache budget.
-            let (
-                draft_kv_bytes_per_token,
-                draft_request_state_bytes_per_token,
-                hedge_scratch_pages,
-            ) = match draft {
+            let (draft_kv_bytes_per_token, hedge_scratch_pages) = match draft {
                 Some(DraftModel::DFlash(path)) => {
                     let reservation = crate::dflash::DFlashMemoryReservation::from_path(
                         path,
                         model.config().logits_rows,
                         max_verify_batch,
                         max_prefill_tokens,
+                        memory_options.page_size,
                     )?;
                     memory_options.kv_cache_memory_margin_bytes = crate::sizing::sum(&[
                         memory_options.kv_cache_memory_margin_bytes,
@@ -1447,11 +1425,7 @@ impl Qwen3Executor {
                         // hedge env must not reserve scratch it cannot use.
                         0
                     };
-                    (
-                        reservation.kv_bytes_per_token,
-                        reservation.request_state_bytes_per_token,
-                        pages,
-                    )
+                    (reservation.kv_bytes_per_token, pages)
                 }
                 Some(DraftModel::Eagle3(path)) => {
                     let reservation = crate::eagle3::Eagle3MemoryReservation::from_path(
@@ -1463,9 +1437,9 @@ impl Qwen3Executor {
                         memory_options.kv_cache_memory_margin_bytes,
                         reservation.fixed_bytes,
                     ])?;
-                    (reservation.kv_bytes_per_token, 0, 0)
+                    (reservation.kv_bytes_per_token, 0)
                 }
-                None => (0, 0, 0),
+                None => (0, 0),
             };
             if hedge_scratch_pages > 0 {
                 let page_bytes = model.kv_page_bytes(memory_options.page_size)?;
@@ -1479,7 +1453,6 @@ impl Qwen3Executor {
                 &offload_options,
                 max_prefill_tokens,
                 draft_kv_bytes_per_token,
-                draft_request_state_bytes_per_token,
                 memory_options,
                 hedge_scratch_pages,
             )?;
@@ -1671,8 +1644,6 @@ impl Qwen3Executor {
             vllm_compat: None,
             overlap: None,
             async_prefill: None,
-            draft_state_budget_bytes: 0,
-            draft_request_state_bytes_per_token: 0,
             draft_kv_tags: Vec::new(),
             draft_state_requests: HashSet::new(),
             draft_kv_tag_cursor: HashMap::new(),
@@ -1839,12 +1810,7 @@ impl Qwen3Executor {
         );
         let meta = match draft {
             DraftModel::DFlash(path) => {
-                let meta = self.primary.load_dflash(
-                    path.to_string(),
-                    self.prefix_cache_requested,
-                    self.draft_state_budget_bytes,
-                    self.draft_request_state_bytes_per_token,
-                )?;
+                let meta = self.primary.load_dflash(path.to_string())?;
                 log::info!(
                     "Qwen3 DFlash speculative decoding enabled: draft block size {}",
                     meta.block_size
@@ -3723,13 +3689,7 @@ impl LocalQwen3Lane {
     /// Load the DFlash draft model into this lane (primary rank only). The draft
     /// model is built here on the worker thread because it reads the co-located
     /// target model's embeddings and head.
-    fn load_dflash(
-        &mut self,
-        draft_path: &str,
-        prefix_cache: bool,
-        draft_state_budget_bytes: usize,
-        draft_request_state_bytes_per_token: usize,
-    ) -> Result<DraftMeta> {
+    fn load_dflash(&mut self, draft_path: &str) -> Result<DraftMeta> {
         let model = DFlashDraftModel::from_safetensors_for_target(
             self.model.device_ctx(),
             draft_path,
@@ -3751,9 +3711,6 @@ impl LocalQwen3Lane {
             self.layout.page_size,
             self.total_blocks,
             self.max_prefill_tokens,
-            prefix_cache,
-            draft_state_budget_bytes,
-            draft_request_state_bytes_per_token,
         )?;
         meta.supports_prefix_cache = true;
         self.dflash = Some(lane);
@@ -4497,13 +4454,6 @@ enum WorkerCommand {
     /// thread because it reads the co-located target model).
     LoadDflash {
         draft_path: String,
-        /// Allocate the paged draft K/V pool. False with `--no-prefix-cache`
-        /// (the request mirror is still materialized for the draft forward).
-        prefix_cache: bool,
-        /// Bytes reserved for request-owned draft state (see
-        /// `Qwen3Executor::draft_state_budget_bytes`).
-        draft_state_budget_bytes: usize,
-        draft_request_state_bytes_per_token: usize,
         resp: channel::Sender<Result<DraftMeta>>,
     },
     /// Load the EAGLE-3 draft model into the primary lane, for the same reason.
@@ -4634,19 +4584,8 @@ impl RankWorker {
                                     let result = lane.resolve_inflight_prefill();
                                     let _ = resp.send(result);
                                 }
-                                WorkerCommand::LoadDflash {
-                                    draft_path,
-                                    prefix_cache,
-                                    draft_state_budget_bytes,
-                                    draft_request_state_bytes_per_token,
-                                    resp,
-                                } => {
-                                    let result = lane.load_dflash(
-                                        &draft_path,
-                                        prefix_cache,
-                                        draft_state_budget_bytes,
-                                        draft_request_state_bytes_per_token,
-                                    );
+                                WorkerCommand::LoadDflash { draft_path, resp } => {
+                                    let result = lane.load_dflash(&draft_path);
                                     let _ = resp.send(result);
                                 }
                                 WorkerCommand::LoadEagle3 { draft_path, resp } => {
@@ -4743,20 +4682,11 @@ impl RankWorker {
 
     /// Load the DFlash draft model into this worker's lane and return its
     /// metadata. Blocks until the worker finishes loading.
-    fn load_dflash(
-        &self,
-        draft_path: String,
-        prefix_cache: bool,
-        draft_state_budget_bytes: usize,
-        draft_request_state_bytes_per_token: usize,
-    ) -> Result<DraftMeta> {
+    fn load_dflash(&self, draft_path: String) -> Result<DraftMeta> {
         let (resp_tx, resp_rx) = channel::bounded(1);
         self.tx
             .send(WorkerCommand::LoadDflash {
                 draft_path,
-                prefix_cache,
-                draft_state_budget_bytes,
-                draft_request_state_bytes_per_token,
                 resp: resp_tx,
             })
             .map_err(|_| anyhow::anyhow!("worker channel closed on load_dflash"))?;

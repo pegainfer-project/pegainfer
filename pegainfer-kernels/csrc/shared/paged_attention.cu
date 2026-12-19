@@ -164,6 +164,32 @@ int batch_prefill_paged_cuda_with_cta_tile_q(
       cta_tile_q_override, /*window_left=*/-1, stream);
 }
 
+// Non-causal paged prefill over split K/V tensors. Used by the DFlash drafter:
+// every query in a draft block attends to the whole prefix plus the entire
+// unverified block, so the mask is kNone rather than kCausal. `window_left`
+// trims the KV start (a sliding-window drafter) and is token-granular, so it
+// does not disturb the page table.
+int batch_prefill_paged_split_noncausal_cuda_with_cta_tile_q(
+    void* q, void* output,
+    void* k_data, void* v_data,
+    int64_t stride_page,
+    int32_t* page_indices, int32_t* page_indptr, int32_t* last_page_len_d,
+    int32_t* q_indptr, int32_t* request_indices, int32_t* qo_tile_indices,
+    int32_t* kv_tile_indices, int32_t* kv_chunk_size_ptr, uint32_t* total_num_rows,
+    int32_t num_qo_heads, int32_t num_kv_heads, int32_t head_dim,
+    int32_t page_size, int32_t seq_len, int32_t batch_size,
+    int32_t padded_batch_size, float sm_scale,
+    int32_t cta_tile_q_override, int32_t window_left, void* stream)
+{
+  return prefill_paged_split_noncausal_launch</*HEAD_DIM=*/128, Variant>(
+      q, output, k_data, v_data, stride_page,
+      page_indices, page_indptr, last_page_len_d, q_indptr,
+      request_indices, qo_tile_indices, kv_tile_indices, kv_chunk_size_ptr,
+      total_num_rows, num_qo_heads, num_kv_heads, head_dim, page_size,
+      seq_len, batch_size, padded_batch_size, sm_scale,
+      cta_tile_q_override, window_left, stream);
+}
+
 // ---------------------------------------------------------------------------
 // Single-request prefill — wraps FlashInfer SinglePrefillWithKVCache.
 //
