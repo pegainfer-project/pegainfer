@@ -138,5 +138,6 @@ These were reproduced in minimal C++ programs and the Rust teardown test, indepe
 - QKV projection fusion and `qkv_rms_norm_rope_cache`: the fused QKV output needs strided downstream norm/RoPE/cache support; the copy-based experiment was slower and was reverted.
 - Decode attention batching across slots, LM-head + ArgMax fusion, and the remaining executor caches (RoPE/IndexCopy/IFA).
 - Batched KV append needs a transpose or a contiguous cache layout because IndexCopy rejects the strided multi-row form.
+- The bucketed executor cache keys workspaces by exact byte size and the norm/embedding/argmax executors by exact row count, keeping one entry per shape until device teardown (nothing is evicted early). The decode soak holds a single row and reads host RSS only; a concurrency-16 sweep should also record host RSS and device memory before the cache is treated as bounded.
 - Paged KV, prefix cache, sampling/logprobs, CANN graph, TP/HCCL, and other model lines.
 - No repository CI; keep the device gates manual.

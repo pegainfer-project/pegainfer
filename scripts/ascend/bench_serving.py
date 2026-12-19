@@ -13,6 +13,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import statistics
 import subprocess
 import time
 import urllib.error
@@ -28,6 +29,8 @@ def main():
     parser.add_argument("--requests", type=int, default=4)
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--max-tokens", type=int, default=32)
+    parser.add_argument("--warmup", type=int, default=2,
+                        help="discarded warmup requests before the measured run")
     parser.add_argument("--binary", default=None)
     args = parser.parse_args()
 
@@ -109,6 +112,8 @@ def main():
                 time.sleep(0.2)
             else:
                 raise TimeoutError("server not ready")
+            for warmup in range(args.warmup):
+                one(-1 - warmup)
             with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
                 results = list(pool.map(one, range(args.requests)))
             report = {
@@ -116,10 +121,14 @@ def main():
                 "requests": args.requests,
                 "concurrency": args.concurrency,
                 "max_tokens": args.max_tokens,
+                "warmup": args.warmup,
                 "results": results,
                 "ttft_ms_mean": sum(r["ttft_ms"] for r in results) / len(results),
                 "tpot_ms_mean": sum(r["tpot_ms"] for r in results) / len(results),
                 "tok_per_s_mean": sum(r["tok_per_s"] for r in results) / len(results),
+                "ttft_ms_median": statistics.median(r["ttft_ms"] for r in results),
+                "tpot_ms_median": statistics.median(r["tpot_ms"] for r in results),
+                "tok_per_s_median": statistics.median(r["tok_per_s"] for r in results),
             }
         finally:
             proc.send_signal(signal.SIGINT)
