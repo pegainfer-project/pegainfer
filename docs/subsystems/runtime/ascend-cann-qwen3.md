@@ -2,7 +2,7 @@
 
 **TL;DR**: Qwen3-0.6B/4B BF16 runs on an Ascend 910B3 through `pegainfer-ascend` (native Rust + AscendCL/ACLNN), using single-device eager execution, greedy decoding, fixed KV slots, chunked prefill, and mixed batches. Both models pass the shared HF golden and HTTP lifecycle gates; the device gates are manual and nothing Ascend runs in the repository's CI. The first release is TP1. The M1 runtime pass adds cached workspaces, one synchronization per forward, grouped prefill through PromptFlashAttentionV3, repeatable executors for norm/embedding/argmax, AddRmsNorm and cross-layer fusion, a fused gate/up GEMM with ClippedSwiglu, and FRACTAL_NZ weights: 0.6B golden drops from 143s to 54s and the serving benchmark reaches about 141 tokens/s with 5.5ms TPOT on the dev pod. Host RSS stays flat over a 1000-step soak.
 
-Last touched: 2026-11
+Last touched: 2026-12
 
 ## Supported profile
 
@@ -69,7 +69,7 @@ The `ops` module wraps ACLNN. Linear weights are packed on the host into FRACTAL
 - **Grouped prefill attention.** Consecutive rows of one slot run through one `aclnnPromptFlashAttentionV3` call with `actualSeqLengths`/`actualSeqLengthsKv` and the fixed `[2048, 2048]` int8 compressed causal mask that `sparse_mode=3` requires (valid for any context; other sides fail ACLNN validation with 561103). Q/out stay row-major and are presented as BNSD through explicit strides; single-row decode groups still use IFA.
 - **Executor cache (partial).** norm, embedding and argmax cache one repeatable executor per `(op, shape, addresses)`; GEMM-family ops already did. RoPE, IndexCopy and IFA still create one-shot executors per call.
 - **Fused normalization and MLP.** residual add + RMSNorm uses `aclnnAddRmsNorm` (also across layer boundaries and before the final norm); gate/up weights are concatenated into `[h, 2i]` and activated with `aclnnClippedSwiglu`.
-- **Benchmark.** `scripts/ascend/bench_serving.py` measures TTFT, TPOT and tokens/s against the release server.
+- **Benchmark.** `scripts/ascend/bench_serving.py` measures TTFT, TPOT and tokens/s against the release server; `scripts/ascend/bench_slots.py` reproduces the concurrency sweep behind the PR table (16 req × 64 tok, slots = concurrency, warm-up + medians).
 
 The Qwen3 scheduler reuses the production `RequestLedger` and step contract. Each request owns a contiguous KV slot; reclaimed slots restart at position 0. Fixed-slot KV storage is `slots × layers × kv_heads × context × head_dim × 2(K,V) × 2(BF16)` bytes, with the kv-head-major layout above. Cancellation reclaims slots while retaining the allocation for reuse.
 
@@ -138,6 +138,6 @@ These were reproduced in minimal C++ programs and the Rust teardown test, indepe
 - QKV projection fusion and `qkv_rms_norm_rope_cache`: the fused QKV output needs strided downstream norm/RoPE/cache support; the copy-based experiment was slower and was reverted.
 - Decode attention batching across slots, LM-head + ArgMax fusion, and the remaining executor caches (RoPE/IndexCopy/IFA).
 - Batched KV append needs a transpose or a contiguous cache layout because IndexCopy rejects the strided multi-row form.
-- The bucketed executor cache keys workspaces by exact byte size and the norm/embedding/argmax executors by exact row count, keeping one entry per shape until device teardown (nothing is evicted early). The decode soak holds a single row and reads host RSS only; a concurrency-16 sweep should also record host RSS and device memory before the cache is treated as bounded.
+- The bucketed executor cache keys workspaces by exact byte size and the norm/embedding/argmax executors by exact row count, keeping one entry per shape until device teardown (nothing is evicted early). The concurrency-16 sweep (`scripts/ascend/bench_slots.py`, 16 req × 64 tok, slots=16) holds host RSS at ~2.2 GiB and device HBM at 6.8 GiB (0.6B) / 14.0 GiB (4B).
 - Paged KV, prefix cache, sampling/logprobs, CANN graph, TP/HCCL, and other model lines.
 - No repository CI; keep the device gates manual.
