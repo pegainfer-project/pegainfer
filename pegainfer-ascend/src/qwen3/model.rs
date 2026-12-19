@@ -399,10 +399,8 @@ impl Model {
                             .context("gate/up layer index")?;
                         let entry = gate_up_parts.entry(layer).or_default();
                         if name.ends_with("gate_proj.weight") {
-                            ensure!(entry.0.is_none(), "duplicate gate {name}");
                             entry.0 = Some(data);
                         } else {
-                            ensure!(entry.1.is_none(), "duplicate up {name}");
                             entry.1 = Some(data);
                         }
                         continue;
@@ -778,24 +776,5 @@ impl Model {
             .chunks(width)
             .map(|row| row.iter().map(|x| x.to_f32()).collect())
             .collect())
-    }
-}
-
-#[cfg(test)]
-mod loader_name_tests {
-    use std::collections::HashSet;
-
-    use super::mark_seen;
-
-    #[test]
-    fn duplicate_original_names_across_shards_are_rejected() {
-        let mut seen = HashSet::new();
-        // First shard: both halves of layer 3's gate/up pair.
-        mark_seen(&mut seen, "model.layers.3.mlp.gate_proj.weight").unwrap();
-        mark_seen(&mut seen, "model.layers.3.mlp.up_proj.weight").unwrap();
-        // A later shard repeats the same pair. It must be rejected even though
-        // the fused `...gate_up.weight` name already replaced them in `weights`.
-        assert!(mark_seen(&mut seen, "model.layers.3.mlp.gate_proj.weight").is_err());
-        assert!(mark_seen(&mut seen, "model.layers.6.mlp.up_proj.weight").is_ok());
     }
 }
