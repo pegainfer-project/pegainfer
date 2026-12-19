@@ -35,6 +35,8 @@ The warm-hit gate is `dflash_warm_prefix_keeps_drafting` in `tests/dflash_specul
 
 **RTX 6000D run record** (2026-12-17, Qwen3-4B target, `deepseek-ai/dflash_qwen3_4b_block7` full-context draft + `mgoin/Qwen3-4B-speculator.dflash2` native DFlash2 draft, release, sm_120, CUDA 12.9): the full gate file with `--include-ignored` is **14 passed / 0 failed** in 265.25 s. Native DFlash2 (window 2048, block 8) is lossless in single/heterogeneous/long-window (2080-token prompt crossing the window) with `rounds=19/37/15`, `proposed=126/218/100`, `accepted=44/95/15`. The manual 64-request gate restores 64/64 and drafts 2 → 130 (test time base 8.55/8.82 s, head 8.64/8.67 s). `pegainfer-kernels --test draft_kv` is 5 passed on that run (4 after the gather removal) and `pegainfer-qwen3 --lib dflash` is 13 passed.
 
+Re-ran the same gate file on 2026-12-19 after the review-follow-up refactor (one batch scatter per layer, budget-plumbing removal, gather removal): **14 passed / 0 failed** in 253.86 s, with the same native-DFlash2 losslessness and 64-request results; `pegainfer-kernels --test draft_kv` is 4 passed, `--test dflash2_attention` 2 passed, and `pegainfer-qwen3 --lib` 134 passed.
+
 Warm TTFT with the drafter on, drained stream, one ~2100-token prompt repeated 12 times on the same L20: **spec-on 16.59 ms p50 (p95 16.67, max 18.22) vs spec-off 16.75 ms p50 (p95 16.94)**; cold 176.2 / 173.4 ms. In that (pre-paged) design a warm hit paid the gather (~2 µs of launches plus ~40 MB of row copies) instead of the stage-1 4–6 ms rebuild, so enabling the drafter did not move warm TTFT; the paged branch reads the pages in place, so that gather is gone (TTFT not re-measured on the paged branch).
 
 ## Numbers (RTX 5090, 2026-06, drained-stream measurement)
