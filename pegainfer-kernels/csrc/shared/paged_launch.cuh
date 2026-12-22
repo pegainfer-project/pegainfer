@@ -62,6 +62,39 @@ static paged_kv_t<KvT, IdType> make_paged_kv(
         /*rope_pos_offset=*/nullptr);
 }
 
+// Split K/V: the draft pool keeps each layer's K and V in their own tensors,
+// not in one fused slab with k/v offsets. The page stride is still
+// `page_size * num_kv_heads * head_dim` for each of them.
+template <typename KvT = DType>
+static paged_kv_t<KvT, IdType> make_paged_kv_split(
+    void*    k_data,
+    void*    v_data,
+    int32_t* page_indices,
+    int32_t* page_indptr,
+    int32_t* last_page_len_d,
+    int32_t  num_kv_heads,
+    int32_t  head_dim,
+    int32_t  page_size,
+    int32_t  batch_size,
+    int64_t  stride_page)
+{
+    KvT* k = reinterpret_cast<KvT*>(k_data);
+    KvT* v = reinterpret_cast<KvT*>(v_data);
+
+    int64_t kv_strides[3] = {
+        stride_page,
+        static_cast<int64_t>(num_kv_heads) * head_dim,
+        static_cast<int64_t>(head_dim),
+    };
+
+    return paged_kv_t<KvT, IdType>(
+        num_kv_heads, page_size, head_dim, batch_size,
+        QKVLayout::kNHD,
+        k, v, kv_strides,
+        page_indices, page_indptr, last_page_len_d,
+        /*rope_pos_offset=*/nullptr);
+}
+
 template <uint32_t HEAD_DIM, typename VariantT, typename KvT = DType>
 static int decode_launch(
     // Q and output
@@ -334,6 +367,121 @@ static int prefill_paged_launch(
                 PosEncodingMode::kNone,
                 /*USE_FP16_QK_REDUCTION=*/false,
                 MaskMode::kCausal,
+                VariantT,
+                BatchPrefillParamsT>(
+                params,
+                /*tmp_v=*/nullptr,
+                /*tmp_s=*/nullptr,
+                /*enable_pdl=*/false,
+                s));
+    });
+    return result;
+  PEGAINFER_FFI_GUARD_END(-1)
+}
+
+// Paged prefill with split K/V tensors and NO mask (MaskMode::kNone).
+//
+// The DFlash drafter runs one block per request where every block position
+// attends to the whole prefix plus the entire (unverified) draft block, so the
+// queries are not causal within the block. FlashInfer's paged prefill already
+// instantiates `MaskMode::kNone`; this launcher exposes it over the drafter's
+// per-layer K/V tensors (see make_paged_kv_split).
+template <uint32_t HEAD_DIM, typename VariantT, typename KvT = DType>
+static int prefill_paged_split_noncausal_launch(
+    // Q and output (HiddenStates col-major: [q_dim, total_seq_len])
+    void*    q,
+    void*    output,
+    // Per-layer K and V page buffers
+    void*    k_data,
+    void*    v_data,
+    int64_t  stride_page,
+    // Paged KV metadata (GPU arrays, concatenated across requests)
+    int32_t* page_indices,
+    int32_t* page_indptr,
+    int32_t* last_page_len_d,
+    // Batch prefill plan metadata (GPU arrays, pre-allocated by Rust)
+    int32_t* q_indptr,
+    int32_t* request_indices,
+    int32_t* qo_tile_indices,
+    int32_t* kv_tile_indices,
+    int32_t* kv_chunk_size_ptr,
+    uint32_t* total_num_rows,
+    // Dimensions
+    int32_t  num_qo_heads,
+    int32_t  num_kv_heads,
+    int32_t  head_dim,
+    int32_t  page_size,
+    int32_t  seq_len,
+    int32_t  batch_size,
+    int32_t  padded_batch_size,
+    float    sm_scale,
+    int32_t  cta_tile_q_override,
+    int32_t  window_left,
+    // Stream
+    void*    stream)
+{
+  PEGAINFER_FFI_GUARD_BEGIN
+    using BatchPrefillParamsT = BatchPrefillPagedParams<DType, KvT, DType, IdType>;
+    auto paged_kv = make_paged_kv_split<KvT>(
+        k_data, v_data,
+        page_indices, page_indptr, last_page_len_d,
+        num_kv_heads, head_dim, page_size, batch_size, stride_page);
+
+    uint32_t q_stride_n = num_qo_heads * head_dim;
+    uint32_t q_stride_h = head_dim;
+
+    BatchPrefillParamsT params(
+        reinterpret_cast<DType*>(q),
+        paged_kv,
+        /*maybe_custom_mask=*/nullptr,
+        q_indptr,
+        /*maybe_mask_indptr=*/nullptr,
+        /*maybe_q_rope_offset=*/nullptr,
+        reinterpret_cast<DType*>(output),
+        /*lse=*/nullptr,
+        /*maybe_alibi_slopes=*/nullptr,
+        num_qo_heads,
+        q_stride_n,
+        q_stride_h,
+        window_left,
+        /*logits_soft_cap=*/0.0f,
+        sm_scale,
+        /*rope_scale=*/1.0f,
+        /*rope_theta=*/1e6f);
+
+    params.request_indices   = request_indices;
+    params.qo_tile_indices   = qo_tile_indices;
+    params.kv_tile_indices   = kv_tile_indices;
+    params.merge_indptr      = nullptr;
+    params.o_indptr          = q_indptr;
+    params.block_valid_mask  = nullptr;
+    params.kv_chunk_size_ptr = kv_chunk_size_ptr;
+    params.max_total_num_rows = seq_len;
+    params.total_num_rows    = total_num_rows;
+    params.padded_batch_size = padded_batch_size;
+    params.partition_kv      = false;
+
+    uint32_t group_size = num_qo_heads / num_kv_heads;
+    int64_t packed_qo_len = static_cast<int64_t>(seq_len) * group_size;
+    uint32_t cta_tile_q = resolve_prefill_cta_tile_q(
+        packed_qo_len, head_dim, cta_tile_q_override);
+    if (cta_tile_q == 0) {
+        pegainfer_ffi_set_last_error("invalid cta_tile_q override");
+        return -1;
+    }
+
+    cudaStream_t s = reinterpret_cast<cudaStream_t>(stream);
+    int result = 0;
+    DISPATCH_CTA_TILE_Q(cta_tile_q, CTA_TILE_Q, {
+        result = static_cast<int>(
+            BatchPrefillWithPagedKVCacheDispatched<
+                /*SAME_KV_STRIDES=*/false,
+                CTA_TILE_Q,
+                /*HEAD_DIM_QK=*/HEAD_DIM,
+                /*HEAD_DIM_VO=*/HEAD_DIM,
+                PosEncodingMode::kNone,
+                /*USE_FP16_QK_REDUCTION=*/false,
+                MaskMode::kNone,
                 VariantT,
                 BatchPrefillParamsT>(
                 params,
