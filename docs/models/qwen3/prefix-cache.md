@@ -37,6 +37,8 @@ The warm-hit gate is `dflash_warm_prefix_keeps_drafting` in `tests/dflash_specul
 
 Re-ran the same gate file on 2026-12-19 after the review-follow-up refactor (one batch scatter per layer, budget-plumbing removal, gather removal): **14 passed / 0 failed** in 253.86 s, with the same native-DFlash2 losslessness and 64-request results; `pegainfer-kernels --test draft_kv` is 4 passed, `--test dflash2_attention` 2 passed, and `pegainfer-qwen3 --lib` 134 passed.
 
+After reserving `VerifyGraphBuffers` in `fixed_bytes` (~849 MiB, margin 2,101 → 2,950 MiB), re-ran on 2026-12-22: **14 passed / 0 failed** in 244.60 s (`draft_kv` 4, `dflash2_attention` 2, `qwen3 --lib` 135); the 64-request gate peaks at **72,165 MiB**, inside the 72,284 MiB 0.85 budget (it was 732 MiB over before the reservation).
+
 Warm TTFT with the drafter on, drained stream, one ~2100-token prompt repeated 12 times on the same L20: **spec-on 16.59 ms p50 (p95 16.67, max 18.22) vs spec-off 16.75 ms p50 (p95 16.94)**; cold 176.2 / 173.4 ms. In that (pre-paged) design a warm hit paid the gather (~2 µs of launches plus ~40 MB of row copies) instead of the stage-1 4–6 ms rebuild, so enabling the drafter did not move warm TTFT; the paged branch reads the pages in place, so that gather is gone (TTFT not re-measured on the paged branch).
 
 ## Numbers (RTX 5090, 2026-06, drained-stream measurement)
