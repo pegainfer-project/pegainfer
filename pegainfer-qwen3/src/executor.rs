@@ -47,7 +47,7 @@ use crate::weights::Qwen3MemoryOptions;
 use crate::weights::Qwen3Model;
 
 mod auto_hedge;
-mod dflash_lane;
+pub(crate) mod dflash_lane;
 pub(crate) mod dflash_prefill;
 mod dflash_sampling;
 mod eagle3_lane;
@@ -298,7 +298,7 @@ fn execute_step_on_lane(
                 .map(|req| req.lora_adapter.as_deref())
                 .collect();
             // A prefix hit already has the matched blocks' draft K/V in the
-            // paged pool; seed the request mirror before deciding eligibility
+            // paged pool; adopt the matched pages before deciding eligibility
             // so a warm request drafts exactly like a cold one.
             lane.restore_dflash_prefix_captures(requests)?;
             // When a drafter is loaded, capture target hidden states for eligible

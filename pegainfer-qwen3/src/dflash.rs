@@ -1137,8 +1137,8 @@ mod tests {
             "draft weights ~1.1GiB + materialize scratch, got {fixed_batch1}"
         );
         assert!(
-            (2_900_000_000..3_120_000_000).contains(&reservation.fixed_bytes),
-            "weights + batched scratch + in-fill pages + materialize, got {}",
+            (4_650_000_000..4_900_000_000).contains(&reservation.fixed_bytes),
+            "weights + batched scratch + in-fill pages + materialize + verify buffers, got {}",
             reservation.fixed_bytes
         );
     }

@@ -236,9 +236,9 @@ impl LocalQwen3Lane {
         })
     }
 
-    /// Materialize each eligible request's prefill chunk into draft K/V. The
-    /// rows go to both the request mirror and the paged pool at the target's
-    /// block slots. Returns the requests that now have a full draft state.
+    /// Materialize each eligible request's prefill chunk into draft K/V at the
+    /// target's paged block slots. Returns the requests that now have a full
+    /// draft state.
     pub(super) fn record_prefill_dflash_context(
         &mut self,
         requests: &[PrefillStepItem],
@@ -737,6 +737,27 @@ pub(super) fn spec_hedge_effective(block_size: usize) -> HedgeGeometry {
         positions,
         chain_spans,
     }
+}
+
+/// Extra verify spans a hedged round can add per request, which the verify
+/// plan's page list must be sized for. Mirrors the lane's `hedge_cap` /
+/// `hedge_branch_count` derivation in [`DFlashLaneState::new`].
+pub(crate) fn hedge_verify_duplicates(
+    uses_markov_head: bool,
+    block_size: usize,
+    max_verify_batch: usize,
+) -> usize {
+    if !uses_markov_head {
+        return 0;
+    }
+    let geometry = spec_hedge_effective(block_size);
+    if geometry.cap == 0 || geometry.positions.is_empty() {
+        return 0;
+    }
+    geometry
+        .positions
+        .len()
+        .min(max_verify_batch.saturating_sub(1))
 }
 
 /// Worst-case scratch KV pages one hedge chain's verify span can touch: the

@@ -156,6 +156,53 @@ impl DFlashMemoryReservation {
         } else {
             0
         };
+
+        // Verify-forward buffers (`VerifyGraphBuffers`) are allocated lazily on
+        // the first verify, after the KV pool has taken the budget; bill them
+        // up front so a high memory utilization cannot OOM a live request.
+        let natural_drafts = if config.anchor_first() {
+            config.block_size
+        } else {
+            config.block_size.saturating_sub(1)
+        };
+        let max_draft_cap = super::max_drafts();
+        let drafts = if max_draft_cap > 0 {
+            natural_drafts.min(max_draft_cap)
+        } else {
+            natural_drafts
+        };
+        let verify_span = drafts.saturating_add(1);
+        let hedge_duplicates = crate::executor::dflash_lane::hedge_verify_duplicates(
+            config.uses_markov_head(),
+            config.block_size,
+            max_decode_batch_size,
+        );
+        // The runtime plan takes `max(total_blocks, max_batch * per-request
+        // pages)`; the per-request bound is the true upper bound on the
+        // concatenated page lists and is known before the pool is sized.
+        let per_request_pages = config
+            .max_position_embeddings
+            .div_ceil(page_size.max(1))
+            .saturating_add(2);
+        let max_total_pages = sizing::product(&[
+            max_decode_batch_size,
+            per_request_pages,
+            hedge_duplicates.saturating_add(1),
+        ])?;
+        let verify_buffers = crate::verify_graph::VerifyGraphBuffers::reservation_bytes(
+            hidden,
+            q_dim,
+            kv_dim,
+            inter,
+            config.logits_rows,
+            config.num_attention_heads,
+            config.num_key_value_heads,
+            max_decode_batch_size,
+            verify_span,
+            capture_layers.max(1),
+            max_total_pages,
+        )?;
+
         Ok(Self {
             kv_bytes_per_token,
             fixed_bytes: sizing::sum(&[
@@ -167,6 +214,7 @@ impl DFlashMemoryReservation {
                 native,
                 selector,
                 sampling,
+                verify_buffers,
             ])?,
             block_size: config.block_size,
             uses_markov_head: config.uses_markov_head(),
