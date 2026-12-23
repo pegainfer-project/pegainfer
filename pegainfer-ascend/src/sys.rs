@@ -18,6 +18,7 @@ pub(crate) const ACL_INT32: u32 = 3;
 pub(crate) const ACL_BF16: u32 = 27;
 
 pub(crate) const ACL_FORMAT_ND: u32 = 2;
+pub(crate) const ACL_FORMAT_FRACTAL_NZ: u32 = 29;
 
 pub(crate) const ACL_MEMCPY_HOST_TO_DEVICE: u32 = 1;
 pub(crate) const ACL_MEMCPY_DEVICE_TO_HOST: u32 = 2;
@@ -106,6 +107,21 @@ unsafe extern "C" {
         executor: *mut *mut aclOpExecutor,
     ) -> aclnnStatus;
     pub(crate) safe fn aclnnMatmul(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclOpExecutor,
+        stream: *mut c_void,
+    ) -> aclnnStatus;
+
+    pub(crate) safe fn aclnnMatmulWeightNzGetWorkspaceSize(
+        self_: *const aclTensor,
+        mat2: *const aclTensor,
+        out: *mut aclTensor,
+        cube_math_type: i8,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub(crate) safe fn aclnnMatmulWeightNz(
         workspace: *mut c_void,
         workspace_size: u64,
         executor: *mut aclOpExecutor,
@@ -244,6 +260,75 @@ unsafe extern "C" {
         executor: *mut *mut aclOpExecutor,
     ) -> aclnnStatus;
     pub(crate) safe fn aclnnIncreFlashAttentionV4(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclOpExecutor,
+        stream: *mut c_void,
+    ) -> aclnnStatus;
+
+    pub(crate) safe fn aclnnPromptFlashAttentionV3GetWorkspaceSize(
+        query: *const aclTensor,
+        key: *const aclTensor,
+        value: *const aclTensor,
+        pse_shift: *const aclTensor,
+        atten_mask: *const aclTensor,
+        actual_seq_lengths: *const aclIntArray,
+        actual_seq_lengths_kv: *const aclIntArray,
+        deq_scale1: *const aclTensor,
+        quant_scale1: *const aclTensor,
+        deq_scale2: *const aclTensor,
+        quant_scale2: *const aclTensor,
+        quant_offset2: *const aclTensor,
+        num_heads: i64,
+        scale_value: f64,
+        pre_tokens: i64,
+        next_tokens: i64,
+        input_layout: *mut c_char,
+        num_key_value_heads: i64,
+        sparse_mode: i64,
+        inner_precise: i64,
+        attention_out: *const aclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub(crate) safe fn aclnnPromptFlashAttentionV3(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclOpExecutor,
+        stream: *mut c_void,
+    ) -> aclnnStatus;
+
+    pub(crate) safe fn aclnnAddRmsNormGetWorkspaceSize(
+        x1: *const aclTensor,
+        x2: *const aclTensor,
+        gamma: *const aclTensor,
+        epsilon: f64,
+        y_out: *const aclTensor,
+        rstd_out: *const aclTensor,
+        x_out: *const aclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub(crate) safe fn aclnnAddRmsNorm(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclOpExecutor,
+        stream: *mut c_void,
+    ) -> aclnnStatus;
+
+    pub(crate) safe fn aclnnClippedSwigluGetWorkspaceSize(
+        x: *const aclTensor,
+        group_index: *const aclTensor,
+        dim: i64,
+        alpha: f64,
+        limit: f64,
+        bias: f64,
+        interleaved: bool,
+        out: *const aclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub(crate) safe fn aclnnClippedSwiglu(
         workspace: *mut c_void,
         workspace_size: u64,
         executor: *mut aclOpExecutor,

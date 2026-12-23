@@ -1,9 +1,11 @@
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::Context;
 use anyhow::Result;
+use anyhow::bail;
 use anyhow::ensure;
 use half::bf16;
 
@@ -14,6 +16,16 @@ use crate::ops;
 use crate::ops::AttentionShape;
 
 type Weight = Arc<Buffer<bf16>>;
+type GateUpParts = HashMap<usize, (Option<Vec<u8>>, Option<Vec<u8>>)>;
+
+/// Reject a checkpoint tensor name seen before. Names are tracked in their
+/// original (pre-fusion) form, so a shard that repeats a gate/up pair is caught
+/// even after the pair has been replaced by `...gate_up.weight` in `weights`.
+fn mark_seen(seen: &mut HashSet<String>, name: &str) -> Result<()> {
+    ensure!(seen.insert(name.to_string()), "duplicate tensor {name}");
+    Ok(())
+}
+
 struct Layer {
     input_norm: Weight,
     post_norm: Weight,
@@ -23,8 +35,7 @@ struct Layer {
     o: Weight,
     q_norm: Weight,
     k_norm: Weight,
-    gate: Weight,
-    up: Weight,
+    gate_up: Weight,
     down: Weight,
     keys: Buffer<bf16>,
     values: Buffer<bf16>,
@@ -57,8 +68,7 @@ struct Scratch {
     kn: Buffer<bf16>,
     v: Buffer<bf16>,
     attn: Buffer<bf16>,
-    gate: Buffer<bf16>,
-    up: Buffer<bf16>,
+    gate_up: Buffer<bf16>,
     activation: Buffer<bf16>,
     selected: Buffer<bf16>,
     logits: Buffer<bf16>,
@@ -74,6 +84,9 @@ pub struct Model {
     final_norm: Weight,
     cos: Arc<Buffer<bf16>>,
     sin: Arc<Buffer<bf16>>,
+    /// Causal mask for PromptFlashAttentionV3, fixed `[2048, 2048]` int8
+    /// (the compressed mask sparse_mode=3 requires, valid for any context).
+    mask: Buffer<i8>,
     scratch: Scratch,
     lengths: Vec<usize>,
     last_output_rows: usize,
@@ -119,6 +132,27 @@ fn transpose(bytes: &[u8], rows: usize, cols: usize) -> Vec<u8> {
     }
     out
 }
+/// Pack a row-major BF16 `[k, n]` matrix into FRACTAL_NZ storage
+/// `[1, ceil(n/16), ceil(k/16)*16, 16]`, matching aclnnMatmulWeightNz.
+fn pack_nz(bytes: &[u8], k: usize, n: usize) -> Vec<u8> {
+    let nblocks = n.div_ceil(16);
+    let kpad = k.div_ceil(16) * 16;
+    let mut out = vec![0u8; nblocks * kpad * 16 * 2];
+    for nb in 0..nblocks {
+        for kk in 0..kpad {
+            for j in 0..16 {
+                let col = nb * 16 + j;
+                let dst = ((nb * kpad + kk) * 16 + j) * 2;
+                if kk < k && col < n {
+                    let src = (kk * n + col) * 2;
+                    out[dst..dst + 2].copy_from_slice(&bytes[src..src + 2]);
+                }
+            }
+        }
+    }
+    out
+}
+
 fn rotary_tables(
     device: &Device,
     context: usize,
@@ -285,7 +319,44 @@ impl Model {
             path.display()
         );
         let mut weights = HashMap::<String, Weight>::new();
+        let mut gate_up_parts = GateUpParts::new();
+        let mut seen_original = HashSet::<String>::new();
         let mut tied_head: Option<Vec<u8>> = None;
+        // Fuse, upload and release completed gate/up pairs as soon as both
+        // halves are seen, so at most one layer's parts stay on the host at
+        // any time instead of the whole model's (several GiB on 4B+).
+        let fuse_ready_pairs =
+            |weights: &mut HashMap<String, Weight>, parts: &mut GateUpParts| -> Result<()> {
+                let ready = parts
+                    .iter()
+                    .filter(|(_, (g, u))| g.is_some() && u.is_some())
+                    .map(|(l, _)| *l)
+                    .collect::<Vec<_>>();
+                for l in ready {
+                    let (gate, up) = parts
+                        .remove(&l)
+                        .with_context(|| format!("missing gate/up for layer {l}"))?;
+                    let gate = gate.with_context(|| format!("missing gate for layer {l}"))?;
+                    let up = up.with_context(|| format!("missing up for layer {l}"))?;
+                    ensure!(
+                        gate.len() == h * i * 2 && up.len() == h * i * 2,
+                        "gate/up size for layer {l}"
+                    );
+                    let mut combined = Vec::with_capacity(2 * h * i * 2);
+                    for row in 0..h {
+                        let range = row * i * 2..(row + 1) * i * 2;
+                        combined.extend_from_slice(&gate[range.clone()]);
+                        combined.extend_from_slice(&up[range]);
+                    }
+                    drop(gate);
+                    drop(up);
+                    weights.insert(
+                        format!("model.layers.{l}.mlp.gate_up.weight"),
+                        Arc::new(device.from_bytes(&pack_nz(&combined, h, 2 * i))?),
+                    );
+                }
+                Ok(())
+            };
         for file in files {
             let handle = std::fs::File::open(&file)?;
             // Checkpoints must remain immutable for the lifetime of this mapping.
@@ -293,7 +364,7 @@ impl Model {
             let tensors = safetensors::SafeTensors::deserialize(&map)?;
             for name in tensors.names() {
                 if let Some(shape) = specs.get(name) {
-                    ensure!(!weights.contains_key(name), "duplicate tensor {name}");
+                    mark_seen(&mut seen_original, name)?;
                     let t = tensors.tensor(name)?;
                     ensure!(
                         t.shape() == shape && t.dtype() == safetensors::Dtype::BF16,
@@ -301,15 +372,38 @@ impl Model {
                         t.dtype(),
                         t.shape()
                     );
-                    let data = if name == "lm_head.weight" {
-                        transpose(t.data(), c.decodable_vocab, h)
-                    } else if is_linear(name) {
+                    let gate_or_up = name.ends_with(".mlp.gate_proj.weight")
+                        || name.ends_with(".mlp.up_proj.weight");
+                    let data = if gate_or_up {
+                        // Keep raw [h, i] so gate/up can be concatenated
+                        // before packing.
                         transpose(t.data(), shape[0], shape[1])
+                    } else if name == "lm_head.weight" {
+                        let raw = transpose(t.data(), c.decodable_vocab, h);
+                        pack_nz(&raw, h, c.decodable_vocab)
+                    } else if is_linear(name) {
+                        let raw = transpose(t.data(), shape[0], shape[1]);
+                        pack_nz(&raw, shape[1], shape[0])
                     } else {
                         t.data().to_vec()
                     };
                     if name == "model.embed_tokens.weight" && c.tie_word_embeddings {
-                        tied_head = Some(transpose(t.data(), c.decodable_vocab, h));
+                        let raw = transpose(t.data(), c.decodable_vocab, h);
+                        tied_head = Some(pack_nz(&raw, h, c.decodable_vocab));
+                    }
+                    if gate_or_up {
+                        let layer = name
+                            .split('.')
+                            .nth(2)
+                            .and_then(|value| value.parse::<usize>().ok())
+                            .context("gate/up layer index")?;
+                        let entry = gate_up_parts.entry(layer).or_default();
+                        if name.ends_with("gate_proj.weight") {
+                            entry.0 = Some(data);
+                        } else {
+                            entry.1 = Some(data);
+                        }
+                        continue;
                     }
                     weights.insert(
                         name.to_string(),
@@ -321,9 +415,21 @@ impl Model {
                     );
                 }
             }
+            // Drain pairs completed by this shard before reading the next one.
+            fuse_ready_pairs(&mut weights, &mut gate_up_parts)?;
         }
         for name in specs.keys() {
+            if name.ends_with(".mlp.gate_proj.weight") || name.ends_with(".mlp.up_proj.weight") {
+                continue;
+            }
             ensure!(weights.contains_key(name), "missing tensor {name}");
+        }
+        // Whatever the shards left incomplete (gate/up split across files).
+        fuse_ready_pairs(&mut weights, &mut gate_up_parts)?;
+        for l in 0..c.num_hidden_layers {
+            if !weights.contains_key(&format!("model.layers.{l}.mlp.gate_up.weight")) {
+                bail!("missing gate/up for layer {l}");
+            }
         }
         let embedding = weights.remove("model.embed_tokens.weight").unwrap();
         let head = if c.tie_word_embeddings {
@@ -356,8 +462,7 @@ impl Model {
                 o: take("self_attn.o_proj"),
                 q_norm: take("self_attn.q_norm"),
                 k_norm: take("self_attn.k_norm"),
-                gate: take("mlp.gate_proj"),
-                up: take("mlp.up_proj"),
+                gate_up: take("mlp.gate_up"),
                 down: take("mlp.down_proj"),
                 keys: device.alloc(kv_elements)?,
                 values: device.alloc(kv_elements)?,
@@ -378,14 +483,26 @@ impl Model {
             kn: device.alloc(max_rows * k)?,
             v: device.alloc(max_rows * k)?,
             attn: device.alloc(max_rows * q)?,
-            gate: device.alloc(max_rows * i)?,
-            up: device.alloc(max_rows * i)?,
+            gate_up: device.alloc(max_rows * 2 * i)?,
             activation: device.alloc(max_rows * i)?,
             selected: device.alloc(max_rows * h)?,
             logits: device.alloc(max_rows * c.decodable_vocab)?,
             predictions: device.alloc(max_rows)?,
         };
         let (cos, sin) = rotary_tables(&device, options.max_context, c.head_dim, c.rope_theta)?;
+        // PFA V3 sparse_mode=3 requires the fixed compressed [2048, 2048]
+        // causal mask: any other side fails ACLNN mask validation with
+        // 561103 (validated in aclnn-smoke: [4096, 4096] is rejected even for
+        // short queries). The compressed mask covers any context length.
+        let mask_dim = 2048;
+        let mut causal = vec![0i8; mask_dim * mask_dim];
+        for i in 0..mask_dim {
+            let row = i * mask_dim;
+            for j in (i + 1)..mask_dim {
+                causal[row + j] = 1;
+            }
+        }
+        let mask = device.from_slice(&causal)?;
         device.synchronize()?;
         Ok(Self {
             device,
@@ -397,6 +514,7 @@ impl Model {
             final_norm,
             cos: Arc::new(cos),
             sin: Arc::new(sin),
+            mask,
             scratch,
             lengths: vec![0; options.slots],
             last_output_rows: 0,
@@ -467,6 +585,7 @@ impl Model {
         let d = &self.device;
         let cos = Arc::clone(&self.cos);
         let sin = Arc::clone(&self.sin);
+        let mask = &self.mask;
         s.ids
             .write(&input.iter().map(|t| t.token).collect::<Vec<_>>())?;
         s.slots
@@ -502,18 +621,35 @@ impl Model {
         )?;
         for (idx, layer) in self.layers.iter_mut().enumerate() {
             let step = || -> Result<()> {
-                ops::norm(
-                    d,
-                    &s.hidden,
-                    &layer.input_norm,
-                    &mut s.norm,
-                    rows,
-                    h,
-                    c.rms_norm_eps,
-                )?;
-                ops::gemm(d, &layer.q, &s.norm, &mut s.q, rows, q, h)?;
-                ops::gemm(d, &layer.k, &s.norm, &mut s.k, rows, k, h)?;
-                ops::gemm(d, &layer.v, &s.norm, &mut s.v, rows, k, h)?;
+                // The MLP residual of the previous layer is still in
+                // s.residual / s.projected. Fuse its add with this layer's
+                // input norm; layer 0 takes the embedding hidden state.
+                if idx == 0 {
+                    ops::norm(
+                        d,
+                        &s.hidden,
+                        &layer.input_norm,
+                        &mut s.norm,
+                        rows,
+                        h,
+                        c.rms_norm_eps,
+                    )?;
+                } else {
+                    ops::add_norm(
+                        d,
+                        &s.residual,
+                        &s.projected,
+                        &layer.input_norm,
+                        &mut s.hidden,
+                        &mut s.norm,
+                        rows,
+                        h,
+                        c.rms_norm_eps,
+                    )?;
+                }
+                ops::gemm_nz(d, &layer.q, &s.norm, &mut s.q, rows, q, h)?;
+                ops::gemm_nz(d, &layer.k, &s.norm, &mut s.k, rows, k, h)?;
+                ops::gemm_nz(d, &layer.v, &s.norm, &mut s.v, rows, k, h)?;
                 ops::norm(
                     d,
                     &s.q,
@@ -555,7 +691,7 @@ impl Model {
                     &s.positions,
                     shape,
                 )?;
-                ops::attention(
+                ops::attention_grouped(
                     d,
                     &s.qn,
                     &layer.keys,
@@ -564,32 +700,36 @@ impl Model {
                     &host_slots,
                     &host_positions,
                     shape,
+                    mask,
                 )?;
-                ops::gemm(d, &layer.o, &s.attn, &mut s.projected, rows, h, q)?;
-                ops::add(d, &s.hidden, &s.projected, &mut s.residual, rows * h)?;
-                ops::norm(
+                ops::gemm_nz(d, &layer.o, &s.attn, &mut s.projected, rows, h, q)?;
+                ops::add_norm(
                     d,
-                    &s.residual,
+                    &s.hidden,
+                    &s.projected,
                     &layer.post_norm,
+                    &mut s.residual,
                     &mut s.norm,
                     rows,
                     h,
                     c.rms_norm_eps,
                 )?;
-                ops::gemm(d, &layer.gate, &s.norm, &mut s.gate, rows, i, h)?;
-                ops::gemm(d, &layer.up, &s.norm, &mut s.up, rows, i, h)?;
-                ops::silu(d, &s.gate, &s.up, &mut s.activation, rows * i)?;
-                ops::gemm(d, &layer.down, &s.activation, &mut s.projected, rows, h, i)?;
-                ops::add(d, &s.residual, &s.projected, &mut s.hidden, rows * h)?;
+                ops::gemm_nz(d, &layer.gate_up, &s.norm, &mut s.gate_up, rows, 2 * i, h)?;
+                ops::swiglu(d, &s.gate_up, &mut s.activation, rows, i)?;
+                ops::gemm_nz(d, &layer.down, &s.activation, &mut s.projected, rows, h, i)?;
+                // Leave residual+projected for the next layer's AddRmsNorm,
+                // or for the final AddRmsNorm after the loop.
                 Ok(())
             };
             let mut step = step;
             step().with_context(|| format!("Ascend Qwen3 layer {idx}"))?;
         }
-        ops::norm(
+        ops::add_norm(
             d,
-            &s.hidden,
+            &s.residual,
+            &s.projected,
             &self.final_norm,
+            &mut s.hidden,
             &mut s.norm,
             rows,
             h,
@@ -604,7 +744,7 @@ impl Model {
             h,
             rows,
         )?;
-        ops::gemm(
+        ops::gemm_nz(
             d,
             &self.head,
             &s.selected,
@@ -620,6 +760,8 @@ impl Model {
             outputs.len(),
             c.decodable_vocab,
         )?;
+        // `Buffer::read` synchronizes the stream and releases the deferred
+        // descriptors at the sampling boundary — one sync per forward, not two.
         let ids = s.predictions.read(outputs.len())?;
         self.lengths = next;
         self.last_output_rows = outputs.len();
