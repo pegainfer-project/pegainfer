@@ -23,6 +23,7 @@ use pegainfer_core::weight_loader::WeightPrefetch;
 use pegainfer_core::weight_loader::deserialize_shards;
 use pegainfer_core::weight_loader::load_shard_info_fixed;
 use pegainfer_core::weight_loader::mmap_shards;
+use pegainfer_kernels::ops::uses_matvec_for_aligned_projection;
 use pegainfer_kv_cache::KvBuffer;
 use safetensors::SafeTensors;
 
@@ -639,9 +640,9 @@ impl Qwen35Model {
             tune_if_nonempty(ctx, &linear_qkvz_samples, linear_qkv + linear_z, n)?;
             tune_if_nonempty(ctx, &linear_ba_samples, 2 * linear_ba, n)?;
             tune_if_nonempty(ctx, &linear_out_samples, hidden, n)?;
-            crate::ops::gemm_lt_tune(ctx, &gate_up_samples, 2 * intermediate, n)?;
-            crate::ops::gemm_lt_tune(ctx, &down_samples, hidden, n)?;
-            crate::ops::gemm_lt_tune(ctx, &lm_head_samples, vocab, n)?;
+            tune_if_nonempty(ctx, &gate_up_samples, 2 * intermediate, n)?;
+            tune_if_nonempty(ctx, &down_samples, hidden, n)?;
+            tune_if_nonempty(ctx, &lm_head_samples, vocab, n)?;
         }
         for target in &self.candidate_decode {
             target.prepare(self)?;
@@ -767,7 +768,12 @@ fn tune_if_nonempty(
     rows: usize,
     n: usize,
 ) -> Result<()> {
-    if samples.is_empty() {
+    let Some((weight, _)) = samples.first() else {
+        return Ok(());
+    };
+    // These projections use CUDA allocation bases. A whole-row offset also
+    // preserves 16-byte alignment when the BF16 matvec accepts K.
+    if uses_matvec_for_aligned_projection(rows, n, weight.cols) {
         return Ok(());
     }
     crate::ops::gemm_lt_tune(ctx, samples, rows, n)
