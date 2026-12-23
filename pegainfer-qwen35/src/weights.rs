@@ -23,8 +23,6 @@ use pegainfer_core::weight_loader::WeightPrefetch;
 use pegainfer_core::weight_loader::deserialize_shards;
 use pegainfer_core::weight_loader::load_shard_info_fixed;
 use pegainfer_core::weight_loader::mmap_shards;
-use pegainfer_kernels::ops::NumericPolicy;
-use pegainfer_kernels::ops::numeric_policy;
 use pegainfer_kernels::ops::uses_matvec_for_aligned_projection;
 use pegainfer_kv_cache::KvBuffer;
 use safetensors::SafeTensors;
@@ -775,9 +773,7 @@ fn tune_if_nonempty(
     };
     // These projections use CUDA allocation bases. A whole-row offset also
     // preserves 16-byte alignment when the BF16 matvec accepts K.
-    if numeric_policy() == NumericPolicy::Tuned
-        && uses_matvec_for_aligned_projection(rows, n, weight.cols)
-    {
+    if uses_matvec_for_aligned_projection(rows, n, weight.cols) {
         return Ok(());
     }
     crate::ops::gemm_lt_tune(ctx, samples, rows, n)
