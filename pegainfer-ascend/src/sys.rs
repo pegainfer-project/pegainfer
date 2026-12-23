@@ -15,9 +15,11 @@ pub(crate) const ACL_SUCCESS: aclError = 0;
 pub(crate) const ACL_FLOAT: u32 = 0;
 pub(crate) const ACL_INT8: u32 = 2;
 pub(crate) const ACL_INT32: u32 = 3;
+pub(crate) const ACL_INT64: u32 = 9;
 pub(crate) const ACL_BF16: u32 = 27;
 
 pub(crate) const ACL_FORMAT_ND: u32 = 2;
+pub(crate) const ACL_FORMAT_FRACTAL_NZ: u32 = 29;
 
 pub(crate) const ACL_MEMCPY_HOST_TO_DEVICE: u32 = 1;
 pub(crate) const ACL_MEMCPY_DEVICE_TO_HOST: u32 = 2;
@@ -106,6 +108,21 @@ unsafe extern "C" {
         executor: *mut *mut aclOpExecutor,
     ) -> aclnnStatus;
     pub(crate) safe fn aclnnMatmul(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclOpExecutor,
+        stream: *mut c_void,
+    ) -> aclnnStatus;
+
+    pub(crate) safe fn aclnnMatmulWeightNzGetWorkspaceSize(
+        self_: *const aclTensor,
+        mat2: *const aclTensor,
+        out: *mut aclTensor,
+        cube_math_type: i8,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub(crate) safe fn aclnnMatmulWeightNz(
         workspace: *mut c_void,
         workspace_size: u64,
         executor: *mut aclOpExecutor,
@@ -250,6 +267,75 @@ unsafe extern "C" {
         stream: *mut c_void,
     ) -> aclnnStatus;
 
+    pub(crate) safe fn aclnnPromptFlashAttentionV3GetWorkspaceSize(
+        query: *const aclTensor,
+        key: *const aclTensor,
+        value: *const aclTensor,
+        pse_shift: *const aclTensor,
+        atten_mask: *const aclTensor,
+        actual_seq_lengths: *const aclIntArray,
+        actual_seq_lengths_kv: *const aclIntArray,
+        deq_scale1: *const aclTensor,
+        quant_scale1: *const aclTensor,
+        deq_scale2: *const aclTensor,
+        quant_scale2: *const aclTensor,
+        quant_offset2: *const aclTensor,
+        num_heads: i64,
+        scale_value: f64,
+        pre_tokens: i64,
+        next_tokens: i64,
+        input_layout: *mut c_char,
+        num_key_value_heads: i64,
+        sparse_mode: i64,
+        inner_precise: i64,
+        attention_out: *const aclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub(crate) safe fn aclnnPromptFlashAttentionV3(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclOpExecutor,
+        stream: *mut c_void,
+    ) -> aclnnStatus;
+
+    pub(crate) safe fn aclnnAddRmsNormGetWorkspaceSize(
+        x1: *const aclTensor,
+        x2: *const aclTensor,
+        gamma: *const aclTensor,
+        epsilon: f64,
+        y_out: *const aclTensor,
+        rstd_out: *const aclTensor,
+        x_out: *const aclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub(crate) safe fn aclnnAddRmsNorm(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclOpExecutor,
+        stream: *mut c_void,
+    ) -> aclnnStatus;
+
+    pub(crate) safe fn aclnnClippedSwigluGetWorkspaceSize(
+        x: *const aclTensor,
+        group_index: *const aclTensor,
+        dim: i64,
+        alpha: f64,
+        limit: f64,
+        bias: f64,
+        interleaved: bool,
+        out: *const aclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub(crate) safe fn aclnnClippedSwiglu(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclOpExecutor,
+        stream: *mut c_void,
+    ) -> aclnnStatus;
+
     pub(crate) safe fn aclnnArgMaxGetWorkspaceSize(
         self_: *const aclTensor,
         dim: i64,
@@ -259,6 +345,113 @@ unsafe extern "C" {
         executor: *mut *mut aclOpExecutor,
     ) -> aclnnStatus;
     pub(crate) safe fn aclnnArgMax(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclOpExecutor,
+        stream: *mut c_void,
+    ) -> aclnnStatus;
+
+    pub(crate) safe fn aclnnRopeWithSinCosCacheGetWorkspaceSize(
+        positions: *const aclTensor,
+        query_in: *const aclTensor,
+        key_in: *const aclTensor,
+        cos_sin_cache: *const aclTensor,
+        mrope_section: *const aclIntArray,
+        head_size: i64,
+        is_neox_style: bool,
+        query_out: *mut aclTensor,
+        key_out: *mut aclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub(crate) safe fn aclnnRopeWithSinCosCache(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclOpExecutor,
+        stream: *mut c_void,
+    ) -> aclnnStatus;
+
+    pub(crate) safe fn aclnnQkvRmsNormRopeCacheGetWorkspaceSize(
+        qkv: *const aclTensor,
+        q_gamma: *const aclTensor,
+        k_gamma: *const aclTensor,
+        cos: *const aclTensor,
+        sin: *const aclTensor,
+        index: *const aclTensor,
+        q_out: *mut aclTensor,
+        k_cache: *mut aclTensor,
+        v_cache: *mut aclTensor,
+        k_scale: *const aclTensor,
+        v_scale: *const aclTensor,
+        k_offset: *const aclTensor,
+        v_offset: *const aclTensor,
+        qkv_size: *const aclIntArray,
+        head_nums: *const aclIntArray,
+        epsilon: f64,
+        cache_mode: *mut c_char,
+        q_out_before_quant: *const aclTensor,
+        k_out_before_quant: *const aclTensor,
+        v_out_before_quant: *const aclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub(crate) safe fn aclnnQkvRmsNormRopeCache(
+        workspace: *mut c_void,
+        workspace_size: u64,
+        executor: *mut aclOpExecutor,
+        stream: *mut c_void,
+    ) -> aclnnStatus;
+
+    pub(crate) safe fn aclnnFusedInferAttentionScoreV4GetWorkspaceSize(
+        query: *const aclTensor,
+        key: *const aclTensorList,
+        value: *const aclTensorList,
+        pse_shift: *const aclTensor,
+        atten_mask: *const aclTensor,
+        actual_seq_lengths: *const aclIntArray,
+        actual_seq_lengths_kv: *const aclIntArray,
+        deq_scale1: *const aclTensor,
+        quant_scale1: *const aclTensor,
+        deq_scale2: *const aclTensor,
+        quant_scale2: *const aclTensor,
+        quant_offset2: *const aclTensor,
+        antiquant_scale: *const aclTensor,
+        antiquant_offset: *const aclTensor,
+        block_table: *const aclTensor,
+        query_padding_size: *const aclTensor,
+        kv_padding_size: *const aclTensor,
+        key_antiquant_scale: *const aclTensor,
+        key_antiquant_offset: *const aclTensor,
+        value_antiquant_scale: *const aclTensor,
+        value_antiquant_offset: *const aclTensor,
+        key_shared_prefix: *const aclTensor,
+        value_shared_prefix: *const aclTensor,
+        actual_shared_prefix_len: *const aclIntArray,
+        query_rope: *const aclTensor,
+        key_rope: *const aclTensor,
+        key_rope_antiquant_scale: *const aclTensor,
+        dequant_scale_query: *const aclTensor,
+        learnable_sink: *const aclTensor,
+        num_heads: i64,
+        scale_value: f64,
+        pre_tokens: i64,
+        next_tokens: i64,
+        input_layout: *mut c_char,
+        num_key_value_heads: i64,
+        sparse_mode: i64,
+        inner_precise: i64,
+        block_size: i64,
+        antiquant_mode: i64,
+        softmax_lse_flag: bool,
+        key_antiquant_mode: i64,
+        value_antiquant_mode: i64,
+        query_quant_mode: i64,
+        attention_out: *const aclTensor,
+        softmax_lse: *const aclTensor,
+        workspace_size: *mut u64,
+        executor: *mut *mut aclOpExecutor,
+    ) -> aclnnStatus;
+    pub(crate) safe fn aclnnFusedInferAttentionScoreV4(
         workspace: *mut c_void,
         workspace_size: u64,
         executor: *mut aclOpExecutor,

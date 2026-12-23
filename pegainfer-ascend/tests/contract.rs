@@ -273,67 +273,296 @@ fn attention_matches_reference() -> Result<()> {
     Ok(())
 }
 
+/// PromptFlashAttentionV3 grouping must agree with the per-row IFA path on
+/// the same cache, including a non-zero prefix and multi-row query.
+#[test]
+#[ignore = "requires an explicitly selected Ascend device"]
+fn attention_grouped_matches_ifa() -> Result<()> {
+    let device = Device::new(0)?;
+    let (heads, kv_heads, dim, context, capacity) = (4usize, 2usize, 128usize, 64usize, 1usize);
+    let rows = 4usize;
+    let start = 2usize;
+    let keys = fill(capacity * context * kv_heads * dim, 301);
+    let values = fill(capacity * context * kv_heads * dim, 302);
+    let q = fill(rows * heads * dim, 303);
+    let dk = device.from_slice(&keys)?;
+    let dv = device.from_slice(&values)?;
+    let dq = device.from_slice(&q)?;
+    let mut out_ifa = device.alloc::<bf16>(rows * heads * dim)?;
+    let mut out_pfa = device.alloc::<bf16>(rows * heads * dim)?;
+    let slots = vec![0i32; rows];
+    let positions = (start..start + rows).map(|p| p as i32).collect::<Vec<_>>();
+    let shape = ops::AttentionShape {
+        rows,
+        heads,
+        kv_heads,
+        dim,
+        context,
+        capacity,
+    };
+    ops::attention(
+        &device,
+        &dq,
+        &dk,
+        &dv,
+        &mut out_ifa,
+        &slots,
+        &positions,
+        shape,
+    )?;
+    let mask_dim = 2048usize;
+    let mut mask = vec![0i8; mask_dim * mask_dim];
+    for i in 0..mask_dim {
+        for j in (i + 1)..mask_dim {
+            mask[i * mask_dim + j] = 1;
+        }
+    }
+    let dmask = device.from_slice(&mask)?;
+    ops::attention_grouped(
+        &device,
+        &dq,
+        &dk,
+        &dv,
+        &mut out_pfa,
+        &slots,
+        &positions,
+        shape,
+        &dmask,
+    )?;
+    let a = out_ifa.read(rows * heads * dim)?;
+    let b = out_pfa.read(rows * heads * dim)?;
+    let worst = a
+        .iter()
+        .zip(&b)
+        .map(|(x, y)| (x.to_f32() - y.to_f32()).abs())
+        .fold(0.0f32, f32::max);
+    ensure!(worst < 0.01, "PFA vs IFA max abs error {worst}");
+    println!("attention grouped vs IFA max_abs={worst}");
+    Ok(())
+}
+
+/// Long-context regression: grouped prefill must work past the 2048-side of
+/// the compressed PFA mask. The mask stays fixed at [2048, 2048] for any
+/// context; sizing it to the context fails ACLNN validation (561103).
+#[test]
+#[ignore = "requires an explicitly selected Ascend device"]
+fn attention_grouped_beyond_mask_side() -> Result<()> {
+    let device = Device::new(0)?;
+    let (heads, kv_heads, dim, context, capacity) = (4usize, 2usize, 128usize, 3000usize, 1usize);
+    let rows = 4usize;
+    let start = 2990usize;
+    let keys = fill(capacity * context * kv_heads * dim, 311);
+    let values = fill(capacity * context * kv_heads * dim, 312);
+    let q = fill(rows * heads * dim, 313);
+    let dk = device.from_slice(&keys)?;
+    let dv = device.from_slice(&values)?;
+    let dq = device.from_slice(&q)?;
+    let mut out_ifa = device.alloc::<bf16>(rows * heads * dim)?;
+    let mut out_pfa = device.alloc::<bf16>(rows * heads * dim)?;
+    let slots = vec![0i32; rows];
+    let positions = (start..start + rows).map(|p| p as i32).collect::<Vec<_>>();
+    let shape = ops::AttentionShape {
+        rows,
+        heads,
+        kv_heads,
+        dim,
+        context,
+        capacity,
+    };
+    ops::attention(
+        &device,
+        &dq,
+        &dk,
+        &dv,
+        &mut out_ifa,
+        &slots,
+        &positions,
+        shape,
+    )?;
+    let mask_dim = 2048usize;
+    let mut mask = vec![0i8; mask_dim * mask_dim];
+    for i in 0..mask_dim {
+        for j in (i + 1)..mask_dim {
+            mask[i * mask_dim + j] = 1;
+        }
+    }
+    let dmask = device.from_slice(&mask)?;
+    ops::attention_grouped(
+        &device,
+        &dq,
+        &dk,
+        &dv,
+        &mut out_pfa,
+        &slots,
+        &positions,
+        shape,
+        &dmask,
+    )?;
+    let a = out_ifa.read(rows * heads * dim)?;
+    let b = out_pfa.read(rows * heads * dim)?;
+    let worst = a
+        .iter()
+        .zip(&b)
+        .map(|(x, y)| (x.to_f32() - y.to_f32()).abs())
+        .fold(0.0f32, f32::max);
+    ensure!(worst < 0.01, "PFA vs IFA max abs error {worst}");
+    println!("attention grouped past mask side max_abs={worst}");
+    Ok(())
+}
+
+/// AddRmsNorm must agree with the unfused add + norm path.
+#[test]
+#[ignore = "requires an explicitly selected Ascend device"]
+fn add_norm_matches_add_then_norm() -> Result<()> {
+    let device = Device::new(0)?;
+    let (rows, h) = (4usize, 1024usize);
+    let eps = 1e-6f32;
+    let a = fill(rows * h, 501);
+    let b = fill(rows * h, 502);
+    let gamma = fill(h, 503);
+    let da = device.from_slice(&a)?;
+    let db = device.from_slice(&b)?;
+    let dg = device.from_slice(&gamma)?;
+    let mut fused_x = device.alloc::<bf16>(rows * h)?;
+    let mut fused_y = device.alloc::<bf16>(rows * h)?;
+    ops::add_norm(
+        &device,
+        &da,
+        &db,
+        &dg,
+        &mut fused_x,
+        &mut fused_y,
+        rows,
+        h,
+        eps,
+    )?;
+    let mut plain_x = device.alloc::<bf16>(rows * h)?;
+    let mut plain_y = device.alloc::<bf16>(rows * h)?;
+    ops::add(&device, &da, &db, &mut plain_x, rows * h)?;
+    ops::norm(&device, &plain_x, &dg, &mut plain_y, rows, h, eps)?;
+    let fx = fused_x.read(rows * h)?;
+    let fy = fused_y.read(rows * h)?;
+    let px = plain_x.read(rows * h)?;
+    let py = plain_y.read(rows * h)?;
+    let x_err = fx
+        .iter()
+        .zip(&px)
+        .map(|(l, r)| (l.to_f32() - r.to_f32()).abs())
+        .fold(0.0f32, f32::max);
+    let y_err = fy
+        .iter()
+        .zip(&py)
+        .map(|(l, r)| (l.to_f32() - r.to_f32()).abs())
+        .fold(0.0f32, f32::max);
+    ensure!(
+        x_err < 0.05 && y_err < 0.05,
+        "add_norm x_err={x_err} y_err={y_err}"
+    );
+    println!("add_norm vs add+norm x_err={x_err} y_err={y_err}");
+    Ok(())
+}
+
+/// Clipped SwiGLU on the concatenated gate/up matrix must agree with the
+/// separate SiLU + Mul path.
+#[test]
+#[ignore = "requires an explicitly selected Ascend device"]
+fn swiglu_matches_silu_mul() -> Result<()> {
+    let device = Device::new(0)?;
+    let (rows, i) = (4usize, 128usize);
+    let gate = fill(rows * i, 601);
+    let up = fill(rows * i, 602);
+    let mut x = vec![bf16::ZERO; rows * 2 * i];
+    for row in 0..rows {
+        x[row * 2 * i..row * 2 * i + i].copy_from_slice(&gate[row * i..(row + 1) * i]);
+        x[row * 2 * i + i..(row + 1) * 2 * i].copy_from_slice(&up[row * i..(row + 1) * i]);
+    }
+    let dx = device.from_slice(&x)?;
+    let dg = device.from_slice(&gate)?;
+    let du = device.from_slice(&up)?;
+    let mut out = device.alloc::<bf16>(rows * i)?;
+    let mut want = device.alloc::<bf16>(rows * i)?;
+    ops::swiglu(&device, &dx, &mut out, rows, i)?;
+    ops::silu(&device, &dg, &du, &mut want, rows * i)?;
+    let got = out.read(rows * i)?;
+    let reference = want.read(rows * i)?;
+    let worst = got
+        .iter()
+        .zip(&reference)
+        .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+        .fold(0.0f32, f32::max);
+    ensure!(worst < 0.05, "swiglu vs silu*mul max abs error {worst}");
+    println!("swiglu vs silu*mul max_abs={worst}");
+    Ok(())
+}
+
 #[test]
 #[ignore = "requires an explicitly selected Ascend device"]
 fn rope_matches_reference_for_positions() -> Result<()> {
     let device = Device::new(0)?;
     let (rows, q_heads, kv_heads, dim, context) = (2usize, 2usize, 1usize, 128usize, 8usize);
     let theta = 1e6f32;
-    let mut cos = vec![bf16::ZERO; context * dim];
-    let mut sin = vec![bf16::ZERO; context * dim];
+    // RopeWithSinCosCache rows are [cos(dim/2) | sin(dim/2)].
+    let mut table = vec![bf16::ZERO; context * dim];
     for pos in 0..context {
         for d in 0..dim / 2 {
             let freq = 1.0 / (theta as f64).powf((2 * d) as f64 / dim as f64);
             let a = pos as f64 * freq;
-            let c = bf16::from_f32(a.cos() as f32);
-            let s = bf16::from_f32(a.sin() as f32);
-            cos[pos * dim + d] = c;
-            cos[pos * dim + d + dim / 2] = c;
-            sin[pos * dim + d] = s;
-            sin[pos * dim + d + dim / 2] = s;
+            table[pos * dim + d] = bf16::from_f32(a.cos() as f32);
+            table[pos * dim + dim / 2 + d] = bf16::from_f32(a.sin() as f32);
         }
     }
-    let cosr: Vec<f32> = cos.iter().map(|x| x.to_f32()).collect();
-    let sinr: Vec<f32> = sin.iter().map(|x| x.to_f32()).collect();
+    let table_r: Vec<f32> = table.iter().map(|x| x.to_f32()).collect();
     let q = fill(rows * q_heads * dim, 111);
     let k = fill(rows * kv_heads * dim, 112);
-    let mut dq = device.from_slice(&q)?;
-    let mut dk = device.from_slice(&k)?;
-    let positions = device.from_slice(&[0i32, 1i32])?;
-    let dc = device.from_slice(&cos)?;
-    let ds = device.from_slice(&sin)?;
+    let dq = device.from_slice(&q)?;
+    let dk = device.from_slice(&k)?;
+    let mut qo_buf = device.alloc::<bf16>(rows * q_heads * dim)?;
+    let mut ko_buf = device.alloc::<bf16>(rows * kv_heads * dim)?;
+    let positions = device.from_slice(&[0i64, 1i64])?;
+    let dt = device.from_slice(&table)?;
     ops::rope(
-        &device, &mut dq, &mut dk, &positions, &dc, &ds, rows, q_heads, kv_heads, dim, context,
+        &device,
+        &dq,
+        &dk,
+        &mut qo_buf,
+        &mut ko_buf,
+        &positions,
+        &dt,
+        rows,
+        q_heads,
+        kv_heads,
+        dim,
+        context,
     )?;
-    let qo = dq.read(rows * q_heads * dim)?;
-    let ko = dk.read(rows * kv_heads * dim)?;
+    let qo = qo_buf.read(rows * q_heads * dim)?;
+    let ko = ko_buf.read(rows * kv_heads * dim)?;
+    let rot_ref = |data: &[bf16], pos: usize, h: usize, heads: usize, d: usize| -> f32 {
+        let base = (pos * heads + h) * dim;
+        let half = dim / 2;
+        let j = d % half;
+        let x1 = data[base + j].to_f32();
+        let x2 = data[base + half + j].to_f32();
+        let c = table_r[pos * dim + j];
+        let s = table_r[pos * dim + half + j];
+        if d < half {
+            x1 * c - x2 * s
+        } else {
+            x2 * c + x1 * s
+        }
+    };
     let mut worst = 0.0f32;
     let mut row_worst = vec![0.0f32; rows];
     for pos in 0..rows {
         for h in 0..q_heads {
             for d in 0..dim {
-                let x = q[(pos * q_heads + h) * dim + d].to_f32();
-                let rot = if d < dim / 2 {
-                    -q[(pos * q_heads + h) * dim + d + dim / 2].to_f32()
-                } else {
-                    q[(pos * q_heads + h) * dim + d - dim / 2].to_f32()
-                };
-                let want = x * cosr[pos * dim + d] + rot * sinr[pos * dim + d];
+                let want = rot_ref(&q, pos, h, q_heads, d);
                 let e = (qo[(pos * q_heads + h) * dim + d].to_f32() - want).abs();
                 worst = worst.max(e);
                 row_worst[pos] = row_worst[pos].max(e);
             }
         }
-    }
-    for pos in 0..rows {
         for d in 0..dim {
-            let x = k[pos * kv_heads * dim + d].to_f32();
-            let rot = if d < dim / 2 {
-                -k[pos * kv_heads * dim + d + dim / 2].to_f32()
-            } else {
-                k[pos * kv_heads * dim + d - dim / 2].to_f32()
-            };
-            let want = x * cosr[pos * dim + d] + rot * sinr[pos * dim + d];
+            let want = rot_ref(&k, pos, 0, kv_heads, d);
             worst = worst.max((ko[pos * kv_heads * dim + d].to_f32() - want).abs());
         }
     }

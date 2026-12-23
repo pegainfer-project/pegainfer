@@ -58,17 +58,16 @@ fn key(op: &str, shapes: &[i64], ptrs: &[usize]) -> u64 {
 }
 
 /// ACLNN keeps pointers to the shape/stride arrays, so they must outlive the
-/// tensor descriptor. `Tensors` owns both for the duration of one call.
+/// tensor descriptor. `Tensors` owns both for the duration of one call, unless
+/// the descriptors are `release`d to the device's deferred list.
 struct Tensors {
-    handles: Vec<*mut sys::aclTensor>,
-    arrays: Vec<Vec<i64>>,
+    tensors: Vec<OwnedTensor>,
 }
 
 impl Tensors {
     fn new() -> Self {
         Self {
-            handles: Vec::new(),
-            arrays: Vec::new(),
+            tensors: Vec::new(),
         }
     }
     fn mk(
@@ -78,27 +77,22 @@ impl Tensors {
         ptr: *mut c_void,
         what: &str,
     ) -> Result<*mut sys::aclTensor> {
-        self.arrays.push(shape.to_vec());
-        self.arrays.push(strides(shape));
-        let n = self.arrays.len();
-        let dims = self.arrays[n - 2].as_ptr();
-        let st = self.arrays[n - 1].as_ptr();
-        let t = {
-            sys::aclCreateTensor(
-                dims,
-                shape.len(),
-                dtype,
-                st,
-                0,
-                sys::ACL_FORMAT_ND,
-                dims,
-                shape.len(),
-                ptr,
-            )
-        };
-        ensure!(!t.is_null(), "aclCreateTensor returned null for {what}");
-        self.handles.push(t);
-        Ok(t)
+        let stride = strides(shape);
+        self.mk_strided(shape, &stride, dtype, ptr, what)
+    }
+
+    fn mk_strided(
+        &mut self,
+        shape: &[i64],
+        stride: &[i64],
+        dtype: u32,
+        ptr: *mut c_void,
+        what: &str,
+    ) -> Result<*mut sys::aclTensor> {
+        let tensor = OwnedTensor::strided(shape, stride, dtype, ptr)
+            .map_err(|_| anyhow::anyhow!("aclCreateTensor returned null for {what}"))?;
+        self.tensors.push(tensor);
+        Ok(self.tensors[self.tensors.len() - 1].as_ptr())
     }
     fn mk_at(
         &mut self,
@@ -116,11 +110,17 @@ impl Tensors {
 
 impl Drop for Tensors {
     fn drop(&mut self) {
-        for &t in &self.handles {
-            {
-                sys::aclDestroyTensor(t);
-            }
-        }
+        // Dropping each `OwnedTensor` destroys the descriptor and frees the
+        // arrays it owns.
+        self.tensors.clear();
+    }
+}
+
+impl Tensors {
+    /// Move the descriptors out so they can be dropped after the stream is
+    /// synchronized, instead of destroying them immediately after enqueue.
+    fn release(mut self) -> Vec<OwnedTensor> {
+        std::mem::take(&mut self.tensors)
     }
 }
 
@@ -129,33 +129,6 @@ impl Drop for Scalar {
     fn drop(&mut self) {
         {
             sys::aclDestroyScalar(self.0);
-        }
-    }
-}
-
-struct Workspace(*mut c_void);
-impl Workspace {
-    fn new(bytes: u64) -> Result<Self> {
-        if bytes == 0 {
-            return Ok(Self(std::ptr::null_mut()));
-        }
-        let mut raw = std::ptr::null_mut();
-        crate::device::check({
-            sys::aclrtMalloc(
-                &raw mut raw,
-                usize::try_from(bytes)?,
-                sys::ACL_MEM_MALLOC_HUGE_FIRST,
-            )
-        })?;
-        Ok(Self(raw))
-    }
-}
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            {
-                sys::aclrtFree(self.0);
-            }
         }
     }
 }
@@ -169,15 +142,9 @@ fn run_cached(
     launch: impl FnOnce(*mut c_void, u64, *mut sys::aclOpExecutor, *mut c_void) -> i32,
 ) -> Result<()> {
     let (executor, ws) = d.cached_gemm(cache_key, create)?;
-    let workspace = Workspace::new(ws)?;
-    let status = launch(workspace.0, ws, executor as *mut sys::aclOpExecutor, stream);
-    let synced = if status == 0 {
-        sys::aclrtSynchronizeStream(stream)
-    } else {
-        0
-    };
-    crate::device::check(status)?;
-    crate::device::check(synced)
+    let workspace = d.workspace_locked(ws)?;
+    let status = launch(workspace, ws, executor as *mut sys::aclOpExecutor, stream);
+    crate::device::check(status)
 }
 
 /// Run a one-shot ACLNN op. CANN owns the non-repeatable executor returned by
@@ -187,6 +154,7 @@ fn run_cached(
 /// flat, so not destroying it leaks nothing. The caller owns and frees the
 /// workspace.
 fn run_oneshot(
+    d: &Device,
     stream: *mut c_void,
     prepare: impl FnOnce(&mut u64, &mut *mut sys::aclOpExecutor) -> i32,
     launch: impl FnOnce(*mut c_void, u64, *mut sys::aclOpExecutor, *mut c_void) -> i32,
@@ -194,15 +162,9 @@ fn run_oneshot(
     let mut ws = 0u64;
     let mut executor = std::ptr::null_mut();
     crate::device::check(prepare(&mut ws, &mut executor))?;
-    let workspace = Workspace::new(ws)?;
-    let status = launch(workspace.0, ws, executor, stream);
-    let synced = if status == 0 {
-        sys::aclrtSynchronizeStream(stream)
-    } else {
-        0
-    };
-    crate::device::check(status)?;
-    crate::device::check(synced)
+    let workspace = d.workspace_locked(ws)?;
+    let status = launch(workspace, ws, executor, stream);
+    crate::device::check(status)
 }
 
 /// Gather rows. Every index must be below `vocab`.
@@ -218,30 +180,53 @@ pub fn embedding(
     check(d, w, dims(&[vocab, h])?)?;
     check(d, ids, rows)?;
     check(d, out, dims(&[rows, h])?)?;
+    let cache_key = key(
+        "embedding",
+        &[rows as i64, h as i64, vocab as i64],
+        &[
+            w.as_ptr() as usize,
+            ids.as_ptr() as usize,
+            out.as_mut_ptr() as usize,
+        ],
+    );
     d.run(|stream| {
-        let mut t = Tensors::new();
-        let tw = t.mk(
-            &[vocab as i64, h as i64],
-            sys::ACL_BF16,
-            w.as_ptr().cast_mut().cast(),
-            "embedding weight",
-        )?;
-        let ti = t.mk(
-            &[rows as i64],
-            sys::ACL_INT32,
-            ids.as_ptr().cast_mut().cast(),
-            "embedding indices",
-        )?;
-        let to = t.mk(
-            &[rows as i64, h as i64],
-            sys::ACL_BF16,
-            out.as_mut_ptr().cast(),
-            "embedding out",
-        )?;
-        run_oneshot(
+        run_cached(
+            d,
             stream,
-            |ws, ex| sys::aclnnEmbeddingGetWorkspaceSize(tw, ti, to, ws, ex),
-            |p, n, ex, s| sys::aclnnEmbedding(p, n, ex, s),
+            cache_key,
+            || {
+                let tw = OwnedTensor::new(
+                    &[vocab as i64, h as i64],
+                    sys::ACL_BF16,
+                    w.as_ptr().cast_mut().cast(),
+                )?;
+                let ti = OwnedTensor::new(
+                    &[rows as i64],
+                    sys::ACL_INT32,
+                    ids.as_ptr().cast_mut().cast(),
+                )?;
+                let to = OwnedTensor::new(
+                    &[rows as i64, h as i64],
+                    sys::ACL_BF16,
+                    out.as_mut_ptr().cast(),
+                )?;
+                let mut ws = 0u64;
+                let mut ex = std::ptr::null_mut();
+                crate::device::check(sys::aclnnEmbeddingGetWorkspaceSize(
+                    tw.as_ptr(),
+                    ti.as_ptr(),
+                    to.as_ptr(),
+                    &raw mut ws,
+                    &raw mut ex,
+                ))?;
+                crate::device::check(sys::aclSetAclOpExecutorRepeatable(ex))?;
+                // The repeatable executor keeps references to these
+                // descriptors; `Device::drop` destroys the executor first,
+                // then the tensors.
+                d.keep_tensors(vec![tw, ti, to]);
+                Ok((ex as usize, ws))
+            },
+            |p, n, ex, st| sys::aclnnEmbedding(p, n, ex, st),
         )
     })
 }
@@ -301,16 +286,76 @@ pub fn gemm(
             d.keep_tensors(vec![tx, tw, to]);
             Ok((ex as usize, ws))
         })?;
-        let workspace = Workspace::new(ws)?;
+        let workspace = d.workspace_locked(ws)?;
         let ex = executor as *mut sys::aclOpExecutor;
-        let status = { sys::aclnnMatmul(workspace.0, ws, ex, stream) };
-        let synced = if status == 0 {
-            sys::aclrtSynchronizeStream(stream)
-        } else {
-            0
-        };
-        crate::device::check(status)?;
-        crate::device::check(synced)
+        let status = { sys::aclnnMatmul(workspace, ws, ex, stream) };
+        crate::device::check(status)
+    })
+}
+
+pub fn gemm_nz(
+    d: &Device,
+    w: &Buffer<bf16>,
+    x: &Buffer<bf16>,
+    out: &mut Buffer<bf16>,
+    rows: usize,
+    n: usize,
+    k: usize,
+) -> Result<()> {
+    let nblocks = n.div_ceil(16);
+    let kpad = k.div_ceil(16) * 16;
+    check(d, w, nblocks * kpad * 16)?;
+    check(d, x, dims(&[rows, k])?)?;
+    check(d, out, dims(&[rows, n])?)?;
+    // Distinct from the ND `mm` tag: the same dimensions and addresses must
+    // not reuse an ND executor for NZ storage.
+    let cache_key = key(
+        "mmnz",
+        &[rows as i64, n as i64, k as i64],
+        &[
+            w.as_ptr() as usize,
+            x.as_ptr() as usize,
+            out.as_ptr() as usize,
+        ],
+    );
+    d.run(|stream| {
+        let (executor, ws) = d.cached_gemm(cache_key, || {
+            let tx = OwnedTensor::new(
+                &[rows as i64, k as i64],
+                sys::ACL_BF16,
+                x.as_ptr().cast_mut().cast(),
+            )?;
+            let tw = OwnedTensor::fractal_nz(
+                &[k as i64, n as i64],
+                &[1, nblocks as i64, kpad as i64, 16],
+                sys::ACL_BF16,
+                w.as_ptr().cast_mut().cast(),
+            )?;
+            let to = OwnedTensor::new(
+                &[rows as i64, n as i64],
+                sys::ACL_BF16,
+                out.as_mut_ptr().cast(),
+            )?;
+            let mut ws = 0u64;
+            let mut ex = std::ptr::null_mut();
+            crate::device::check(sys::aclnnMatmulWeightNzGetWorkspaceSize(
+                tx.as_ptr(),
+                tw.as_ptr(),
+                to.as_ptr(),
+                0,
+                &raw mut ws,
+                &raw mut ex,
+            ))?;
+            crate::device::check(sys::aclSetAclOpExecutorRepeatable(ex))?;
+            // The repeatable executor keeps references to these descriptors;
+            // `Device::drop` destroys the executor first, then the tensors.
+            d.keep_tensors(vec![tx, tw, to]);
+            Ok((ex as usize, ws))
+        })?;
+        let workspace = d.workspace_locked(ws)?;
+        let ex = executor as *mut sys::aclOpExecutor;
+        let status = { sys::aclnnMatmulWeightNz(workspace, ws, ex, stream) };
+        crate::device::check(status)
     })
 }
 
@@ -329,32 +374,122 @@ pub fn norm(
     check(d, out, n)?;
     ensure!(eps.is_finite() && eps > 0., "invalid norm epsilon");
     d.run(|stream| {
+        let rstd = d.scratch_locked(rows * 4)?;
+        let cache_key = key(
+            "norm",
+            &[rows as i64, h as i64],
+            &[
+                x.as_ptr() as usize,
+                w.as_ptr() as usize,
+                out.as_mut_ptr() as usize,
+                rstd as usize,
+                eps.to_bits() as usize,
+            ],
+        );
+        run_cached(
+            d,
+            stream,
+            cache_key,
+            || {
+                let tx = OwnedTensor::new(
+                    &[rows as i64, h as i64],
+                    sys::ACL_BF16,
+                    x.as_ptr().cast_mut().cast(),
+                )?;
+                let tw =
+                    OwnedTensor::new(&[h as i64], sys::ACL_BF16, w.as_ptr().cast_mut().cast())?;
+                let ty = OwnedTensor::new(
+                    &[rows as i64, h as i64],
+                    sys::ACL_BF16,
+                    out.as_mut_ptr().cast(),
+                )?;
+                let tr = OwnedTensor::new(&[rows as i64, 1], sys::ACL_FLOAT, rstd)?;
+                let mut ws = 0u64;
+                let mut ex = std::ptr::null_mut();
+                crate::device::check(sys::aclnnRmsNormGetWorkspaceSize(
+                    tx.as_ptr(),
+                    tw.as_ptr(),
+                    f64::from(eps),
+                    ty.as_ptr(),
+                    tr.as_ptr(),
+                    &raw mut ws,
+                    &raw mut ex,
+                ))?;
+                crate::device::check(sys::aclSetAclOpExecutorRepeatable(ex))?;
+                d.keep_tensors(vec![tx, tw, ty, tr]);
+                Ok((ex as usize, ws))
+            },
+            |p, n, ex, st| sys::aclnnRmsNorm(p, n, ex, st),
+        )
+    })
+}
+
+/// `x = a + b` and `y = rms_norm(x) * gamma` in one ACLNN op.
+/// The AddRmsNorm executor is not destroyed (CANN 9.2.1 double-frees on that
+/// path); its descriptors are deferred like the other one-shot ops.
+#[allow(clippy::too_many_arguments)]
+pub fn add_norm(
+    d: &Device,
+    a: &Buffer<bf16>,
+    b: &Buffer<bf16>,
+    gamma: &Buffer<bf16>,
+    x_out: &mut Buffer<bf16>,
+    y_out: &mut Buffer<bf16>,
+    rows: usize,
+    h: usize,
+    eps: f32,
+) -> Result<()> {
+    let n = dims(&[rows, h])?;
+    check(d, a, n)?;
+    check(d, b, n)?;
+    check(d, gamma, h)?;
+    check(d, x_out, n)?;
+    check(d, y_out, n)?;
+    ensure!(eps.is_finite() && eps > 0., "invalid norm epsilon");
+    d.run(|stream| {
         let mut t = Tensors::new();
         let rstd = d.scratch_locked(rows * 4)?;
+        let ta = t.mk(
+            &[rows as i64, h as i64],
+            sys::ACL_BF16,
+            a.as_ptr().cast_mut().cast(),
+            "add_norm a",
+        )?;
+        let tb = t.mk(
+            &[rows as i64, h as i64],
+            sys::ACL_BF16,
+            b.as_ptr().cast_mut().cast(),
+            "add_norm b",
+        )?;
+        let tg = t.mk(
+            &[h as i64],
+            sys::ACL_BF16,
+            gamma.as_ptr().cast_mut().cast(),
+            "add_norm gamma",
+        )?;
         let tx = t.mk(
             &[rows as i64, h as i64],
             sys::ACL_BF16,
-            x.as_ptr().cast_mut().cast(),
-            "norm x",
-        )?;
-        let tw = t.mk(
-            &[h as i64],
-            sys::ACL_BF16,
-            w.as_ptr().cast_mut().cast(),
-            "norm weight",
+            x_out.as_mut_ptr().cast(),
+            "add_norm x out",
         )?;
         let ty = t.mk(
             &[rows as i64, h as i64],
             sys::ACL_BF16,
-            out.as_mut_ptr().cast(),
-            "norm out",
+            y_out.as_mut_ptr().cast(),
+            "add_norm y out",
         )?;
-        let tr = t.mk(&[rows as i64, 1], sys::ACL_FLOAT, rstd, "norm rstd")?;
-        run_oneshot(
+        let tr = t.mk(&[rows as i64, 1], sys::ACL_FLOAT, rstd, "add_norm rstd")?;
+        let result = run_oneshot(
+            d,
             stream,
-            |ws, ex| sys::aclnnRmsNormGetWorkspaceSize(tx, tw, f64::from(eps), ty, tr, ws, ex),
-            |p, n, ex, s| sys::aclnnRmsNorm(p, n, ex, s),
-        )
+            |ws, ex| {
+                sys::aclnnAddRmsNormGetWorkspaceSize(ta, tb, tg, f64::from(eps), ty, tr, tx, ws, ex)
+            },
+            |p, n, ex, st| sys::aclnnAddRmsNorm(p, n, ex, st),
+        );
+        d.defer_tensors(t.release());
+        result
     })
 }
 
@@ -439,16 +574,58 @@ fn mul_locked(
         d.keep_tensors(vec![ta, tb, to]);
         Ok((ex as usize, ws))
     })?;
-    let workspace = Workspace::new(ws)?;
+    let workspace = d.workspace_locked(ws)?;
     let ex = executor as *mut sys::aclOpExecutor;
-    let status = sys::aclnnMul(workspace.0, ws, ex, stream);
-    let synced = if status == 0 {
-        sys::aclrtSynchronizeStream(stream)
-    } else {
-        0
-    };
-    crate::device::check(status)?;
-    crate::device::check(synced)
+    let status = sys::aclnnMul(workspace, ws, ex, stream);
+    crate::device::check(status)
+}
+
+/// Clipped SwiGLU over a concatenated `[rows, 2i]` gate/up matrix.
+pub fn swiglu(
+    d: &Device,
+    x: &Buffer<bf16>,
+    out: &mut Buffer<bf16>,
+    rows: usize,
+    i: usize,
+) -> Result<()> {
+    check(d, x, dims(&[rows, 2 * i])?)?;
+    check(d, out, dims(&[rows, i])?)?;
+    d.run(|stream| {
+        let mut t = Tensors::new();
+        let tx = t.mk(
+            &[rows as i64, (2 * i) as i64],
+            sys::ACL_BF16,
+            x.as_ptr().cast_mut().cast(),
+            "swiglu in",
+        )?;
+        let to = t.mk(
+            &[rows as i64, i as i64],
+            sys::ACL_BF16,
+            out.as_mut_ptr().cast(),
+            "swiglu out",
+        )?;
+        let result = run_oneshot(
+            d,
+            stream,
+            |ws, ex| {
+                sys::aclnnClippedSwigluGetWorkspaceSize(
+                    tx,
+                    std::ptr::null(),
+                    1,
+                    1.0,
+                    1e10,
+                    0.0,
+                    false,
+                    to,
+                    ws,
+                    ex,
+                )
+            },
+            |p, n, ex, st| sys::aclnnClippedSwiglu(p, n, ex, st),
+        );
+        d.defer_tensors(t.release());
+        result
+    })
 }
 
 /// `out = silu(a) * b`, used for the SwiGLU MLP.
@@ -505,112 +682,88 @@ pub fn silu(
 #[allow(clippy::too_many_arguments)]
 pub fn rope(
     d: &Device,
-    q: &mut Buffer<bf16>,
-    k: &mut Buffer<bf16>,
-    positions: &Buffer<i32>,
-    cos: &Buffer<bf16>,
-    sin: &Buffer<bf16>,
+    q_in: &Buffer<bf16>,
+    k_in: &Buffer<bf16>,
+    q_out: &mut Buffer<bf16>,
+    k_out: &mut Buffer<bf16>,
+    positions: &Buffer<i64>,
+    cos_sin: &Buffer<bf16>,
     rows: usize,
     q_heads: usize,
     kv_heads: usize,
     dim: usize,
     context: usize,
 ) -> Result<()> {
-    check(d, q, dims(&[rows, q_heads, dim])?)?;
-    check(d, k, dims(&[rows, kv_heads, dim])?)?;
+    check(d, q_in, dims(&[rows, q_heads, dim])?)?;
+    check(d, k_in, dims(&[rows, kv_heads, dim])?)?;
+    check(d, q_out, dims(&[rows, q_heads, dim])?)?;
+    check(d, k_out, dims(&[rows, kv_heads, dim])?)?;
     check(d, positions, rows)?;
-    check(d, cos, dims(&[context, dim])?)?;
-    check(d, sin, dims(&[context, dim])?)?;
-    ensure!(dim.is_multiple_of(2), "invalid rotary geometry");
+    check(d, cos_sin, dims(&[context, dim])?)?;
+    ensure!(
+        dim.is_multiple_of(2) && dim.is_multiple_of(32),
+        "invalid rotary geometry"
+    );
     d.run(|stream| {
         let mut t = Tensors::new();
-        // cos and sin have identical sizes; a single scratch block split in two
-        // prevents the size-keyed scratch cache from handing back the same
-        // address for both (which would make RoPE read sin as cos).
-        let pair = d.scratch_locked(rows * dim * 4)?;
-        let cos_rows = pair;
-        let sin_rows = unsafe { pair.cast::<u8>().add(rows * dim * 2) }.cast();
-        let tcos = t.mk(
-            &[context as i64, dim as i64],
-            sys::ACL_BF16,
-            cos.as_ptr().cast_mut().cast(),
-            "rope cos table",
-        )?;
-        let tsin = t.mk(
-            &[context as i64, dim as i64],
-            sys::ACL_BF16,
-            sin.as_ptr().cast_mut().cast(),
-            "rope sin table",
-        )?;
         let tp = t.mk(
             &[rows as i64],
-            sys::ACL_INT32,
+            sys::ACL_INT64,
             positions.as_ptr().cast_mut().cast(),
             "rope positions",
         )?;
-        let crows = t.mk(
-            &[rows as i64, dim as i64],
-            sys::ACL_BF16,
-            cos_rows,
-            "rope cos rows",
-        )?;
-        let srows = t.mk(
-            &[rows as i64, dim as i64],
-            sys::ACL_BF16,
-            sin_rows,
-            "rope sin rows",
-        )?;
-        run_oneshot(
-            stream,
-            |ws, ex| sys::aclnnEmbeddingGetWorkspaceSize(tcos, tp, crows, ws, ex),
-            |p, n, ex, s| sys::aclnnEmbedding(p, n, ex, s),
-        )?;
-        run_oneshot(
-            stream,
-            |ws, ex| sys::aclnnEmbeddingGetWorkspaceSize(tsin, tp, srows, ws, ex),
-            |p, n, ex, s| sys::aclnnEmbedding(p, n, ex, s),
-        )?;
         let tq = t.mk(
-            &[1, rows as i64, q_heads as i64, dim as i64],
+            &[rows as i64, (q_heads * dim) as i64],
             sys::ACL_BF16,
-            q.as_mut_ptr().cast(),
-            "rope q",
+            q_in.as_ptr().cast_mut().cast(),
+            "rope q in",
         )?;
         let tk = t.mk(
-            &[1, rows as i64, kv_heads as i64, dim as i64],
+            &[rows as i64, (kv_heads * dim) as i64],
             sys::ACL_BF16,
-            k.as_mut_ptr().cast(),
-            "rope k",
+            k_in.as_ptr().cast_mut().cast(),
+            "rope k in",
         )?;
-        let tc = t.mk(
-            &[1, rows as i64, 1, dim as i64],
+        let tcs = t.mk(
+            &[context as i64, dim as i64],
             sys::ACL_BF16,
-            cos_rows,
-            "rope cos view",
+            cos_sin.as_ptr().cast_mut().cast(),
+            "rope cos/sin cache",
         )?;
-        let ts = t.mk(
-            &[1, rows as i64, 1, dim as i64],
+        let tqo = t.mk(
+            &[rows as i64, (q_heads * dim) as i64],
             sys::ACL_BF16,
-            sin_rows,
-            "rope sin view",
+            q_out.as_mut_ptr().cast(),
+            "rope q out",
         )?;
-        let mode = c"half";
-        run_oneshot(
+        let tko = t.mk(
+            &[rows as i64, (kv_heads * dim) as i64],
+            sys::ACL_BF16,
+            k_out.as_mut_ptr().cast(),
+            "rope k out",
+        )?;
+        let result = run_oneshot(
+            d,
             stream,
             |ws, ex| {
-                sys::aclnnApplyRotaryPosEmbV2GetWorkspaceSize(
+                sys::aclnnRopeWithSinCosCacheGetWorkspaceSize(
+                    tp,
                     tq,
                     tk,
-                    tc,
-                    ts,
-                    1,
-                    mode.as_ptr().cast_mut(),
+                    tcs,
+                    std::ptr::null(),
+                    dim as i64,
+                    true,
+                    tqo,
+                    tko,
                     ws,
                     ex,
                 )
             },
-            |p, n, ex, s| sys::aclnnApplyRotaryPosEmbV2(p, n, ex, s),
-        )
+            |p, n, ex, s| sys::aclnnRopeWithSinCosCache(p, n, ex, s),
+        );
+        d.defer_tensors(t.release());
+        result
     })
 }
 
@@ -639,7 +792,7 @@ pub fn cache(
     s: AttentionShape,
 ) -> Result<()> {
     let n = dims(&[s.rows, s.kv_heads, s.dim])?;
-    let cache = dims(&[s.capacity, s.kv_heads, s.context, s.dim])?;
+    let cache = dims(&[s.capacity, s.context, s.kv_heads, s.dim])?;
     for b in [k, v] {
         check(d, b, n)?;
     }
@@ -648,81 +801,211 @@ pub fn cache(
     check(d, positions, s.rows)?;
     ensure!(slots.len() == s.rows, "slot/row mismatch");
     let row_elems = s.kv_heads * s.dim;
-    let slot_elems = s.kv_heads * s.context * s.dim;
-    for row in 0..s.rows {
-        let slot = usize::try_from(slots[row])?;
+    let slot_elems = s.context * s.kv_heads * s.dim;
+    // Group consecutive rows that share a slot into one IndexCopy per buffer:
+    // a prefill chunk of N rows on one slot becomes 2 calls (K and V) instead
+    // of 2*N.
+    let mut start = 0;
+    while start < s.rows {
+        let slot = usize::try_from(slots[start])?;
         ensure!(slot < s.capacity, "slot out of range");
+        let mut end = start + 1;
+        while end < s.rows && slots[end] == slots[start] {
+            end += 1;
+        }
+        let rows = end - start;
+        let slot_off = slot * slot_elems;
+        let row_off = start * row_elems;
         d.run(|stream| {
             let mut t = Tensors::new();
             let kc = t.mk_at(
-                &[s.kv_heads as i64, s.context as i64, s.dim as i64],
+                &[s.context as i64, s.kv_heads as i64, s.dim as i64],
                 sys::ACL_BF16,
                 keys.as_mut_ptr().cast(),
-                slot * slot_elems,
+                slot_off,
                 2,
                 "cache k",
             )?;
             let vc = t.mk_at(
-                &[s.kv_heads as i64, s.context as i64, s.dim as i64],
+                &[s.context as i64, s.kv_heads as i64, s.dim as i64],
                 sys::ACL_BF16,
                 values.as_mut_ptr().cast(),
-                slot * slot_elems,
+                slot_off,
                 2,
                 "cache v",
             )?;
             let src_k = t.mk_at(
-                &[s.kv_heads as i64, 1, s.dim as i64],
+                &[rows as i64, s.kv_heads as i64, s.dim as i64],
                 sys::ACL_BF16,
                 k.as_ptr().cast_mut().cast(),
-                row * row_elems,
+                row_off,
                 2,
                 "cache src k",
             )?;
             let src_v = t.mk_at(
-                &[s.kv_heads as i64, 1, s.dim as i64],
+                &[rows as i64, s.kv_heads as i64, s.dim as i64],
                 sys::ACL_BF16,
                 v.as_ptr().cast_mut().cast(),
-                row * row_elems,
+                row_off,
                 2,
                 "cache src v",
             )?;
             let index = t.mk_at(
-                &[1],
+                &[rows as i64],
                 sys::ACL_INT32,
                 positions.as_ptr().cast_mut().cast(),
-                row,
+                start,
                 4,
                 "cache index",
             )?;
             let kc_out = t.mk_at(
-                &[s.kv_heads as i64, s.context as i64, s.dim as i64],
+                &[s.context as i64, s.kv_heads as i64, s.dim as i64],
                 sys::ACL_BF16,
                 keys.as_mut_ptr().cast(),
-                slot * slot_elems,
+                slot_off,
                 2,
                 "cache k out",
             )?;
             let vc_out = t.mk_at(
-                &[s.kv_heads as i64, s.context as i64, s.dim as i64],
+                &[s.context as i64, s.kv_heads as i64, s.dim as i64],
                 sys::ACL_BF16,
                 values.as_mut_ptr().cast(),
-                slot * slot_elems,
+                slot_off,
                 2,
                 "cache v out",
             )?;
             run_oneshot(
+                d,
                 stream,
-                |ws, ex| sys::aclnnIndexCopyGetWorkspaceSize(kc, 1, index, src_k, kc_out, ws, ex),
+                |ws, ex| sys::aclnnIndexCopyGetWorkspaceSize(kc, 0, index, src_k, kc_out, ws, ex),
                 |p, n, ex, s| sys::aclnnIndexCopy(p, n, ex, s),
             )?;
-            run_oneshot(
+            let result = run_oneshot(
+                d,
                 stream,
-                |ws, ex| sys::aclnnIndexCopyGetWorkspaceSize(vc, 1, index, src_v, vc_out, ws, ex),
+                |ws, ex| sys::aclnnIndexCopyGetWorkspaceSize(vc, 0, index, src_v, vc_out, ws, ex),
                 |p, n, ex, s| sys::aclnnIndexCopy(p, n, ex, s),
-            )
+            );
+            d.defer_tensors(t.release());
+            result
         })?;
+        start = end;
     }
     Ok(())
+}
+
+/// One row of decode-style IFA against its slot's KV prefix.
+#[allow(clippy::too_many_arguments)]
+fn ifa_row(
+    d: &Device,
+    q: &Buffer<bf16>,
+    keys: &Buffer<bf16>,
+    values: &Buffer<bf16>,
+    out: &mut Buffer<bf16>,
+    slot: usize,
+    pos: usize,
+    s: AttentionShape,
+    row: usize,
+) -> Result<()> {
+    let row_elems = s.heads * s.dim;
+    let kv_row_elems = s.kv_heads * s.dim;
+    let slot_elems = s.context * kv_row_elems;
+    let scale = 1.0 / (s.dim as f64).sqrt();
+    let seq_len = i64::try_from(pos + 1)?;
+    let q_ptr = q.as_ptr() as usize + row * row_elems * 2;
+    let out_ptr = out.as_mut_ptr() as usize + row * row_elems * 2;
+    let keys_ptr = keys.as_ptr() as usize + slot * slot_elems * 2;
+    let values_ptr = values.as_ptr() as usize + slot * slot_elems * 2;
+    let cache_key = key(
+        "ifa",
+        &[
+            s.heads as i64,
+            s.kv_heads as i64,
+            s.dim as i64,
+            s.context as i64,
+            slot as i64,
+            row as i64,
+        ],
+        &[q_ptr, out_ptr, keys_ptr, values_ptr],
+    );
+    let descs = d.cached_descs(cache_key, || {
+        // BSND: Q/O [1, 1, heads, dim]; context-major KV [1, context, kv_heads, dim].
+        let tq = OwnedTensor::new(
+            &[1, 1, s.heads as i64, s.dim as i64],
+            sys::ACL_BF16,
+            q_ptr as *mut c_void,
+        )?;
+        let mut tc = OwnedTensor::new(
+            &[1, s.context as i64, s.kv_heads as i64, s.dim as i64],
+            sys::ACL_BF16,
+            keys_ptr as *mut c_void,
+        )?;
+        let mut tv = OwnedTensor::new(
+            &[1, s.context as i64, s.kv_heads as i64, s.dim as i64],
+            sys::ACL_BF16,
+            values_ptr as *mut c_void,
+        )?;
+        let to = OwnedTensor::new(
+            &[1, 1, s.heads as i64, s.dim as i64],
+            sys::ACL_BF16,
+            out_ptr as *mut c_void,
+        )?;
+        // Each K/V descriptor owns its handle until its list exists; only
+        // then does the list take it over. A failure before that point frees
+        // the handle through `OwnedTensor`, so a partial build cannot leak.
+        let klist = OwnedTensorList::adopt(std::slice::from_mut(&mut tc))?;
+        let vlist = OwnedTensorList::adopt(std::slice::from_mut(&mut tv))?;
+        // CANN 9.2.1 double-frees when a tensor list and a tensor it
+        // contains are both destroyed, so `lists` owns the K/V handles,
+        // `members` keeps their arrays alive, and `tensors` owns the
+        // standalone query/output descriptors.
+        Ok(crate::device::Descs {
+            lists: vec![klist, vlist],
+            members: vec![tc, tv],
+            tensors: vec![tq, to],
+        })
+    })?;
+    let tq = descs.tensors[0].as_ptr();
+    let to = descs.tensors[1].as_ptr();
+    let klist = descs.lists[0].as_ptr();
+    let vlist = descs.lists[1].as_ptr();
+    let actual = d.int_array(seq_len)? as *mut sys::aclIntArray;
+    d.run(|stream| {
+        let layout = c"BSND";
+        run_oneshot(
+            d,
+            stream,
+            |ws, ex| {
+                sys::aclnnIncreFlashAttentionV4GetWorkspaceSize(
+                    tq,
+                    klist,
+                    vlist,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    actual,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    s.heads as i64,
+                    scale,
+                    layout.as_ptr().cast_mut(),
+                    s.kv_heads as i64,
+                    0,
+                    1,
+                    to,
+                    ws,
+                    ex,
+                )
+            },
+            |p, n, ex, st| sys::aclnnIncreFlashAttentionV4(p, n, ex, st),
+        )
+    })
 }
 
 /// Causal attention for each row against its slot's KV prefix.
@@ -747,109 +1030,657 @@ pub fn attention(
     check(d, out, n)?;
     check(d, keys, cache)?;
     check(d, values, cache)?;
-    let row_elems = s.heads * s.dim;
-    let kv_row_elems = s.kv_heads * s.dim;
-    let slot_elems = s.context * kv_row_elems;
-    let scale = 1.0 / (s.dim as f64).sqrt();
     for row in 0..s.rows {
         let slot = usize::try_from(slots[row])?;
         let pos = usize::try_from(positions[row])?;
         ensure!(slot < s.capacity && pos < s.context, "row out of range");
-        let seq_len = i64::try_from(pos + 1)?;
-        let q_ptr = q.as_ptr() as usize + row * row_elems * 2;
-        let out_ptr = out.as_mut_ptr() as usize + row * row_elems * 2;
-        let keys_ptr = keys.as_ptr() as usize + slot * slot_elems * 2;
-        let values_ptr = values.as_ptr() as usize + slot * slot_elems * 2;
-        let cache_key = key(
-            "ifa",
-            &[
-                s.heads as i64,
-                s.kv_heads as i64,
-                s.dim as i64,
-                s.context as i64,
-                slot as i64,
-                row as i64,
-            ],
-            &[q_ptr, out_ptr, keys_ptr, values_ptr],
-        );
-        let descs = d.cached_descs(cache_key, || {
-            let tq = OwnedTensor::new(
-                &[1, s.heads as i64, 1, s.dim as i64],
-                sys::ACL_BF16,
-                q_ptr as *mut c_void,
-            )?;
-            let mut tc = OwnedTensor::new(
-                &[1, s.kv_heads as i64, s.context as i64, s.dim as i64],
-                sys::ACL_BF16,
-                keys_ptr as *mut c_void,
-            )?;
-            let mut tv = OwnedTensor::new(
-                &[1, s.kv_heads as i64, s.context as i64, s.dim as i64],
-                sys::ACL_BF16,
-                values_ptr as *mut c_void,
-            )?;
-            let to = OwnedTensor::new(
-                &[1, s.heads as i64, 1, s.dim as i64],
-                sys::ACL_BF16,
-                out_ptr as *mut c_void,
-            )?;
-            // Each K/V descriptor owns its handle until its list exists; only
-            // then does the list take it over. A failure before that point frees
-            // the handle through `OwnedTensor`, so a partial build cannot leak.
-            let klist = OwnedTensorList::adopt(std::slice::from_mut(&mut tc))?;
-            let vlist = OwnedTensorList::adopt(std::slice::from_mut(&mut tv))?;
-            // CANN 9.2.1 double-frees when a tensor list and a tensor it
-            // contains are both destroyed, so `lists` owns the K/V handles,
-            // `members` keeps their arrays alive, and `tensors` owns the
-            // standalone query/output descriptors.
-            Ok(crate::device::Descs {
-                lists: vec![klist, vlist],
-                members: vec![tc, tv],
-                tensors: vec![tq, to],
-            })
-        })?;
-        let tq = descs.tensors[0].as_ptr();
-        let to = descs.tensors[1].as_ptr();
-        let klist = descs.lists[0].as_ptr();
-        let vlist = descs.lists[1].as_ptr();
-        let actual = d.int_array(seq_len)? as *mut sys::aclIntArray;
-        d.run(|stream| {
-            let layout = c"BNSD";
-            run_oneshot(
-                stream,
-                |ws, ex| {
-                    sys::aclnnIncreFlashAttentionV4GetWorkspaceSize(
-                        tq,
-                        klist,
-                        vlist,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        actual,
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        std::ptr::null(),
-                        s.heads as i64,
-                        scale,
-                        layout.as_ptr().cast_mut(),
-                        s.kv_heads as i64,
-                        0,
-                        1,
-                        to,
-                        ws,
-                        ex,
-                    )
-                },
-                |p, n, ex, st| sys::aclnnIncreFlashAttentionV4(p, n, ex, st),
-            )
-        })?;
+        ifa_row(d, q, keys, values, out, slot, pos, s, row)?;
     }
     Ok(())
+}
+
+/// Group consecutive rows that belong to one slot and run a multi-row prefill
+/// chunk through PromptFlashAttentionV3. Single-row groups stay on IFA.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_grouped(
+    d: &Device,
+    q: &Buffer<bf16>,
+    keys: &Buffer<bf16>,
+    values: &Buffer<bf16>,
+    out: &mut Buffer<bf16>,
+    slots: &[i32],
+    positions: &[i32],
+    s: AttentionShape,
+    mask: &Buffer<i8>,
+) -> Result<()> {
+    let n = dims(&[s.rows, s.heads, s.dim])?;
+    let cache = dims(&[s.capacity, s.context, s.kv_heads, s.dim])?;
+    ensure!(
+        s.heads.is_multiple_of(s.kv_heads) && slots.len() == s.rows && positions.len() == s.rows,
+        "unsupported attention geometry"
+    );
+    check(d, q, n)?;
+    check(d, out, n)?;
+    check(d, keys, cache)?;
+    check(d, values, cache)?;
+    let mut start = 0;
+    while start < s.rows {
+        let slot = usize::try_from(slots[start])?;
+        let mut end = start + 1;
+        while end < s.rows && slots[end] == slots[start] && positions[end] == positions[end - 1] + 1
+        {
+            end += 1;
+        }
+        let rows = end - start;
+        let pos = usize::try_from(positions[start])?;
+        ensure!(
+            slot < s.capacity && pos + rows <= s.context,
+            "row out of range"
+        );
+        if rows == 1 {
+            ifa_row(d, q, keys, values, out, slot, pos, s, start)?;
+        } else {
+            prefill_rows(d, q, keys, values, out, slot, start, rows, pos, s, mask)?;
+        }
+        start = end;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prefill_rows(
+    d: &Device,
+    q: &Buffer<bf16>,
+    keys: &Buffer<bf16>,
+    values: &Buffer<bf16>,
+    out: &mut Buffer<bf16>,
+    slot: usize,
+    row_start: usize,
+    rows: usize,
+    pos0: usize,
+    s: AttentionShape,
+    mask: &Buffer<i8>,
+) -> Result<()> {
+    let mask_dim = (mask.len() as f64).sqrt() as usize;
+    ensure!(
+        mask_dim == 2048 && mask.len() == 2048 * 2048,
+        "PFA requires the fixed compressed [2048, 2048] causal mask"
+    );
+    let row_elems = s.heads * s.dim;
+    let slot_elems = s.context * s.kv_heads * s.dim;
+    let kv_len = pos0 + rows;
+    ensure!(
+        row_start + rows <= s.rows && kv_len <= s.context && slot < s.capacity,
+        "prefill row out of range"
+    );
+    let q_ptr = q.as_ptr() as usize + row_start * row_elems * 2;
+    let out_ptr = out.as_mut_ptr() as usize + row_start * row_elems * 2;
+    let keys_ptr = keys.as_ptr() as usize + slot * slot_elems * 2;
+    let values_ptr = values.as_ptr() as usize + slot * slot_elems * 2;
+    let scale = 1.0 / (s.dim as f64).sqrt();
+    d.run(|stream| {
+        let mut t = Tensors::new();
+        // BSND: Q/out are row-major [1, rows, heads, dim] contiguous (validated
+        // in smoke_bsnd_attention.cpp); K/V are context-major per slot
+        // [1, context, kv_heads, dim].
+        let tq = t.mk(
+            &[1, rows as i64, s.heads as i64, s.dim as i64],
+            sys::ACL_BF16,
+            q_ptr as *mut c_void,
+            "pfa q",
+        )?;
+        let tk = t.mk(
+            &[1, s.context as i64, s.kv_heads as i64, s.dim as i64],
+            sys::ACL_BF16,
+            keys_ptr as *mut c_void,
+            "pfa k",
+        )?;
+        let tv = t.mk(
+            &[1, s.context as i64, s.kv_heads as i64, s.dim as i64],
+            sys::ACL_BF16,
+            values_ptr as *mut c_void,
+            "pfa v",
+        )?;
+        let to = t.mk(
+            &[1, rows as i64, s.heads as i64, s.dim as i64],
+            sys::ACL_BF16,
+            out_ptr as *mut c_void,
+            "pfa out",
+        )?;
+        let tm = t.mk(
+            &[mask_dim as i64, mask_dim as i64],
+            sys::ACL_INT8,
+            mask.as_ptr().cast_mut().cast(),
+            "pfa mask",
+        )?;
+        let actual_q = d.int_array(rows as i64)? as *const sys::aclIntArray;
+        let actual_kv = d.int_array(kv_len as i64)? as *const sys::aclIntArray;
+        let layout = c"BSND";
+        let result = run_oneshot(
+            d,
+            stream,
+            |ws, ex| {
+                sys::aclnnPromptFlashAttentionV3GetWorkspaceSize(
+                    tq,
+                    tk,
+                    tv,
+                    std::ptr::null(),
+                    tm,
+                    actual_q,
+                    actual_kv,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    s.heads as i64,
+                    scale,
+                    i64::from(i32::MAX),
+                    0,
+                    layout.as_ptr().cast_mut(),
+                    s.kv_heads as i64,
+                    3,
+                    1,
+                    to,
+                    ws,
+                    ex,
+                )
+            },
+            |p, n, ex, st| sys::aclnnPromptFlashAttentionV3(p, n, ex, st),
+        );
+        d.defer_tensors(t.release());
+        result
+    })
+}
+
+/// Fused SplitVD + RMSNorm(q,k) + RoPE + PA_NZ KV-cache write
+/// (`aclnnQkvRmsNormRopeCache`).
+///
+/// `qkv` is the merged QKV GEMM output `[rows, (Nq+Nk+Nv)*D]`; `cos_sin` holds
+/// per-row tables `[2*rows, D]` (cos rows then sin rows) gathered from the
+/// rotary table; `index` is `[rows]` int64 `block*block_size + offset`;
+/// `k_cache`/`v_cache` are PA_NZ `[block_num, Nk*D/16, block_size, 16]`.
+#[allow(clippy::too_many_arguments)]
+pub fn qkv_rms_norm_rope_cache(
+    d: &Device,
+    qkv: &Buffer<bf16>,
+    q_gamma: &Buffer<bf16>,
+    k_gamma: &Buffer<bf16>,
+    cos_sin: &Buffer<bf16>,
+    index: &Buffer<i64>,
+    q_out: &mut Buffer<bf16>,
+    k_cache: &mut Buffer<bf16>,
+    v_cache: &mut Buffer<bf16>,
+    rows: usize,
+    q_heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    eps: f32,
+    block_size: usize,
+    block_num: usize,
+) -> Result<()> {
+    ensure!(dim.is_multiple_of(16), "fused rope dim must be 16-aligned");
+    let nqkv = q_heads + 2 * kv_heads;
+    check(d, qkv, dims(&[rows, nqkv * dim])?)?;
+    check(d, q_gamma, dim)?;
+    check(d, k_gamma, dim)?;
+    check(d, cos_sin, dims(&[2 * rows, dim])?)?;
+    check(d, index, rows)?;
+    check(d, q_out, dims(&[rows, q_heads * dim])?)?;
+    let cache_len = block_num * (kv_heads * dim / 16) * block_size * 16;
+    check(d, k_cache, cache_len)?;
+    check(d, v_cache, cache_len)?;
+    let qkv_size = [1i64, rows as i64, nqkv as i64, dim as i64];
+    let head_nums = [q_heads as i64, kv_heads as i64, kv_heads as i64];
+    let aqkv = d.int_array_values(&qkv_size)? as *mut sys::aclIntArray;
+    let aheads = d.int_array_values(&head_nums)? as *mut sys::aclIntArray;
+    d.run(|stream| {
+        let mut t = Tensors::new();
+        let tqkv = t.mk(
+            &[rows as i64, (nqkv * dim) as i64],
+            sys::ACL_BF16,
+            qkv.as_ptr().cast_mut().cast(),
+            "qkv",
+        )?;
+        let tqg = t.mk(
+            &[dim as i64],
+            sys::ACL_BF16,
+            q_gamma.as_ptr().cast_mut().cast(),
+            "q gamma",
+        )?;
+        let tkg = t.mk(
+            &[dim as i64],
+            sys::ACL_BF16,
+            k_gamma.as_ptr().cast_mut().cast(),
+            "k gamma",
+        )?;
+        let tcos = t.mk(
+            &[rows as i64, dim as i64],
+            sys::ACL_BF16,
+            cos_sin.as_ptr().cast_mut().cast(),
+            "rope cos",
+        )?;
+        let tsin = t.mk_at(
+            &[rows as i64, dim as i64],
+            sys::ACL_BF16,
+            cos_sin.as_ptr().cast_mut().cast(),
+            rows * dim,
+            2,
+            "rope sin",
+        )?;
+        let tidx = t.mk(
+            &[rows as i64],
+            sys::ACL_INT64,
+            index.as_ptr().cast_mut().cast(),
+            "kv index",
+        )?;
+        let tqout = t.mk(
+            &[rows as i64, (q_heads * dim) as i64],
+            sys::ACL_BF16,
+            q_out.as_mut_ptr().cast(),
+            "q out",
+        )?;
+        let tkc = t.mk(
+            &[
+                block_num as i64,
+                ((kv_heads * dim) / 16) as i64,
+                block_size as i64,
+                16,
+            ],
+            sys::ACL_BF16,
+            k_cache.as_mut_ptr().cast(),
+            "k cache",
+        )?;
+        let tvc = t.mk(
+            &[
+                block_num as i64,
+                ((kv_heads * dim) / 16) as i64,
+                block_size as i64,
+                16,
+            ],
+            sys::ACL_BF16,
+            v_cache.as_mut_ptr().cast(),
+            "v cache",
+        )?;
+        let result = run_oneshot(
+            d,
+            stream,
+            |ws, ex| {
+                let mode = c"PA_NZ";
+                sys::aclnnQkvRmsNormRopeCacheGetWorkspaceSize(
+                    tqkv,
+                    tqg,
+                    tkg,
+                    tcos,
+                    tsin,
+                    tidx,
+                    tqout,
+                    tkc,
+                    tvc,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    aqkv,
+                    aheads,
+                    f64::from(eps),
+                    mode.as_ptr().cast_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    ws,
+                    ex,
+                )
+            },
+            |p, n, ex, s| sys::aclnnQkvRmsNormRopeCache(p, n, ex, s),
+        );
+        d.defer_tensors(t.release());
+        result
+    })
+}
+
+/// Paged NZ attention (`aclnnFusedInferAttentionScoreV4`) for `batch` decode
+/// rows at `row_start` (Q_S=1 per row, sparseMode=0, no mask).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_fia_decode(
+    d: &Device,
+    q: &Buffer<bf16>,
+    keys: &Buffer<bf16>,
+    values: &Buffer<bf16>,
+    out: &mut Buffer<bf16>,
+    block_table: &Buffer<i32>,
+    row_start: usize,
+    batch: usize,
+    seq_kv: &[i64],
+    total_rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    block_size: usize,
+    blocks_per_slot: usize,
+    block_num: usize,
+    temps: &mut Vec<usize>,
+) -> Result<()> {
+    ensure!(
+        batch > 0 && row_start + batch <= total_rows && seq_kv.len() == batch,
+        "bad fia decode geometry"
+    );
+    ensure!(dim.is_multiple_of(16), "fia dim must be 16-aligned");
+    let row_elems = heads * dim;
+    check(d, q, dims(&[total_rows, row_elems])?)?;
+    check(d, out, dims(&[total_rows, row_elems])?)?;
+    let cache_len = block_num * (kv_heads * dim / 16) * block_size * 16;
+    check(d, keys, cache_len)?;
+    check(d, values, cache_len)?;
+    check(d, block_table, dims(&[total_rows, blocks_per_slot])?)?;
+    let skv = crate::device::int_array_temp(seq_kv)?;
+    temps.push(skv);
+    let q_ptr = q.as_ptr() as usize + row_start * row_elems * 2;
+    let out_ptr = out.as_mut_ptr() as usize + row_start * row_elems * 2;
+    let bt_off = row_start * blocks_per_slot;
+    let keys_ptr = keys.as_ptr() as usize;
+    let values_ptr = values.as_ptr() as usize;
+    let bt_ptr = block_table.as_ptr() as usize;
+    let cache_key = key(
+        "fiad",
+        &[
+            batch as i64,
+            heads as i64,
+            kv_heads as i64,
+            dim as i64,
+            block_size as i64,
+            blocks_per_slot as i64,
+            block_num as i64,
+        ],
+        &[q_ptr, out_ptr, keys_ptr, values_ptr, bt_ptr],
+    );
+    let descs = d.cached_descs(cache_key, || {
+        let tq = OwnedTensor::new(
+            &[batch as i64, 1, heads as i64, dim as i64],
+            sys::ACL_BF16,
+            q_ptr as *mut c_void,
+        )?;
+        let mut tk = OwnedTensor::new(
+            &[
+                block_num as i64,
+                kv_heads as i64,
+                (dim / 16) as i64,
+                block_size as i64,
+                16,
+            ],
+            sys::ACL_BF16,
+            keys_ptr as *mut c_void,
+        )?;
+        let mut tv = OwnedTensor::new(
+            &[
+                block_num as i64,
+                kv_heads as i64,
+                (dim / 16) as i64,
+                block_size as i64,
+                16,
+            ],
+            sys::ACL_BF16,
+            values_ptr as *mut c_void,
+        )?;
+        let to = OwnedTensor::new(
+            &[batch as i64, 1, heads as i64, dim as i64],
+            sys::ACL_BF16,
+            out_ptr as *mut c_void,
+        )?;
+        let tbt = OwnedTensor::new(
+            &[batch as i64, blocks_per_slot as i64],
+            sys::ACL_INT32,
+            (bt_ptr + bt_off * 4) as *mut c_void,
+        )?;
+        let klist = OwnedTensorList::adopt(std::slice::from_mut(&mut tk))?;
+        let vlist = OwnedTensorList::adopt(std::slice::from_mut(&mut tv))?;
+        Ok(crate::device::Descs {
+            lists: vec![klist, vlist],
+            members: vec![tk, tv],
+            tensors: vec![tq, to, tbt],
+        })
+    })?;
+    let tq = descs.tensors[0].as_ptr();
+    let to = descs.tensors[1].as_ptr();
+    let tbt = descs.tensors[2].as_ptr();
+    let klist = descs.lists[0].as_ptr();
+    let vlist = descs.lists[1].as_ptr();
+    let scale = 1.0 / (dim as f64).sqrt();
+    d.run(|stream| {
+        let layout = c"BSND";
+        run_oneshot(
+            d,
+            stream,
+            |ws, ex| {
+                sys::aclnnFusedInferAttentionScoreV4GetWorkspaceSize(
+                    tq,
+                    klist,
+                    vlist,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    skv as *const sys::aclIntArray,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    tbt,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    heads as i64,
+                    scale,
+                    i64::from(i32::MAX),
+                    0,
+                    layout.as_ptr().cast_mut(),
+                    kv_heads as i64,
+                    0,
+                    1,
+                    block_size as i64,
+                    0,
+                    false,
+                    0,
+                    0,
+                    0,
+                    to,
+                    std::ptr::null(),
+                    ws,
+                    ex,
+                )
+            },
+            |p, n, ex, s| sys::aclnnFusedInferAttentionScoreV4(p, n, ex, s),
+        )
+    })
+}
+
+/// Paged NZ attention (`aclnnFusedInferAttentionScoreV4`) for a prefill chunk
+/// of `rows` tokens on one slot (Q_S=rows, sparseMode=3 + fixed 2048 mask).
+#[allow(clippy::too_many_arguments)]
+pub fn attention_fia_prefill(
+    d: &Device,
+    q: &Buffer<bf16>,
+    keys: &Buffer<bf16>,
+    values: &Buffer<bf16>,
+    out: &mut Buffer<bf16>,
+    block_table: &Buffer<i32>,
+    mask: &Buffer<i8>,
+    row_start: usize,
+    rows: usize,
+    seq_kv: i64,
+    total_rows: usize,
+    heads: usize,
+    kv_heads: usize,
+    dim: usize,
+    block_size: usize,
+    blocks_per_slot: usize,
+    block_num: usize,
+    temps: &mut Vec<usize>,
+) -> Result<()> {
+    ensure!(
+        rows > 0 && row_start + rows <= total_rows && seq_kv > 0,
+        "bad fia prefill geometry"
+    );
+    let mask_dim = (mask.len() as f64).sqrt() as usize;
+    ensure!(
+        mask_dim == 2048 && mask.len() == 2048 * 2048,
+        "PFA/FIA requires the fixed compressed [2048, 2048] causal mask"
+    );
+    let skv = crate::device::int_array_temp(&[seq_kv])?;
+    temps.push(skv);
+    let row_elems = heads * dim;
+    check(d, q, dims(&[total_rows, row_elems])?)?;
+    check(d, out, dims(&[total_rows, row_elems])?)?;
+    let cache_len = block_num * (kv_heads * dim / 16) * block_size * 16;
+    check(d, keys, cache_len)?;
+    check(d, values, cache_len)?;
+    check(d, block_table, dims(&[total_rows, blocks_per_slot])?)?;
+    let q_ptr = q.as_ptr() as usize + row_start * row_elems * 2;
+    let out_ptr = out.as_mut_ptr() as usize + row_start * row_elems * 2;
+    let bt_off = row_start * blocks_per_slot;
+    let keys_ptr = keys.as_ptr() as usize;
+    let values_ptr = values.as_ptr() as usize;
+    let bt_ptr = block_table.as_ptr() as usize;
+    let mask_ptr = mask.as_ptr() as usize;
+    let cache_key = key(
+        "fiap",
+        &[
+            rows as i64,
+            heads as i64,
+            kv_heads as i64,
+            dim as i64,
+            block_size as i64,
+            blocks_per_slot as i64,
+            block_num as i64,
+        ],
+        &[q_ptr, out_ptr, keys_ptr, values_ptr, bt_ptr, mask_ptr],
+    );
+    let descs = d.cached_descs(cache_key, || {
+        let tq = OwnedTensor::new(
+            &[1, rows as i64, heads as i64, dim as i64],
+            sys::ACL_BF16,
+            q_ptr as *mut c_void,
+        )?;
+        let mut tk = OwnedTensor::new(
+            &[
+                block_num as i64,
+                kv_heads as i64,
+                (dim / 16) as i64,
+                block_size as i64,
+                16,
+            ],
+            sys::ACL_BF16,
+            keys_ptr as *mut c_void,
+        )?;
+        let mut tv = OwnedTensor::new(
+            &[
+                block_num as i64,
+                kv_heads as i64,
+                (dim / 16) as i64,
+                block_size as i64,
+                16,
+            ],
+            sys::ACL_BF16,
+            values_ptr as *mut c_void,
+        )?;
+        let to = OwnedTensor::new(
+            &[1, rows as i64, heads as i64, dim as i64],
+            sys::ACL_BF16,
+            out_ptr as *mut c_void,
+        )?;
+        let tbt = OwnedTensor::new(
+            &[1, blocks_per_slot as i64],
+            sys::ACL_INT32,
+            (bt_ptr + bt_off * 4) as *mut c_void,
+        )?;
+        let tm = OwnedTensor::new(&[2048, 2048], sys::ACL_INT8, mask_ptr as *mut c_void)?;
+        let klist = OwnedTensorList::adopt(std::slice::from_mut(&mut tk))?;
+        let vlist = OwnedTensorList::adopt(std::slice::from_mut(&mut tv))?;
+        Ok(crate::device::Descs {
+            lists: vec![klist, vlist],
+            members: vec![tk, tv],
+            tensors: vec![tq, to, tbt, tm],
+        })
+    })?;
+    let tq = descs.tensors[0].as_ptr();
+    let to = descs.tensors[1].as_ptr();
+    let tbt = descs.tensors[2].as_ptr();
+    let tm = descs.tensors[3].as_ptr();
+    let klist = descs.lists[0].as_ptr();
+    let vlist = descs.lists[1].as_ptr();
+    let scale = 1.0 / (dim as f64).sqrt();
+    d.run(|stream| {
+        let layout = c"BSND";
+        run_oneshot(
+            d,
+            stream,
+            |ws, ex| {
+                sys::aclnnFusedInferAttentionScoreV4GetWorkspaceSize(
+                    tq,
+                    klist,
+                    vlist,
+                    std::ptr::null(),
+                    tm,
+                    std::ptr::null(),
+                    skv as *const sys::aclIntArray,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    tbt,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    heads as i64,
+                    scale,
+                    i64::from(i32::MAX),
+                    0,
+                    layout.as_ptr().cast_mut(),
+                    kv_heads as i64,
+                    3,
+                    1,
+                    block_size as i64,
+                    0,
+                    false,
+                    0,
+                    0,
+                    0,
+                    to,
+                    std::ptr::null(),
+                    ws,
+                    ex,
+                )
+            },
+            |p, n, ex, s| sys::aclnnFusedInferAttentionScoreV4(p, n, ex, s),
+        )
+    })
 }
 
 pub fn top1(
@@ -861,24 +1692,38 @@ pub fn top1(
 ) -> Result<()> {
     check(d, x, dims(&[rows, vocab])?)?;
     check(d, ids, rows)?;
+    let cache_key = key(
+        "argmax",
+        &[rows as i64, vocab as i64],
+        &[x.as_ptr() as usize, ids.as_mut_ptr() as usize],
+    );
     d.run(|stream| {
-        let mut t = Tensors::new();
-        let tx = t.mk(
-            &[rows as i64, vocab as i64],
-            sys::ACL_BF16,
-            x.as_ptr().cast_mut().cast(),
-            "argmax in",
-        )?;
-        let to = t.mk(
-            &[rows as i64],
-            sys::ACL_INT32,
-            ids.as_mut_ptr().cast(),
-            "argmax out",
-        )?;
-        run_oneshot(
+        run_cached(
+            d,
             stream,
-            |ws, ex| sys::aclnnArgMaxGetWorkspaceSize(tx, 1, false, to, ws, ex),
-            |p, n, ex, s| sys::aclnnArgMax(p, n, ex, s),
+            cache_key,
+            || {
+                let tx = OwnedTensor::new(
+                    &[rows as i64, vocab as i64],
+                    sys::ACL_BF16,
+                    x.as_ptr().cast_mut().cast(),
+                )?;
+                let to = OwnedTensor::new(&[rows as i64], sys::ACL_INT32, ids.as_mut_ptr().cast())?;
+                let mut ws = 0u64;
+                let mut ex = std::ptr::null_mut();
+                crate::device::check(sys::aclnnArgMaxGetWorkspaceSize(
+                    tx.as_ptr(),
+                    1,
+                    false,
+                    to.as_ptr(),
+                    &raw mut ws,
+                    &raw mut ex,
+                ))?;
+                crate::device::check(sys::aclSetAclOpExecutorRepeatable(ex))?;
+                d.keep_tensors(vec![tx, to]);
+                Ok((ex as usize, ws))
+            },
+            |p, n, ex, st| sys::aclnnArgMax(p, n, ex, st),
         )
     })
 }
