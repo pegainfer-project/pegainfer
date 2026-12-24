@@ -45,6 +45,7 @@ pub(crate) enum DecodeGraphUse {
 }
 
 impl Qwen35Model {
+    /// Pick each row's first generated token from prefill logits (decode step 0).
     pub(crate) fn select_tokens_from_logits_varied(
         &self,
         logits: &HiddenStates,
@@ -76,10 +77,13 @@ impl Qwen35Model {
         )
     }
 
+    /// Pick each decode row's next token. `steps` yields the number of tokens
+    /// each request has already generated.
     pub(crate) fn select_tokens_batch_varied(
         &self,
         bufs: &mut BatchDecodeBuffers35,
         params: &[&SamplingParams],
+        steps: impl Iterator<Item = u64>,
         sample_seed: u64,
     ) -> Result<Vec<u32>> {
         anyhow::ensure!(
@@ -99,7 +103,7 @@ impl Qwen35Model {
             bufs.max_batch_size
         );
         bufs.steps.clear();
-        bufs.steps.resize(params.len(), 0);
+        bufs.steps.extend(steps);
         pegainfer_sample::select_batch(
             &self.ctx,
             &bufs.logits,

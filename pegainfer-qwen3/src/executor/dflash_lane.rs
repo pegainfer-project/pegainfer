@@ -631,7 +631,8 @@ impl LocalQwen3Lane {
             } else {
                 let greedy = SamplingParams::default();
                 let params: Vec<&SamplingParams> = vec![&greedy; draft_len];
-                self.select_step_tokens(scratch.logits(), &params, 0)?
+                let steps = std::iter::repeat_n(0, draft_len);
+                self.select_step_tokens(scratch.logits(), &params, steps, 0)?
             };
 
             // Re-insert every request's state before splitting the result.

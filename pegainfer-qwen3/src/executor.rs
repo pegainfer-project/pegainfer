@@ -195,9 +195,13 @@ pub struct DecodeStepItem {
     pub(crate) params: SamplingParams,
     pub(crate) logprobs: Option<usize>,
     pub(crate) lora_adapter: Option<String>,
+    /// Request-local step a seeded row samples at: the number of tokens the
+    /// request has already generated.
+    pub(crate) sample_step: u64,
 }
 
 impl DecodeStepItem {
+    /// Samples at step 0; the scheduler builds its items with the live count.
     pub fn new(
         request_id: RequestId,
         token_id: u32,
@@ -210,6 +214,7 @@ impl DecodeStepItem {
             params,
             logprobs,
             lora_adapter: None,
+            sample_step: 0,
         }
     }
 
@@ -254,7 +259,8 @@ fn build_batch_decode_request_results(
 ) -> Result<Vec<DecodeRequestResult>> {
     let params: Vec<&SamplingParams> = requests.iter().map(|req| &req.params).collect();
     lane.steps_buf.clear();
-    lane.steps_buf.resize(params.len(), 0);
+    lane.steps_buf
+        .extend(requests.iter().map(|req| req.sample_step));
     let tokens = pegainfer_sample::select_batch(
         lane.model.device_ctx(),
         &lane.bufs.logits,
@@ -336,7 +342,8 @@ fn execute_step_on_lane(
             };
             if collect_result {
                 let params: Vec<&SamplingParams> = requests.iter().map(|r| &r.params).collect();
-                let tokens = lane.select_step_tokens(&logits, &params, *sample_seed)?;
+                let steps = std::iter::repeat_n(0, params.len());
+                let tokens = lane.select_step_tokens(&logits, &params, steps, *sample_seed)?;
                 if log::log_enabled!(target: COMMIT_TRACE_TARGET, log::Level::Trace) {
                     let rows: Vec<_> = requests
                         .iter()
@@ -432,7 +439,9 @@ fn execute_step_on_lane(
                     .map(|r| &r.params)
                     .chain(decode_requests.iter().map(|r| &r.params))
                     .collect();
-                let tokens = lane.select_step_tokens(&logits, &params, *sample_seed)?;
+                let steps = std::iter::repeat_n(0, prefill_requests.len())
+                    .chain(decode_requests.iter().map(|r| r.sample_step));
+                let tokens = lane.select_step_tokens(&logits, &params, steps, *sample_seed)?;
                 if log::log_enabled!(target: COMMIT_TRACE_TARGET, log::Level::Trace) {
                     let prefill = prefill_requests
                         .iter()
@@ -3496,8 +3505,7 @@ struct LocalQwen3Lane {
     /// in place; `None` for a compiled group (see `unified_attention_plan`).
     unified_plan: Option<ops::PrefillPagedPlan>,
     /// Request-local decode steps handed to `select_batch`, reused across
-    /// steps to keep the sampling hot path allocation-free. All zeros until
-    /// the scheduler wires generated counts through (sampling-parity 1b).
+    /// steps to keep the sampling hot path allocation-free.
     steps_buf: Vec<u64>,
     /// Prefill-chunk token cap; bounds the Pin self-check's unified-N envelope in `bind`.
     max_prefill_tokens: usize,
@@ -3744,7 +3752,9 @@ impl LocalQwen3Lane {
         // Sample prefill tokens
         let params: Vec<&SamplingParams> =
             state.prefill_requests.iter().map(|r| &r.params).collect();
-        let tokens = self.select_step_tokens(&state.prefill_logits, &params, state.sample_seed)?;
+        let steps = std::iter::repeat_n(0, params.len());
+        let tokens =
+            self.select_step_tokens(&state.prefill_logits, &params, steps, state.sample_seed)?;
 
         // Build prefill result
         let results = build_prefill_request_results(
@@ -3778,16 +3788,18 @@ impl LocalQwen3Lane {
     }
 
     /// Pick one token per logits column (batched argmax for greedy rows,
-    /// one batched sampler call for non-greedy rows).
+    /// one batched sampler call for non-greedy rows). `steps` yields each
+    /// column's request-local decode step.
     fn select_step_tokens(
         &mut self,
         logits: &HiddenStates,
         params: &[&SamplingParams],
+        steps: impl Iterator<Item = u64>,
         sample_seed: u64,
     ) -> Result<Vec<u32>> {
         self.ensure_sample_scratch_rows(params.len())?;
         self.steps_buf.clear();
-        self.steps_buf.resize(params.len(), 0);
+        self.steps_buf.extend(steps);
         pegainfer_sample::select_batch(
             self.model.device_ctx(),
             logits,
@@ -3957,6 +3969,7 @@ impl LocalQwen3Lane {
                         ids.clone(),
                         req.params,
                         req.stop_policy.clone(),
+                        req.first_step,
                     ));
                     views.push(KvView::new(pages, v.seq_len(), page_size));
                     hedge_spans.push((idx, replaced));
@@ -3981,7 +3994,9 @@ impl LocalQwen3Lane {
             .iter()
             .flat_map(|req| std::iter::repeat_n(&req.params, req.as_slice().len()))
             .collect();
-        let target_tokens = self.select_step_tokens(bufs.all_logits(), &params, sample_seed)?;
+        let steps = expanded.iter().flat_map(VerifyStepItem::sample_steps);
+        let target_tokens =
+            self.select_step_tokens(bufs.all_logits(), &params, steps, sample_seed)?;
         let mut all_results = build_verify_results(&expanded, &target_tokens)?;
         let trace = std::env::var_os("PEGAINFER_TEST_LOG").is_some();
         let raw_lengths: Vec<usize> = if trace {
@@ -4251,8 +4266,9 @@ impl LocalQwen3Lane {
                         .iter()
                         .flat_map(|req| std::iter::repeat_n(&req.params, req.as_slice().len()))
                         .collect();
+                    let steps = requests.iter().flat_map(VerifyStepItem::sample_steps);
                     let target_tokens =
-                        self.select_step_tokens(bufs.all_logits(), &params, sample_seed)?;
+                        self.select_step_tokens(bufs.all_logits(), &params, steps, sample_seed)?;
                     build_verify_results(requests, &target_tokens)?
                 };
             // Apply the request policy before recording target hidden states;

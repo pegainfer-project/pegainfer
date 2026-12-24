@@ -106,8 +106,7 @@ pub(crate) struct BatchDecodeBuffers35 {
     // Sampling scratch
     pub(crate) sample: pegainfer_sample::SampleScratch,
     /// Request-local decode steps handed to `select_batch`, reused across
-    /// steps to keep the sampling hot path allocation-free. All zeros until
-    /// the scheduler wires generated counts through (sampling-parity 1b).
+    /// steps to keep the sampling hot path allocation-free.
     pub(crate) steps: Vec<u64>,
 
     /// Page index reserved for CUDA Graph padding slots. Padding entries point

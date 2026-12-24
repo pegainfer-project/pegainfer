@@ -555,6 +555,31 @@ fn run_full_scheduler_e2e(
         }
     }
 
+    // ── 4c. Seeded sampling ────────────────────────────────────────────
+    info!("=== Phase 4c: Seeded sampling ===");
+    {
+        // At this temperature every step's distribution is close to uniform,
+        // so a draw repeated across steps keeps landing on neighbouring ids.
+        let seeded = SamplingParams {
+            temperature: 100.0,
+            top_k: -1,
+            top_p: 1.0,
+            seed: Some(7),
+            ignore_eos: true,
+            ..SamplingParams::default()
+        };
+        let prompt_tokens = tokenizer
+            .encode(CASES[0].prompt, false)
+            .expect("encode failed");
+        let control = handle.submit(common::request(prompt_tokens, seeded, 32));
+        let tokens = collect_generation(handle, &control, "seeded", None).tokens;
+        let spread = tokens.iter().max().unwrap() - tokens.iter().min().unwrap();
+        assert!(
+            spread > 10_000,
+            "near-uniform draws span only {spread} token ids: {tokens:?}"
+        );
+    }
+
     // ── 5. Cancellation safety ─────────────────────────────────────────
     info!("=== Phase 5: Request cancellation ===");
     {

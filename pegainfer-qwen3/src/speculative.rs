@@ -48,6 +48,9 @@ pub(crate) struct VerifyStepItem {
     pub(crate) token_ids: Vec<u32>,
     pub(crate) params: SamplingParams,
     pub(crate) stop_policy: StopPolicy,
+    /// Request-local decode step of the span's first row: the number of tokens
+    /// the request has already generated.
+    pub(crate) first_step: u64,
 }
 
 impl VerifyStepItem {
@@ -56,13 +59,21 @@ impl VerifyStepItem {
         token_ids: Vec<u32>,
         params: SamplingParams,
         stop_policy: StopPolicy,
+        first_step: u64,
     ) -> Self {
         Self {
             request_id,
             token_ids,
             params,
             stop_policy,
+            first_step,
         }
+    }
+
+    /// The decode step each span row samples at: the step plain decode would
+    /// commit the same token at, so a seeded request draws the same stream.
+    pub(crate) fn sample_steps(&self) -> std::ops::Range<u64> {
+        self.first_step..self.first_step + self.token_ids.len() as u64
     }
 
     pub(crate) fn as_slice(&self) -> &[u32] {
@@ -289,6 +300,7 @@ mod tests {
             vec![10, 11, 12, 13],
             SamplingParams::default(),
             StopPolicy::default(),
+            1,
         );
         let results = build_verify_results(&[req], &[11, 12, 99, 100]).expect("verify results");
         assert_eq!(results.len(), 1);
@@ -304,6 +316,7 @@ mod tests {
             vec![20, 21, 22],
             SamplingParams::default(),
             StopPolicy::default(),
+            1,
         );
         let results = build_verify_results(&[req], &[21, 22, 23]).expect("verify results");
         assert_eq!(results[0].matched_draft_tokens, 2);
@@ -317,12 +330,14 @@ mod tests {
             vec![5, 6],
             SamplingParams::default(),
             StopPolicy::default(),
+            1,
         );
         let b = VerifyStepItem::new(
             RequestId::new(2),
             vec![7, 8, 9],
             SamplingParams::default(),
             StopPolicy::default(),
+            1,
         );
         // a: posterior [6, 100] -> accept draft 6, bonus 100. b: posterior [8, 77, 0]
         // -> accept draft 8, correction 77.
