@@ -364,10 +364,10 @@ pub fn qsa_indexer_select_into(
     .map_err(|err| anyhow::anyhow!("QSA indexer select launch failed: {err}"))
 }
 
-/// The attention heads the sparse attention kernel compiles: 24 query heads in
-/// two K/V groups at head dim 256, over pages of 16 tokens.
-const QSA_HEADS: usize = 24;
-const QSA_KV_HEADS: usize = 2;
+/// The `(query heads, K/V heads)` pairs the sparse attention kernel compiles:
+/// 24 query heads in two K/V groups (Qwen3.8-Flash-Next) and 16 in two
+/// (Qwen4-35B-A3B-FP8), both at head dim 256 over pages of 16 tokens.
+pub const COMPILED_QSA_GEOMETRIES: &[(usize, usize)] = &[(24, 2), (16, 2)];
 const QSA_HEAD_DIM: usize = 256;
 const QSA_PAGE: usize = 16;
 
@@ -395,12 +395,19 @@ pub fn qsa_sparse_attention_into(
     first_page: usize,
     mask: &CudaSlice<u8>,
     mask_stride: usize,
+    heads: usize,
+    kv_heads: usize,
     out: &mut HiddenStates,
 ) -> Result<()> {
     if rows == 0 {
         return Ok(());
     }
-    let width = QSA_HEADS * QSA_HEAD_DIM;
+    ensure!(
+        COMPILED_QSA_GEOMETRIES.contains(&(heads, kv_heads)),
+        "QSA attention wants one of the compiled (heads, kv_heads) pairs \
+         {COMPILED_QSA_GEOMETRIES:?}, got ({heads}, {kv_heads})"
+    );
+    let width = heads * QSA_HEAD_DIM;
     ensure!(
         q_full.hidden_dim == 2 * width && q_prepped.hidden_dim == width && out.hidden_dim == width,
         "QSA attention wants q_proj {} wide and q/out {width} wide, got {}, {} and {}",
@@ -419,12 +426,12 @@ pub fn qsa_sparse_attention_into(
     );
     ensure!(
         layout.num_layers == 1
-            && layout.num_kv_heads == QSA_KV_HEADS
+            && layout.num_kv_heads == kv_heads
             && layout.head_dim == QSA_HEAD_DIM
             && layout.page_size == QSA_PAGE
             && matches!(layout.storage, KvStorage::Bf16)
             && matches!(layout.format, KvFormat::Split),
-        "QSA attention reads one bf16 split layer of {QSA_KV_HEADS} heads at {QSA_HEAD_DIM} \
+        "QSA attention reads one bf16 split layer of {kv_heads} heads at {QSA_HEAD_DIM} \
          in pages of {QSA_PAGE}, got {layout:?}"
     );
     let kv_len = first_position + rows;
@@ -445,6 +452,8 @@ pub fn qsa_sparse_attention_into(
     let first_position = checked_i32(first_position, "QSA attention first position")?;
     let first_page = checked_i32(first_page, "QSA attention first page")?;
     let mask_stride = checked_i32(mask_stride, "QSA attention mask stride")?;
+    let heads_i32 = checked_i32(heads, "QSA attention heads")?;
+    let kv_heads_i32 = checked_i32(kv_heads, "QSA attention kv heads")?;
     let page_stride = i64::try_from(layout.page_stride)?;
     let kv_block_len = i64::try_from(layout.kv_block_len)?;
     let q_full = q_full.data.slice(row * 2 * width..end * 2 * width);
@@ -468,6 +477,8 @@ pub fn qsa_sparse_attention_into(
             page_stride,
             kv_block_len,
             mask_stride,
+            heads_i32,
+            kv_heads_i32,
             active_cu_stream(ctx),
         )
     }
@@ -884,6 +895,10 @@ const ROUTE_CHUNK_PAIRS: usize = 256;
 /// measured crossover is recorded in `docs/models/qwen4/bring-up.md`.
 const ROUTE_TILED_MIN_PAIRS: usize = 256;
 
+/// The `(experts, top_k)` pairs `csrc/qwen4/qwen4_moe_route.cu` instantiates:
+/// Qwen3.8-Flash-Next and Qwen4-35B-A3B-FP8.
+pub const COMPILED_ROUTE_GEOMETRIES: &[(usize, usize)] = &[(512, 10), (256, 8)];
+
 /// The MoE block geometry: `hidden`, `moe_intermediate` and
 /// `shared_intermediate` are data-driven; `experts` and `top_k` are frozen
 /// because the routing kernels are compiled for them.
@@ -916,9 +931,9 @@ impl Qwen4MoeGeometry {
     /// geometry from a checkpoint's config can check it without a launch.
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.experts == 512 && self.top_k == 10,
-            "MoE geometry {self:?} is not the geometry \
-             csrc/qwen4/qwen4_moe_route.cu was compiled for (512 experts, top-10)"
+            COMPILED_ROUTE_GEOMETRIES.contains(&(self.experts, self.top_k)),
+            "MoE geometry {self:?} is not one of the (experts, top_k) pairs \
+             csrc/qwen4/qwen4_moe_route.cu was compiled for {COMPILED_ROUTE_GEOMETRIES:?}"
         );
         ensure!(
             self.hidden > 0 && self.shared_intermediate > 0,
@@ -1413,8 +1428,15 @@ fn check_weighted_combine(
     Ok(())
 }
 
-/// The checkpoint's PLE block geometry. Frozen with the line: `pegainfer-qwen4`
-/// serves one `qwen4_exp` text geometry, and the kernels are compiled for it.
+/// The `(hidden_size, hc_count)` pairs `csrc/qwen4/qwen4_ple_block.cu`
+/// instantiates: Qwen3.8-Flash-Next's 10240-wide stream and
+/// Qwen4-35B-A3B-FP8's 8192-wide one.
+pub const COMPILED_PLE_GEOMETRIES: &[(usize, usize)] = &[(2560, 4), (2048, 4)];
+const PLE_CONV_KERNEL: usize = 4;
+
+/// The checkpoint's PLE block geometry. `hidden`, `hc_count` and the conv taps
+/// select one of the compiled instantiations; the dilation is a runtime
+/// argument.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PleBlockGeometry {
     /// `hidden_size`, which the block's `ple_embed_dim` equals: one branch's
@@ -1479,9 +1501,11 @@ impl PleBlockGeometry {
     /// launch.
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.hidden == 2560 && self.hc_count == 4 && self.conv_kernel == 4,
-            "PLE block geometry {self:?} is not the geometry \
-             csrc/qwen4/qwen4_ple_block.cu was compiled for"
+            COMPILED_PLE_GEOMETRIES.contains(&(self.hidden, self.hc_count))
+                && self.conv_kernel == PLE_CONV_KERNEL,
+            "PLE block geometry {self:?} is not one of the (hidden, hc_count) pairs \
+             csrc/qwen4/qwen4_ple_block.cu was compiled for {COMPILED_PLE_GEOMETRIES:?} with \
+             {PLE_CONV_KERNEL} conv taps"
         );
         // The dilation is a runtime argument (the state it implies is a bound
         // inside the kernel, not a buffer), but only `ngram_size` is the frozen
@@ -1836,6 +1860,136 @@ pub fn qwen4_moe_grouped_gemm_into(
     }
     .result()
     .map_err(|err| anyhow!("Qwen3.8-FN MoE grouped GEMM ({pairs} pairs) launch failed: {err}"))
+}
+
+/// The weight-block edge of the checkpoint's `weight_scale_inv` grid.
+pub const FP8_SCALE_BLOCK: usize = 128;
+
+/// The e4m3 expert bank of one leg, as the fp8 grouped GEMM reads it.
+pub struct Qwen4Fp8Experts {
+    /// `[experts, n, k]` e4m3 weights, expert `e` at `e * n * k`.
+    pub weight: CudaSlice<u8>,
+    /// `[experts, ceil(n / 128), ceil(k / 128)]` f32 block scales.
+    pub scale: CudaSlice<f32>,
+}
+
+/// Caller-owned scratch for [`qwen4_moe_grouped_fp8_gemm_into`]: the tile plan
+/// the kernel derives from `indptr` on the device.
+pub struct Qwen4GroupedFp8Scratch {
+    plan: CudaSlice<i32>,
+}
+
+impl Qwen4GroupedFp8Scratch {
+    pub fn new(ctx: &DeviceContext, geometry: &Qwen4MoeGeometry) -> Result<Self> {
+        // Not `geometry.validate()`: this scratch serves the grouped GEMM, which
+        // never touches the routing kernel the (experts, top_k) pair is frozen
+        // for. The pair count only sizes the plan.
+        ensure!(
+            geometry.experts > 0,
+            "MoE fp8 grouped GEMM: the geometry has no experts"
+        );
+        Ok(Self {
+            plan: ctx
+                .stream
+                .alloc_zeros::<i32>(geometry.experts + 1)
+                .map_err(|err| anyhow!("MoE fp8 grouped GEMM plan scratch: {err}"))?,
+        })
+    }
+}
+
+/// The same grouped expert GEMM over an e4m3 bank: the weights stay e4m3 in
+/// HBM and the kernel dequantizes each tile with its 128x128 block scale, so
+/// the result matches a dequantized bf16 bank up to the GEMM's accumulation
+/// order. Semantics: `csrc/qwen4/qwen4_moe_grouped_fp8.cu`.
+#[allow(clippy::too_many_arguments)]
+pub fn qwen4_moe_grouped_fp8_gemm_into(
+    ctx: &DeviceContext,
+    geometry: &Qwen4MoeGeometry,
+    x: &HiddenStates,
+    experts: &Qwen4Fp8Experts,
+    n: usize,
+    indptr: &CudaSlice<i32>,
+    scratch: &mut Qwen4GroupedFp8Scratch,
+    out: &mut HiddenStates,
+) -> Result<()> {
+    // The grouped GEMM reads `experts` and the two widths, not the routing
+    // kernel's frozen `(experts, top_k)` pair, so it does not call
+    // `geometry.validate()`; its own vector-granularity rules are checked below.
+    ensure!(
+        geometry.experts > 0,
+        "MoE fp8 grouped GEMM: the geometry has no experts"
+    );
+    let k = x.hidden_dim;
+    let scale_rows = n.div_ceil(FP8_SCALE_BLOCK);
+    let scale_cols = k.div_ceil(FP8_SCALE_BLOCK);
+    ensure!(
+        experts.weight.len() == geometry.experts * n * k,
+        "MoE fp8 grouped GEMM: the bank holds {} e4m3, needs {} for {} experts of {n}x{k}",
+        experts.weight.len(),
+        geometry.experts * n * k,
+        geometry.experts
+    );
+    ensure!(
+        experts.scale.len() == geometry.experts * scale_rows * scale_cols,
+        "MoE fp8 grouped GEMM: the scale bank holds {} f32, needs {} for {scale_rows}x{scale_cols} \
+         blocks per expert",
+        experts.scale.len(),
+        geometry.experts * scale_rows * scale_cols
+    );
+    ensure!(
+        out.hidden_dim == n && out.seq_len == x.seq_len,
+        "MoE fp8 grouped GEMM: out is {}x{}, needs {}x{}",
+        out.seq_len,
+        out.hidden_dim,
+        x.seq_len,
+        n
+    );
+    ensure!(
+        indptr.len() > geometry.experts,
+        "MoE fp8 grouped GEMM: indptr holds {} i32, needs {}",
+        indptr.len(),
+        geometry.experts + 1
+    );
+    // The kernel loads whole 16-element vectors along the reduction and whole
+    // 8 along the slab.
+    ensure!(
+        k.is_multiple_of(16) && n.is_multiple_of(8),
+        "MoE fp8 grouped GEMM: n {n} must be a multiple of 8 and k {k} of 16"
+    );
+    x.checked_extent("MoE fp8 grouped GEMM x")?;
+    out.checked_extent("MoE fp8 grouped GEMM out")?;
+    if x.seq_len == 0 {
+        return Ok(());
+    }
+    let pairs = checked_i32(x.seq_len, "MoE fp8 grouped GEMM pairs")?;
+    let experts_i32 = checked_i32(geometry.experts, "MoE fp8 grouped GEMM experts")?;
+    let n_i32 = checked_i32(n, "MoE fp8 grouped GEMM n")?;
+    let k_i32 = checked_i32(k, "MoE fp8 grouped GEMM k")?;
+    let plan_bytes = scratch.plan.len() * size_of::<i32>();
+    let (x_ptr, _x_guard) = x.data.device_ptr(&ctx.stream);
+    let (w_ptr, _w_guard) = experts.weight.device_ptr(&ctx.stream);
+    let (scale_ptr, _scale_guard) = experts.scale.device_ptr(&ctx.stream);
+    let (indptr_ptr, _indptr_guard) = indptr.device_ptr(&ctx.stream);
+    let (out_ptr, _out_guard) = out.data.device_ptr_mut(&ctx.stream);
+    let (plan_ptr, _plan_guard) = scratch.plan.device_ptr_mut(&ctx.stream);
+    unsafe {
+        ffi::qwen4_moe_grouped_fp8_gemm_cuda(
+            x_ptr as *const ffi::Half,
+            w_ptr as *const u8,
+            scale_ptr as *const f32,
+            indptr_ptr as *const i32,
+            out_ptr as *mut ffi::Half,
+            plan_ptr as *mut i32,
+            plan_bytes,
+            experts_i32,
+            n_i32,
+            k_i32,
+            pairs,
+            active_cu_stream(ctx),
+        )
+    }
+    .result()
+    .map_err(|err| anyhow!("MoE fp8 grouped GEMM ({pairs} pairs) launch failed: {err}"))
 }
 
 #[cfg(test)]

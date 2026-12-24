@@ -17,7 +17,7 @@ impl ModelLine for Qwen4Line {
         "Qwen4"
     }
 
-    /// Builds the whole [`Config`], so `detect` refuses a `qwen4_exp` config the
+    /// Builds the whole [`Config`], so `detect` refuses a `qwen4` config the
     /// geometry cannot lay out before the frontend starts.
     fn probe(&self, config: &serde_json::Value) -> Result<(), String> {
         Config::from_json(config)
@@ -32,9 +32,7 @@ impl ModelLine for Qwen4Line {
 
     #[cfg(not(feature = "qwen4"))]
     fn launch(&self, _ctx: &LaunchContext<'_>) -> anyhow::Result<LaunchedEngine> {
-        anyhow::bail!(
-            "this qwen4_exp checkpoint is detected, but this build has no qwen4 device code"
-        )
+        anyhow::bail!("this qwen4 checkpoint is detected, but this build has no qwen4 device code")
     }
 }
 

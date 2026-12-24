@@ -9,6 +9,7 @@ use anyhow::ensure;
 use cudarc::driver::CudaSlice;
 use half::bf16;
 use memmap2::Mmap;
+use pegainfer_core::weight_loader::ByteWeightStager;
 use pegainfer_core::weight_loader::SlotId;
 use pegainfer_core::weight_loader::StagedWeightLoader;
 use pegainfer_core::weight_loader::VecSlotId;
@@ -18,7 +19,9 @@ use pegainfer_core::weight_loader::load_shard_info;
 use pegainfer_core::weight_loader::load_tensor_1d;
 use pegainfer_core::weight_loader::load_tensor_1d_f32;
 use pegainfer_core::weight_loader::mmap_shards;
+use pegainfer_kernels::ops::FP8_SCALE_BLOCK;
 use pegainfer_kernels::ops::PleBlockGeometry;
+use pegainfer_kernels::ops::Qwen4Fp8Experts;
 use pegainfer_kernels::ops::Qwen4MoeGeometry;
 use pegainfer_kernels::tensor::DeviceContext;
 use pegainfer_kernels::tensor::DeviceMatrix;
@@ -28,6 +31,7 @@ use safetensors::SafeTensors;
 
 use crate::config::Config;
 use crate::config::LayerKind;
+use crate::config::Quantization;
 use crate::manifest::schema::Manifest;
 use crate::ngram::NgramHasher;
 
@@ -194,16 +198,30 @@ pub enum Mixer {
     Full(FullAttention),
 }
 
+/// The routed experts, in the storage the checkpoint ships.
+pub enum RoutedExperts {
+    /// Fused bf16 stacks: `gate_up` `[experts * 2 * moe_intermediate, hidden]`,
+    /// expert `e` at rows `e * 2 * moe_intermediate..`, and `down`
+    /// `[experts * hidden, moe_intermediate]`.
+    Bf16 {
+        gate_up: DeviceMatrix,
+        down: DeviceMatrix,
+    },
+    /// e4m3 banks with their 128x128 f32 block scales, kept in e4m3 in HBM: a
+    /// dequantized bank would be 64 GB for this checkpoint's 40 layers.
+    Fp8 {
+        gate_up: Qwen4Fp8Experts,
+        down: Qwen4Fp8Experts,
+    },
+}
+
 pub struct MoeBlock {
     pub router: DeviceMatrix,
     pub shared_gate_proj: DeviceMatrix,
     pub shared_up_proj: DeviceMatrix,
     pub shared_down_proj: DeviceMatrix,
     pub shared_gate: DeviceMatrix,
-    /// `[experts * 2 * moe_intermediate, hidden]`, expert `e` at rows `e * 2 * moe_intermediate..`.
-    pub gate_up: DeviceMatrix,
-    /// `[experts * hidden, moe_intermediate]`, expert `e` at rows `e * hidden..`.
-    pub down: DeviceMatrix,
+    pub routed: RoutedExperts,
 }
 
 pub struct DecoderLayer {
@@ -417,17 +435,19 @@ fn record_attention(
     // The config pins structure and leaves the widths free. The QSA kernels
     // compile these, the indexer's rotation and the cos/sin row it reads included.
     ensure!(
-        (g.heads, g.kv_heads, g.head_dim, g.rotary_dim) == (24, 2, 256, 64)
+        (g.head_dim, g.rotary_dim) == (256, 64)
             && (
                 g.indexer_heads,
                 g.indexer_head_dim,
                 g.indexer_compress_ratio
             ) == (4, 128, 4)
-            && g.indexer_budget <= 2048,
-        "the QSA kernels compile 24 query and 2 K/V heads at 256 rotating 64 dims and an \
-         indexer of 4 heads at 128 over blocks of 4 keeping at most 2048 tokens; this \
-         checkpoint has {} and {} heads at {} rotating {}, an indexer of {} heads at {} over \
-         blocks of {} and a budget of {}",
+            && g.indexer_budget <= 2048
+            && pegainfer_kernels::ops::COMPILED_QSA_GEOMETRIES.contains(&(g.heads, g.kv_heads)),
+        "the QSA kernels compile head dim 256 rotating 64 dims, an indexer of 4 heads at 128 \
+         over blocks of 4 keeping at most 2048 tokens, and one of the query/KV head pairs {:?}; \
+         this checkpoint has {} and {} heads at {} rotating {}, an indexer of {} heads at {} \
+         over blocks of {} and a budget of {}",
+        pegainfer_kernels::ops::COMPILED_QSA_GEOMETRIES,
         g.heads,
         g.kv_heads,
         g.head_dim,
@@ -484,11 +504,35 @@ struct MoeSlots {
     shared_up_proj: SlotId,
     shared_down_proj: SlotId,
     shared_gate: SlotId,
-    gate_up: SlotId,
-    down: SlotId,
+    /// Present only on an unquantized checkpoint; a quantized one keeps its
+    /// experts in e4m3 and never touches the staged bf16 path.
+    gate_up: Option<SlotId>,
+    down: Option<SlotId>,
 }
 
-fn record_moe(loader: &mut StagedWeightLoader, prefix: &str, g: &Geometry) -> Result<MoeSlots> {
+fn record_moe(
+    loader: &mut StagedWeightLoader,
+    prefix: &str,
+    g: &Geometry,
+    quantization: Quantization,
+) -> Result<MoeSlots> {
+    let (gate_up, down) = match quantization {
+        Quantization::None => (
+            Some(loader.expert_stack(
+                &format!("{prefix}.experts.gate_up_proj"),
+                g.experts,
+                2 * g.moe_intermediate,
+                g.hidden,
+            )?),
+            Some(loader.expert_stack(
+                &format!("{prefix}.experts.down_proj"),
+                g.experts,
+                g.hidden,
+                g.moe_intermediate,
+            )?),
+        ),
+        Quantization::Fp8 { .. } => (None, None),
+    };
     Ok(MoeSlots {
         router: loader.matrix(&format!("{prefix}.gate.weight"), g.experts, g.hidden)?,
         shared_gate_proj: loader.matrix(
@@ -507,31 +551,171 @@ fn record_moe(loader: &mut StagedWeightLoader, prefix: &str, g: &Geometry) -> Re
             g.shared_intermediate,
         )?,
         shared_gate: loader.matrix(&format!("{prefix}.shared_expert_gate.weight"), 1, g.hidden)?,
-        gate_up: loader.expert_stack(
-            &format!("{prefix}.experts.gate_up_proj"),
-            g.experts,
-            2 * g.moe_intermediate,
-            g.hidden,
-        )?,
-        down: loader.expert_stack(
-            &format!("{prefix}.experts.down_proj"),
-            g.experts,
-            g.hidden,
-            g.moe_intermediate,
-        )?,
+        gate_up,
+        down,
     })
 }
 
-fn take_moe(loader: &mut StagedWeightLoader, slots: &MoeSlots) -> MoeBlock {
-    MoeBlock {
+/// One e4m3 expert bank plus its block scales, uploaded from the mapped shards.
+/// `parts` names the per-expert tensors with their shapes, in the order the fused
+/// bank lays them out, so a fused `[experts, n, k]` bank is the concatenation of
+/// every expert's slabs and the fused `[experts, ceil(n / 128), ceil(k / 128)]`
+/// scale grid the concatenation of every expert's scale grids.
+fn load_fp8_bank(
+    ctx: &DeviceContext,
+    shards: &[SafeTensors],
+    weight_map: &HashMap<String, usize>,
+    parts: impl Fn(usize) -> Vec<(String, usize, usize)>,
+    experts: usize,
+) -> Result<Qwen4Fp8Experts> {
+    let mut weights = Vec::with_capacity(experts);
+    let mut scale_host: Vec<f32> = Vec::new();
+    let mut rows_per_expert = 0usize;
+    let mut cols: Option<usize> = None;
+    for expert in 0..experts {
+        rows_per_expert = 0;
+        for (name, rows, part_cols) in parts(expert) {
+            let view = find_tensor(shards, weight_map, &name)?;
+            ensure!(
+                view.dtype() == Dtype::F8_E4M3 && view.shape() == [rows, part_cols],
+                "{name} is {:?} {:?}, the bank needs e4m3 [{rows}, {part_cols}]",
+                view.dtype(),
+                view.shape()
+            );
+            ensure!(
+                cols.is_none_or(|cols| part_cols == cols),
+                "{name} has {part_cols} columns, the bank is {} wide",
+                cols.unwrap_or(part_cols)
+            );
+            cols = Some(part_cols);
+            rows_per_expert += rows;
+            weights.push(view);
+            let scale_name = format!("{name}_scale_inv");
+            let scale = find_tensor(shards, weight_map, &scale_name)?;
+            let scale_rows = rows.div_ceil(FP8_SCALE_BLOCK);
+            let scale_cols = part_cols.div_ceil(FP8_SCALE_BLOCK);
+            ensure!(
+                scale.dtype() == Dtype::F32 && scale.shape() == [scale_rows, scale_cols],
+                "{scale_name} is {:?} {:?}, the bank needs f32 [{scale_rows}, {scale_cols}]",
+                scale.dtype(),
+                scale.shape()
+            );
+            scale_host.extend(
+                scale
+                    .data()
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|bytes| f32::from_le_bytes(*bytes)),
+            );
+        }
+    }
+    let cols = cols.unwrap_or(0);
+    ensure!(
+        rows_per_expert > 0 && cols > 0,
+        "MoE fp8 bank: no expert tensors"
+    );
+    let mut stager = ByteWeightStager::new(ctx)?;
+    let mut weight = ctx
+        .stream
+        .alloc_zeros::<u8>(experts * rows_per_expert * cols)
+        .map_err(|err| anyhow::anyhow!("MoE fp8 bank: {err}"))?;
+    {
+        let sources: Vec<&[u8]> = weights.iter().map(|view| view.data()).collect();
+        stager.upload(&sources, &mut weight)?;
+    }
+    let mut scale = ctx
+        .stream
+        .alloc_zeros::<f32>(scale_host.len())
+        .map_err(|err| anyhow::anyhow!("MoE fp8 scale bank: {err}"))?;
+    ctx.stream
+        .memcpy_htod(&scale_host, &mut scale)
+        .map_err(|err| anyhow::anyhow!("MoE fp8 scale bank upload: {err}"))?;
+    Ok(Qwen4Fp8Experts { weight, scale })
+}
+
+/// The routed experts of one layer, in the storage the checkpoint declares.
+fn take_routed_experts(
+    ctx: &DeviceContext,
+    loader: &mut StagedWeightLoader,
+    slots: &MoeSlots,
+    shards: &[SafeTensors],
+    weight_map: &HashMap<String, usize>,
+    prefix: &str,
+    g: &Geometry,
+    quantization: Quantization,
+) -> Result<RoutedExperts> {
+    match quantization {
+        Quantization::None => Ok(RoutedExperts::Bf16 {
+            gate_up: loader.take(slots.gate_up.expect("unquantized experts are staged")),
+            down: loader.take(slots.down.expect("unquantized experts are staged")),
+        }),
+        Quantization::Fp8 { .. } => {
+            let gate_up = load_fp8_bank(
+                ctx,
+                shards,
+                weight_map,
+                |expert| {
+                    vec![
+                        (
+                            format!("{prefix}.experts.{expert}.gate_proj.weight"),
+                            g.moe_intermediate,
+                            g.hidden,
+                        ),
+                        (
+                            format!("{prefix}.experts.{expert}.up_proj.weight"),
+                            g.moe_intermediate,
+                            g.hidden,
+                        ),
+                    ]
+                },
+                g.experts,
+            )?;
+            let down = load_fp8_bank(
+                ctx,
+                shards,
+                weight_map,
+                |expert| {
+                    vec![(
+                        format!("{prefix}.experts.{expert}.down_proj.weight"),
+                        g.hidden,
+                        g.moe_intermediate,
+                    )]
+                },
+                g.experts,
+            )?;
+            Ok(RoutedExperts::Fp8 { gate_up, down })
+        }
+    }
+}
+
+fn take_moe(
+    ctx: &DeviceContext,
+    loader: &mut StagedWeightLoader,
+    slots: &MoeSlots,
+    shards: &[SafeTensors],
+    weight_map: &HashMap<String, usize>,
+    prefix: &str,
+    g: &Geometry,
+    quantization: Quantization,
+) -> Result<MoeBlock> {
+    Ok(MoeBlock {
         router: loader.take(slots.router),
         shared_gate_proj: loader.take(slots.shared_gate_proj),
         shared_up_proj: loader.take(slots.shared_up_proj),
         shared_down_proj: loader.take(slots.shared_down_proj),
         shared_gate: loader.take(slots.shared_gate),
-        gate_up: loader.take(slots.gate_up),
-        down: loader.take(slots.down),
-    }
+        routed: take_routed_experts(
+            ctx,
+            loader,
+            slots,
+            shards,
+            weight_map,
+            prefix,
+            g,
+            quantization,
+        )?,
+    })
 }
 
 /// Load one decoder layer. Only the shards holding that layer are mapped, so a
@@ -589,7 +773,12 @@ pub(crate) fn load_layer(
             &g,
         )?),
     };
-    let moe = record_moe(&mut loader, &format!("{prefix}mlp"), &g)?;
+    let moe = record_moe(
+        &mut loader,
+        &format!("{prefix}mlp"),
+        &g,
+        config.quantization,
+    )?;
     let ple = (layer == config.ple_layer)
         .then(|| record_ple(&mut loader, &format!("{prefix}ple"), &g))
         .transpose()?;
@@ -625,7 +814,16 @@ pub(crate) fn load_layer(
         attn_hc: take_hc(&mut loader, &attn_hc),
         mixer,
         mlp_hc: take_hc(&mut loader, &mlp_hc),
-        moe: take_moe(&mut loader, &moe),
+        moe: take_moe(
+            ctx,
+            &mut loader,
+            &moe,
+            &shards,
+            &weight_map,
+            &format!("{prefix}mlp"),
+            &g,
+            config.quantization,
+        )?,
     };
     ctx.sync()?;
     Ok(layer)
@@ -690,7 +888,7 @@ pub struct PleBlock {
 
 /// The n-gram table as the checkpoint ships it: `shards` equal named pieces of
 /// `rows_per_shard` rows, read in place from the mapped files one row at a
-/// time. The table is far too large for a device (95 GiB here), and a prompt
+/// time. The table is far too large for a device (20 GB here), and a prompt
 /// touches `heads` rows per token, so the gather stays on the host.
 pub struct NgramRows {
     maps: Vec<Mmap>,
@@ -698,23 +896,51 @@ pub struct NgramRows {
     shards: Vec<(usize, usize)>,
     rows_per_shard: usize,
     head_dim: usize,
+    /// `Some` on a quantized checkpoint: the table is e4m3 and one bf16 scalar
+    /// scales the whole of it.
+    scale: Option<bf16>,
+}
+
+/// e4m3 (OCP FP8) to f32: one sign bit, four exponent bits biased by 7, three
+/// mantissa bits, and `0x7f` as NaN.
+fn e4m3_to_f32(byte: u8) -> f32 {
+    let sign = if byte & 0x80 == 0 { 1.0 } else { -1.0 };
+    let exponent = i32::from((byte >> 3) & 0x0f);
+    let mantissa = f32::from(byte & 0x07);
+    let magnitude = if exponent == 0 {
+        // Subnormal: the mantissa alone, at 2^-9 per step.
+        mantissa * (1.0 / 512.0)
+    } else if exponent == 15 && byte & 0x07 == 7 {
+        return f32::NAN;
+    } else {
+        (1.0 + mantissa / 8.0) * 2f32.powi(exponent - 7)
+    };
+    sign * magnitude
 }
 
 impl NgramRows {
     fn open(model_dir: &Path, prefix: &str, config: &Config) -> Result<Self> {
         let table = &config.ngram;
         let shard_prefix = format!("{prefix}.ple_embedding.ngram_embedding.shard_");
-        let (paths, weight_map) = shards_for(model_dir, |name| name.starts_with(&shard_prefix))?;
+        let scale_name = format!("{prefix}.ple_embedding.ngram_embedding.weight_scale");
+        let (paths, weight_map) = shards_for(model_dir, |name| {
+            name.starts_with(&shard_prefix) || name == scale_name
+        })?;
         let maps = mmap_shards(&paths)?;
         let views = deserialize_shards(&maps)?;
+        let quantized = matches!(config.quantization, Quantization::Fp8 { .. });
         let mut shards = Vec::with_capacity(table.shards);
         for shard in 0..table.shards {
             let name = format!("{shard_prefix}{shard}.weight");
             let view = find_tensor(&views, &weight_map, &name)?;
+            let dtype = if quantized {
+                Dtype::F8_E4M3
+            } else {
+                Dtype::BF16
+            };
             ensure!(
-                view.dtype() == Dtype::BF16
-                    && view.shape() == [table.rows_per_shard, table.head_dim],
-                "{name} is {:?} {:?}, the table needs BF16 [{}, {}]",
+                view.dtype() == dtype && view.shape() == [table.rows_per_shard, table.head_dim],
+                "{name} is {:?} {:?}, the table needs {dtype:?} [{}, {}]",
                 view.dtype(),
                 view.shape(),
                 table.rows_per_shard,
@@ -727,17 +953,36 @@ impl NgramRows {
                 .expect("a tensor view lies in the file it was read from");
             shards.push((map, start as usize - maps[map].as_ptr() as usize));
         }
+        let scale = quantized
+            .then(|| {
+                let view = find_tensor(&views, &weight_map, &scale_name)?;
+                ensure!(
+                    view.dtype() == Dtype::BF16 && view.shape() == [1],
+                    "{scale_name} is {:?} {:?}, the table needs one bf16",
+                    view.dtype(),
+                    view.shape()
+                );
+                Ok(bf16::from_bits(u16::from_le_bytes(
+                    view.data().as_chunks::<2>().0[0],
+                )))
+            })
+            .transpose()?;
         Ok(Self {
             maps,
             shards,
             rows_per_shard: table.rows_per_shard,
             head_dim: table.head_dim,
+            scale,
         })
     }
 
     /// The rows the ids name, each `head_dim` wide, in order.
     pub fn gather(&self, ids: &[i64]) -> Result<Vec<bf16>> {
-        let row_bytes = self.head_dim * 2;
+        let row_bytes = if self.scale.is_some() {
+            self.head_dim
+        } else {
+            self.head_dim * 2
+        };
         let mut out = Vec::with_capacity(ids.len() * self.head_dim);
         for &id in ids {
             let id = usize::try_from(id).with_context(|| format!("n-gram row {id} is negative"))?;
@@ -746,13 +991,24 @@ impl NgramRows {
                 .get(id / self.rows_per_shard)
                 .with_context(|| format!("n-gram row {id} is past the table"))?;
             let start = offset + (id % self.rows_per_shard) * row_bytes;
-            out.extend(
-                self.maps[map][start..start + row_bytes]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|pair| bf16::from_bits(u16::from_le_bytes(*pair))),
-            );
+            let row = &self.maps[map][start..start + row_bytes];
+            match self.scale {
+                None => out.extend(
+                    row.as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|pair| bf16::from_bits(u16::from_le_bytes(*pair))),
+                ),
+                // The reference's `FP8Embedding` casts the row and the scalar to
+                // bf16 and multiplies, which is one fp32 product rounded once.
+                Some(scale) => {
+                    let scale = f32::from(scale);
+                    out.extend(
+                        row.iter()
+                            .map(|&byte| bf16::from_f32(e4m3_to_f32(byte) * scale)),
+                    );
+                }
+            }
         }
         Ok(out)
     }
@@ -864,4 +1120,96 @@ fn take_ple(
         norm_conv: loader.take_vec(slots.norm_conv),
         conv_weight: load_tensor_1d(ctx, shards, weight_map, &format!("{prefix}.conv1d.weight"))?,
     })
+}
+
+#[cfg(all(test, feature = "qwen4"))]
+mod tests {
+    use super::*;
+
+    /// Load layer 0 of a real quantized checkpoint and hold the fused e4m3 bank
+    /// against the checkpoint's own bytes: expert `e`'s gate rows at
+    /// `e * 2I * H`, its up rows one `I * H` later, and the scale grid stacked
+    /// the same way. A wrong layout here is invisible to every later stage —
+    /// the experts would simply be the wrong ones.
+    ///
+    /// `PEGAINFER_QWEN4_LAYER0_DIR` names a model directory holding layer 0's
+    /// shards; the test skips without it.
+    #[test]
+    fn the_fp8_bank_is_the_checkpoints_own_bytes() {
+        let Some(dir) = std::env::var_os("PEGAINFER_QWEN4_LAYER0_DIR") else {
+            eprintln!("skipping: PEGAINFER_QWEN4_LAYER0_DIR is unset");
+            return;
+        };
+        let dir = Path::new(&dir);
+        let config = load_config(dir).expect("config");
+        assert_eq!(config.quantization, Quantization::Fp8 { block: 128 });
+        let g = Geometry::from_config(&config);
+        let prefix = format!("{TEXT_PREFIX}layers.0.");
+        let (shard_paths, weight_map) =
+            shards_for(dir, |name| name.starts_with(&prefix)).expect("shards");
+        let mmaps = mmap_shards(&shard_paths).expect("mmap");
+        let shards = deserialize_shards(&mmaps).expect("deserialize");
+
+        let ctx = DeviceContext::new().expect("device");
+        let layer = load_layer(&ctx, dir, &config, 0).expect("layer 0");
+        let RoutedExperts::Fp8 { gate_up, down } = layer.moe.routed else {
+            panic!("a quantized checkpoint loads an fp8 bank");
+        };
+        let inter = g.moe_intermediate;
+        let hidden = g.hidden;
+        let scale_cols = hidden.div_ceil(FP8_SCALE_BLOCK);
+        let scale_rows = inter.div_ceil(FP8_SCALE_BLOCK);
+        for expert in [0usize, 1, 127, 255] {
+            for (part, row_offset) in [("gate_proj", 0usize), ("up_proj", inter)] {
+                let name = format!("{prefix}mlp.experts.{expert}.{part}.weight");
+                let view = find_tensor(&shards, &weight_map, &name).expect("expert tensor");
+                let at = expert * 2 * inter * hidden + row_offset * hidden;
+                let got = ctx
+                    .stream
+                    .clone_dtoh(&gate_up.weight.slice(at..at + view.data().len()))
+                    .expect("download");
+                assert_eq!(
+                    got.as_slice(),
+                    view.data(),
+                    "{name} is not where the bank puts it"
+                );
+
+                let scale_name = format!("{name}_scale_inv");
+                let scale = find_tensor(&shards, &weight_map, &scale_name).expect("expert scale");
+                let scale_at =
+                    (expert * 2 * scale_rows + row_offset / FP8_SCALE_BLOCK) * scale_cols;
+                let got = ctx
+                    .stream
+                    .clone_dtoh(
+                        &gate_up
+                            .scale
+                            .slice(scale_at..scale_at + scale.data().len() / size_of::<f32>()),
+                    )
+                    .expect("download");
+                assert_eq!(
+                    got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    scale
+                        .data()
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|bytes| f32::from_le_bytes(*bytes).to_bits())
+                        .collect::<Vec<_>>(),
+                    "{scale_name} is not where the bank puts it"
+                );
+            }
+            let name = format!("{prefix}mlp.experts.{expert}.down_proj.weight");
+            let view = find_tensor(&shards, &weight_map, &name).expect("down tensor");
+            let at = expert * hidden * inter;
+            let got = ctx
+                .stream
+                .clone_dtoh(&down.weight.slice(at..at + view.data().len()))
+                .expect("download");
+            assert_eq!(
+                got.as_slice(),
+                view.data(),
+                "{name} is not where the bank puts it"
+            );
+        }
+    }
 }
