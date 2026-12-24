@@ -1044,6 +1044,7 @@ impl SingleGpuBackend {
         cohort: CohortId,
         active: &[ActiveRequest35],
         sample_seed: u64,
+        ledger: &RequestLedger,
     ) -> Result<(Vec<u32>, Vec<Option<TokenLogprob>>)> {
         let requested_logprobs: Vec<Option<usize>> = active.iter().map(|r| r.logprobs).collect();
         let buffers = &mut self.cohorts[cohort.index()].graph_state.buffers;
@@ -1053,9 +1054,10 @@ impl SingleGpuBackend {
             &requested_logprobs,
         )?;
         let params_refs: Vec<&SamplingParams> = active.iter().map(|r| &r.params).collect();
-        let tokens = self
-            .model
-            .select_tokens_batch_varied(buffers, &params_refs, sample_seed)?;
+        let steps = active.iter().map(|r| ledger.completion_tokens(r.id) as u64);
+        let tokens =
+            self.model
+                .select_tokens_batch_varied(buffers, &params_refs, steps, sample_seed)?;
 
         let logprobs = attached_logprobs(cpu_logits, &tokens);
         Ok((tokens, logprobs))
@@ -1170,8 +1172,9 @@ impl TpSchedulerBackend {
         &mut self,
         active: &[ActiveRequest35],
         sample_seed: u64,
+        ledger: &RequestLedger,
     ) -> Result<Vec<DecodeArtifact>> {
-        let items = tp_decode_items(active)?;
+        let items = tp_decode_items(active, ledger)?;
         let result = self.executor.execute_decode_items(&items, sample_seed)?;
         align_decode_results(active, &result).map_err(|err| {
             self.executor
@@ -1185,10 +1188,11 @@ impl TpSchedulerBackend {
         active: &[ActiveRequest35],
         decode_sample_seed: u64,
         prefill_sample_seed: u64,
+        ledger: &RequestLedger,
     ) -> Result<AlignedUnifiedArtifacts> {
         let plan = TpUnifiedPlan {
             prefill: tp_prefill_items(chunk)?,
-            decode: tp_decode_items(active)?,
+            decode: tp_decode_items(active, ledger)?,
             prefill_sample_seed,
             decode_sample_seed,
         };

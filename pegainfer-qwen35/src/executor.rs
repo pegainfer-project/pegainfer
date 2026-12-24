@@ -397,6 +397,7 @@ impl Qwen35Executor {
         let tokens = self.model.select_tokens_batch_varied(
             &mut self.graph_state.buffers,
             &params_refs,
+            std::iter::repeat_n(0, params_refs.len()),
             0,
         )?;
 

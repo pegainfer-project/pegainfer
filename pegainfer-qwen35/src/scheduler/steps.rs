@@ -164,6 +164,7 @@ pub(super) fn unified_step_sched(
                 &active_cohorts[CohortId::A.index()],
                 decode_sample_seed,
                 prefill_sample_seed,
+                ledger,
             )
         };
         let artifacts = match result {
@@ -276,7 +277,7 @@ fn decode_step_with_seed(
                 return Ok(());
             }
             // Snapshot logits to CPU BEFORE sampling (sampling may modify bufs.logits)
-            match single.sample_decode_logits(decode_cohort, active, sample_seed) {
+            match single.sample_decode_logits(decode_cohort, active, sample_seed, ledger) {
                 Ok(v) => v,
                 Err(e) => {
                     warn!("decode sampling/logprobs error: {e}");
@@ -287,7 +288,7 @@ fn decode_step_with_seed(
                 }
             }
         }
-        SchedulerBackend::Tp(tp) => match tp.execute_decode(active, sample_seed) {
+        SchedulerBackend::Tp(tp) => match tp.execute_decode(active, sample_seed, ledger) {
             Ok(v) => split_decode_artifacts(&v),
             Err(e) => {
                 warn!("TP eager decode error: {e}");
@@ -311,7 +312,7 @@ fn process_decode_logits(
     ledger: &mut RequestLedger,
 ) -> Result<()> {
     let (tokens, logprobs_vec) =
-        match backend.sample_decode_logits(decode_cohort, active, sample_seed) {
+        match backend.sample_decode_logits(decode_cohort, active, sample_seed, ledger) {
             Ok(v) => v,
             Err(e) => {
                 warn!("decode sampling/logprobs error: {e}");

@@ -316,6 +316,9 @@ pub(crate) struct TpDecodeStepItem {
     token_id: u32,
     logprobs: Option<usize>,
     sampling_params: SamplingParams,
+    /// Request-local step a seeded row samples at: the number of tokens the
+    /// request has already generated.
+    sample_step: u64,
     /// Scheduler-assigned decode slot under CUDA Graph TP. Rows must arrive in
     /// dense slot order (`slot_idx == row`); on the request's first decode row
     /// the worker D2D-copies its prefill recurrent state into the slot and
@@ -335,6 +338,7 @@ impl TpDecodeStepItem {
             token_id,
             logprobs,
             sampling_params,
+            sample_step: 0,
             slot_idx: None,
         }
     }
@@ -344,9 +348,11 @@ impl TpDecodeStepItem {
         token_id: u32,
         logprobs: Option<usize>,
         sampling_params: SamplingParams,
+        sample_step: u64,
         slot_idx: usize,
     ) -> Self {
         Self {
+            sample_step,
             slot_idx: Some(slot_idx),
             ..Self::new(request_id, token_id, logprobs, sampling_params)
         }
@@ -1138,6 +1144,7 @@ impl Qwen35TpExecutor {
                         request.token_id,
                         request.logprobs,
                         SamplingParams::default(),
+                        0,
                         slot,
                     ))
                 })
@@ -1575,7 +1582,7 @@ fn sample_decode_rows(
         .iter()
         .map(|request| &request.sampling_params)
         .collect();
-    let steps = vec![0u64; bs];
+    let steps: Vec<u64> = requests.iter().map(|request| request.sample_step).collect();
     let tokens =
         pegainfer_sample::select_batch(ctx, logits, &params_refs, &steps, sample_seed, scratch)?;
     anyhow::ensure!(

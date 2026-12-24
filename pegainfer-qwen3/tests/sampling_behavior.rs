@@ -6,9 +6,8 @@
 //! greedy) is caught by the diversity assertion; the collapse identities
 //! (`top_k=1`, tiny `top_p`) catch the inverse (sampling ignoring the masks).
 //!
-//! Per-request seeds are rejected at the frontend and the legacy per-row
-//! sampler is not run-to-run deterministic (#284), so seed determinism is
-//! intentionally not asserted here.
+//! A per-request `seed` must replay the same tokens and still draw a fresh
+//! random number at every decode step.
 //!
 //! Requires a CUDA GPU and Qwen3-4B weights; skips cleanly when the model is
 //! absent (point `PEGAINFER_TEST_MODEL_PATH` at the weights to run it).
@@ -128,5 +127,24 @@ fn sampling_params_steer_the_sampler() {
     assert!(
         runs.iter().any(|run| *run != runs[0]),
         "4 high-temperature runs were token-identical — sampling params are not reaching the sampler"
+    );
+
+    // At this temperature every step's distribution is close to uniform, so a
+    // draw repeated across steps keeps landing on neighbouring token ids.
+    let seeded = SamplingParams {
+        temperature: 100.0,
+        top_k: -1,
+        top_p: 1.0,
+        seed: Some(7),
+        ignore_eos: true,
+        ..SamplingParams::default()
+    };
+    let first = generate(&handle, prompt_tokens.clone(), seeded);
+    let replay = generate(&handle, prompt_tokens, seeded);
+    assert_eq!(first, replay, "a seeded request must replay its tokens");
+    let spread = first.iter().max().unwrap() - first.iter().min().unwrap();
+    assert!(
+        spread > 10_000,
+        "near-uniform draws span only {spread} token ids: {first:?}"
     );
 }
