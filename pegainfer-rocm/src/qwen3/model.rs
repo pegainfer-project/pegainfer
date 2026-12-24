@@ -94,11 +94,7 @@ impl Model {
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?;
         super::config::probe_config_json(&raw)?;
-        ensure!(
-            raw.get("quantization_config")
-                .is_none_or(serde_json::Value::is_null),
-            "ROCm first release requires unquantized BF16 weights"
-        );
+        super::config::refuse_unsupported_variants(&raw)?;
         ensure!(
             !raw.get("attention_bias")
                 .and_then(serde_json::Value::as_bool)
@@ -116,11 +112,6 @@ impl Model {
                 || x.as_array()
                     .is_some_and(|a| a.iter().all(|v| v.as_str() == Some("full_attention")))),
             "only full_attention layers are supported"
-        );
-        ensure!(
-            raw.get("rope_scaling")
-                .is_none_or(serde_json::Value::is_null),
-            "scaled RoPE is not supported"
         );
         ensure!(
             raw.get("hidden_act")
