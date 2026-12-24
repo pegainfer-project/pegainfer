@@ -135,6 +135,8 @@ Under TP the configured budget applies to each rank. Every rank must allocate th
 
 `--qwen35-snapshot-host-mib` adds a pinned-host slab of whole snapshots per rank. It defaults to zero and requires a non-zero GPU prefix-cache budget. A GPU slot reused for a new boundary spills its victim to host before the new copy; a free or LRU host slot is chosen first, and a request restores from host only when the directory says that tier holds the boundary. Before choosing a victim, the directory asks the KV pool whether the victim's lineage hash is still resident in the active or inactive pool; dead entries are dropped and their slots reused without any copy. D2H runs on a copy stream and records an event; the next save into that GPU slot, and every H2D restore, waits on that event. Spills, host evictions and host occupancy are logged with the existing prefix-cache summary. `host_hits` is reported through the existing prefix-cache counter as `source="host"`, and `host_queries` counts the prompt tokens looked up while the host tier is enabled so the external-cache hit rate has a denominator; there is no separate host metric family.
 
+`--kv-offload` saves the same recurrent/conv state to its own pinned pool, together with the KV blocks, so running both would hold each snapshot in host memory twice. The launch refuses the combination. `--kv-offload` still works alongside the GPU snapshot budget; `--qwen35-snapshot-host-mib` remains the host tier for TP, which the offload does not support.
+
 ## Cache ownership and pinning
 
 `Qwen35PrefixCache` owns the full-attention KV manager and the joint-entry directory. Physical snapshot stores are separate so TP can use one metadata decision with identical slot numbers on every rank:

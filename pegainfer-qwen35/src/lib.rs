@@ -406,6 +406,7 @@ fn validate_replica_launch(
         max_prefill_tokens,
         tp_world_size,
         decode_overlap,
+        snapshot_host_mib,
         step_policy,
         offload,
     )?;
@@ -440,7 +441,7 @@ pub fn launch_with_options(
     decode_overlap: Qwen35DecodeOverlap,
 ) -> Result<Engine> {
     let replica_ordinals = options.replica_device_ordinals()?;
-    let (prefix_snapshot_bytes, host_snapshot_bytes) = validate_replica_launch(
+    let (prefix_snapshot_bytes, _) = validate_replica_launch(
         options.decode_width,
         options.max_resident,
         options.max_model_len,
@@ -463,7 +464,6 @@ pub fn launch_with_options(
             &options,
             offload_opts,
             prefix_snapshot_bytes,
-            host_snapshot_bytes,
         );
     }
 
@@ -541,7 +541,6 @@ fn launch_single_gpu_replicas_with_offload(
     options: &Qwen35LaunchOptions,
     offload_opts: &Qwen35OffloadOptions,
     prefix_snapshot_bytes: usize,
-    host_snapshot_bytes: usize,
 ) -> Result<Engine> {
     let model_path_str = model_path
         .to_str()
@@ -573,17 +572,12 @@ fn launch_single_gpu_replicas_with_offload(
             options.max_resident,
             options.max_model_len,
         )?;
-        let snapshot_bytes_per_slot =
-            crate::recurrent_state::bytes_per_request(model.config(), model.geometry);
-        let host_slot_count = crate::recurrent_state::host_snapshot_slots(
-            host_snapshot_bytes,
-            snapshot_bytes_per_slot,
-        )?;
+        // `check_launch` refuses a snapshot host tier next to the offload.
         let backend = scheduler::SingleGpuBackend::new(
             model,
             options.max_prefill_tokens,
             Qwen35DecodeOverlap::Off,
-            host_slot_count,
+            0,
         )?;
         let init =
             backend.build_offload_rank_init(dp_rank, offload_opts.staging_slots, &checkpoint_id)?;
@@ -634,6 +628,7 @@ pub(crate) fn check_launch(
     max_prefill_tokens: usize,
     tp_world_size: usize,
     decode_overlap: Qwen35DecodeOverlap,
+    snapshot_host_mib: usize,
     step_policy: StepPolicy,
     offload: Option<&Qwen35OffloadOptions>,
 ) -> Result<()> {
@@ -681,6 +676,11 @@ pub(crate) fn check_launch(
         anyhow::ensure!(
             decode_overlap == Qwen35DecodeOverlap::Off,
             "Qwen3.5 --kv-offload currently requires --decode-overlap=off"
+        );
+        // Both tiers would pin a copy of the same snapshots.
+        anyhow::ensure!(
+            snapshot_host_mib == 0,
+            "Qwen3.5 --kv-offload already keeps prefix snapshots in host memory and cannot be combined with --qwen35-snapshot-host-mib; remove one of them"
         );
     }
     if decode_overlap == Qwen35DecodeOverlap::SharedSm {
@@ -1103,6 +1103,7 @@ mod tests {
                 1_024,
                 1,
                 Qwen35DecodeOverlap::Off,
+                0,
                 StepPolicy::stall_bounded_ms(stall_ms),
                 None,
             )

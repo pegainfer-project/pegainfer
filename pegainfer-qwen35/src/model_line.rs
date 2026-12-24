@@ -30,7 +30,8 @@ struct Qwen35Cli {
     #[arg(long, default_value_t = 0)]
     qwen35_prefix_cache_mib: usize,
     /// Per-rank pinned-host budget in MiB for spilled prefix snapshots; zero
-    /// disables the host tier and requires no extra GPU memory.
+    /// disables the host tier and requires no extra GPU memory. Cannot be
+    /// combined with --kv-offload, which keeps its own host copy.
     #[arg(long, default_value_t = 0)]
     qwen35_snapshot_host_mib: usize,
     /// Per-step decode width limit (1..=64, default 64).
@@ -256,6 +257,7 @@ impl ModelLine for Qwen35Line {
                 .unwrap_or(crate::DEFAULT_MAX_PREFILL_TOKENS),
             ctx.shared.tp_size,
             decode_overlap,
+            cli.qwen35_snapshot_host_mib,
             resolve_step_policy(&cli),
             offload.as_ref(),
         )
@@ -778,5 +780,24 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("--no-prefix-cache"), "{err}");
+
+        validate_argv(&[
+            "pegainfer",
+            "--kv-offload",
+            "--qwen35-prefix-cache-mib",
+            "128",
+        ])
+        .expect("the offload works alongside the GPU snapshot cache");
+        let err = validate_argv(&[
+            "pegainfer",
+            "--kv-offload",
+            "--qwen35-prefix-cache-mib",
+            "128",
+            "--qwen35-snapshot-host-mib",
+            "64",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--qwen35-snapshot-host-mib"), "{err}");
     }
 }
