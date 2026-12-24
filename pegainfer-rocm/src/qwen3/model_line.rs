@@ -10,10 +10,10 @@ use pegainfer_frontend::engine::spawn_scheduler;
 use pegainfer_frontend::model_line::CliError;
 use pegainfer_frontend::model_line::LaunchContext;
 use pegainfer_frontend::model_line::ModelLine;
+use pegainfer_frontend::slot_scheduler::SlotScheduler;
 
 use super::Model;
 use super::ModelOptions;
-use super::scheduler::RocmScheduler;
 pub static MODEL_LINE: RocmQwen3Line = RocmQwen3Line;
 pub struct RocmQwen3Line;
 #[derive(Args)]
@@ -85,7 +85,7 @@ impl ModelLine for RocmQwen3Line {
                 "--no-prefix-cache is redundant for this backend: prefix caching is always disabled"
             );
         }
-        let scheduler = spawn_scheduler("qwen3-rocm", RocmScheduler::new(model));
+        let scheduler = spawn_scheduler("qwen3-rocm", SlotScheduler::new(model));
         Ok(Engine {
             schedulers: vec![scheduler],
             info: EngineInfo {
