@@ -8,6 +8,8 @@ use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
 use half::bf16;
+use pegainfer_frontend::slot_scheduler::ModelOptions;
+use pegainfer_frontend::slot_scheduler::TokenInput;
 
 use super::config::Config;
 use crate::device::Buffer;
@@ -39,19 +41,6 @@ struct Layer {
     down: Weight,
     keys: Buffer<bf16>,
     values: Buffer<bf16>,
-}
-#[derive(Clone, Copy, Debug)]
-pub struct ModelOptions {
-    pub device: usize,
-    pub max_context: usize,
-    pub slots: usize,
-    pub chunk_size: usize,
-}
-#[derive(Clone, Copy, Debug)]
-pub struct TokenInput {
-    pub token: u32,
-    pub slot: usize,
-    pub position: usize,
 }
 struct Scratch {
     ids: Buffer<u32>,
