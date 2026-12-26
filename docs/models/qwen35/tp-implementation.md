@@ -19,7 +19,7 @@ is split between `scheduler/{mod,backend,tp}.rs` and `tp_executor.rs`:
   comms, KV buffers and recurrent/conv tensors. They bind their contexts and
   initialize CUDA/NCCL resources on their own threads. The controller starts
   its scheduler after worker startup completes, without a second handshake.
-- The controller's `KvCacheManager` owns logical request pages. Immutable
+- The controller's `BlockPool` owns logical request pages. Immutable
   `KvView`s describe the same page IDs on every rank; each worker writes its
   own KV shard. Capacity is capped by the smallest rank-local pool after
   validating consistent geometry and snapshot slots.
