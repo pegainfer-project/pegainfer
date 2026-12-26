@@ -264,7 +264,7 @@ fn terminal_requests_do_not_wait_for_active_capacity() {
     let mut queue = VecDeque::new();
     queue.push_back(pending("zero", 2, 0));
     let mut invalid = pending("invalid", 2, 1);
-    invalid.request.logprobs = Some(1);
+    invalid.request.lora_adapter = Some("adapter-a".to_string());
     queue.push_back(invalid);
     queue.push_back(pending("valid", 2, 1));
 
@@ -283,7 +283,7 @@ fn terminal_requests_do_not_wait_for_active_capacity() {
 fn invalid_request_does_not_block_later_admission_when_cap_has_room() {
     let mut queue = VecDeque::new();
     let mut invalid = pending("invalid", 2, 1);
-    invalid.request.logprobs = Some(1);
+    invalid.request.lora_adapter = Some("adapter-a".to_string());
     queue.push_back(invalid);
     queue.push_back(pending("valid", 2, 1));
 

@@ -1011,6 +1011,7 @@ mod tests {
                     block_size: 16,
                 }),
                 features: RequestFeatures::ALL,
+                max_num_seqs: Some(64),
             },
             EngineInfo {
                 servable_len: Some(16_384),
@@ -1019,6 +1020,7 @@ mod tests {
                     block_size: 16,
                 }),
                 features: RequestFeatures::default(),
+                max_num_seqs: Some(64),
             },
         ])
         .unwrap_err()
