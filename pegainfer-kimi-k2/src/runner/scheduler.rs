@@ -1301,9 +1301,11 @@ mod tests {
         let scheduler = test_scheduler(executor, pool, vec![]);
         let mut harness = Harness::spawn(scheduler);
 
-        // Request A: 33 prompt + 4 output = 37 lifetime tokens -> ceil(37/16) = 3 blocks.
+        // Request A: 17 prompt + 28 output = 45 lifetime tokens -> ceil(45/16) = 3 blocks.
+        // It holds 2 of them while B waits, so the pool shows 2 free blocks and
+        // owes one of those to A.
         let (_a_control, a) =
-            harness.submit(request((100..133).collect(), 4, StopPolicy::default()));
+            harness.submit(request((100..117).collect(), 28, StopPolicy::default()));
         wait_until(|| decode_call_count(&calls) >= 1);
 
         // Request B: 17 prompt + 1 output draws only its prompt -> ceil(17/16) = 2 blocks.
@@ -1329,12 +1331,13 @@ mod tests {
         // Letting A finish releases its KV reservation so B is admitted and completes.
         gate.release();
         let a = harness.collect(a);
-        assert_eq!(a.tokens, vec![7, 8, 8, 8]);
+        assert_eq!(a.tokens[0], 7);
+        assert_eq!(a.tokens[1..], [8; 27]);
         assert!(matches!(
             a.terminal,
             Terminal::Finished {
                 reason: FinishReason::Length,
-                completion_tokens: 4,
+                completion_tokens: 28,
                 ..
             }
         ));
