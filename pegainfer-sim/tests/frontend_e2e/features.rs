@@ -175,18 +175,17 @@ async fn multi_eos_model_allows_normal_requests_while_refusing_explicit_stop_tok
         explicit_stop["stop_token_ids"] = json!([1]);
         assert_refused(&client, &server.base_url, &explicit_stop, "stop_token_ids").await?;
 
-        if has_primary_eos {
-            let mut ignore_eos_stop = normal.clone();
-            ignore_eos_stop["ignore_eos"] = json!(true);
-            ignore_eos_stop["stop_token_ids"] = json!([2]);
-            assert_refused(
-                &client,
-                &server.base_url,
-                &ignore_eos_stop,
-                "stop_token_ids",
-            )
-            .await?;
-        }
+        let mut ignore_eos_stop = normal.clone();
+        ignore_eos_stop["ignore_eos"] = json!(true);
+        assert_served(&client, &server.base_url, &ignore_eos_stop).await?;
+        ignore_eos_stop["stop_token_ids"] = json!([2]);
+        assert_refused(
+            &client,
+            &server.base_url,
+            &ignore_eos_stop,
+            "stop_token_ids",
+        )
+        .await?;
 
         server.shutdown().await?;
     }

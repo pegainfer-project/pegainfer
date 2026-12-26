@@ -257,16 +257,18 @@ fn has_explicit_stop_token_ids(params: &EngineCoreSamplingParams, eos: &ModelEos
         // stop_token_ids, so any entry is client-supplied.
         !params.stop_token_ids.is_empty()
     } else {
-        // Either ignore_eos is false (extra_eos_token_ids were merged in) or
-        // the checkpoint has no primary EOS (so eos_token_id is always None);
-        // subtract the model's secondary EOS set. If a no-primary-EOS request
-        // passes ignore_eos=true with a stop_token_id inside eos.extra, it
-        // passes here and convert_sampling sets ignore_eos=false, so the
-        // engine still stops on model EOS (a superset of the requested ID).
-        params
-            .stop_token_ids
-            .iter()
-            .any(|id| !eos.extra.contains(id))
+        // vllm-server merges either all of extra_eos_token_ids (ignore_eos is
+        // false) or none of them (ignore_eos is true, which a checkpoint with
+        // no primary EOS does not otherwise show). Any other set of IDs came
+        // from the client. A client that lists the whole secondary set itself
+        // looks the same as the merge and stops on the same IDs.
+        !params.stop_token_ids.is_empty()
+            && params
+                .stop_token_ids
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                != eos.extra
     }
 }
 
@@ -488,17 +490,21 @@ mod tests {
             ),
             None
         );
-        let mut no_primary_explicit = no_primary_plain;
-        no_primary_explicit.stop_token_ids.push(42);
-        assert!(
-            unsupported_engine_features(
-                &no_primary_explicit,
-                &no_primary_sampling,
-                none,
-                Some(&no_primary_eos),
-            )
-            .is_some_and(|msg| msg.contains("stop_token_ids"))
-        );
+        // A lone secondary EOS ID can only come from an ignore_eos=true
+        // request, where nothing is merged.
+        for explicit in [vec![154_827, 154_829, 42], vec![154_827]] {
+            let mut no_primary_explicit = no_primary_plain.clone();
+            no_primary_explicit.stop_token_ids = explicit;
+            assert!(
+                unsupported_engine_features(
+                    &no_primary_explicit,
+                    &no_primary_sampling,
+                    none,
+                    Some(&no_primary_eos),
+                )
+                .is_some_and(|msg| msg.contains("stop_token_ids"))
+            );
+        }
 
         // Explicit client stop_token_ids alongside model secondary EOS.
         let mut with_stop = plain;
