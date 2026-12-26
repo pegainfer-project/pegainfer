@@ -517,6 +517,12 @@ impl<E: StepExecutor> K3Scheduler<E> {
                 feature: "completion or prompt logprobs".into(),
             });
         }
+        // Every K3 lane picks the argmax.
+        if !request.params.is_greedy() {
+            return Some(RejectReason::Unsupported {
+                feature: "sampling (set temperature=0 or top_k=1)".into(),
+            });
+        }
         let prompt_tokens = request.prompt_tokens.len();
         let limit = self.executor.max_context_tokens();
         (prompt_tokens.saturating_add(request.max_tokens) > limit).then_some(

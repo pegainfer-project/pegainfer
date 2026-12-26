@@ -462,6 +462,41 @@ fn oversized_request_is_rejected_without_taking_a_slot() {
 }
 
 #[test]
+fn sampled_request_is_rejected_and_greedy_spellings_run() {
+    let executor = FakeExecutor::new(1, Arc::new(Mutex::new(Vec::new())));
+    let (partition, mut steps) = launch(executor);
+    let with = |temperature, top_k| {
+        let mut request = request(4, 1);
+        request.params.temperature = temperature;
+        request.params.top_k = top_k;
+        request
+    };
+
+    let sampled = partition.handle.submit(with(0.7, -1));
+    let (tokens, terminal) = steps.collect_terminal(sampled.id());
+    assert!(tokens.is_empty(), "a rejected request produces no tokens");
+    assert!(
+        matches!(
+            terminal,
+            Terminal::Rejected {
+                reason: RejectReason::Unsupported { .. },
+                ..
+            }
+        ),
+        "{terminal:?}"
+    );
+
+    for greedy in [with(0.0, -1), with(0.7, 1)] {
+        let control = partition.handle.submit(greedy);
+        let (_, terminal) = steps.collect_terminal(control.id());
+        assert!(
+            matches!(terminal, Terminal::Finished { .. }),
+            "{terminal:?}"
+        );
+    }
+}
+
+#[test]
 fn aborted_request_retires_silently_and_frees_its_slot() {
     let released = Arc::new(Mutex::new(Vec::new()));
     let executor =
