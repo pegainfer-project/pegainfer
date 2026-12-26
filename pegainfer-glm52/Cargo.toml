@@ -21,7 +21,6 @@ pegainfer-frontend = { workspace = true }
 pegainfer-kernels = { workspace = true }
 pegainfer-kv-store = { workspace = true }
 pegainfer-sample = { workspace = true }
-rayon = { workspace = true }
 safetensors = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

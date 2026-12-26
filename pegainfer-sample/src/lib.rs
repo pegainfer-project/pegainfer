@@ -21,8 +21,7 @@
 //! Kimi-K2 keeps its own greedy path — a sharded-vocab local argmax whose top-1
 //! logit feeds a cross-rank DP reduction (#236/#237), which [`select_batch`]'s
 //! whole-vocab assumption cannot express — but routes its non-greedy rows
-//! through the re-exported [`gpu_sample_batch_into`] and its logprobs through
-//! [`token_logprob_from_row`].
+//! through [`sample_rows`] and its logprobs through [`token_logprob_from_row`].
 
 use anyhow::Result;
 use anyhow::anyhow;
@@ -33,7 +32,7 @@ use pegainfer_frontend::engine::TokenLogprob;
 pub use pegainfer_frontend::sampler::SamplingParams;
 /// Low-level batched sampling, re-exported so a model that must drive its own
 /// greedy path still reaches the single sampler entry rather than dipping into
-/// `pegainfer-kernels` directly — e.g. Kimi-K2 (see the module docs).
+/// `pegainfer-kernels` directly — e.g. GLM5.2.
 pub use pegainfer_kernels::ops::BatchSamplingRow;
 /// Low-level batched sampling, re-exported so a model that must drive its own
 /// greedy path still reaches the single sampler entry rather than dipping into
@@ -43,11 +42,12 @@ use pegainfer_kernels::ops::argmax_batch_bf16_split_indexed_into;
 use pegainfer_kernels::ops::argmax_batch_bf16_split_partials_len;
 /// Low-level batched sampling, re-exported so a model that must drive its own
 /// greedy path still reaches the single sampler entry rather than dipping into
-/// `pegainfer-kernels` directly — e.g. Kimi-K2 (see the module docs).
+/// `pegainfer-kernels` directly — e.g. GLM5.2.
 pub use pegainfer_kernels::ops::gpu_sample_batch_into;
 use pegainfer_kernels::ops::logprob_topk_batch_bf16_into;
 use pegainfer_kernels::tensor::DeviceContext;
 use pegainfer_kernels::tensor::HiddenStates;
+use pegainfer_kernels::tensor::HiddenStatesRef;
 use pegainfer_kernels::tensor::has_stream_override;
 use pegainfer_kernels::tensor::stream_spin_wait;
 
@@ -267,57 +267,93 @@ pub fn select_batch(
         }
     }
 
-    // Unseeded sampling rows -> batched FlashInfer sampling. min_p rows may
-    // mix freely: `gpu_sample_batch_into` partitions them into their own pass
-    // so min_p-free rows always ride the fused fast path.
-    let sampling_rows: Vec<BatchSamplingRow> = params
+    let sampled_rows: Vec<SampledRow> = params
         .iter()
         .enumerate()
-        .filter(|(_, p)| !is_argmax(p) && p.seed.is_none())
-        .map(|(i, p)| BatchSamplingRow {
-            row: i,
-            temperature: p.temperature,
-            top_k: p.top_k,
-            top_p: p.top_p,
-            min_p: p.min_p,
+        .filter(|(_, p)| !is_argmax(p))
+        .map(|(row, params)| SampledRow {
+            row,
+            params,
+            step: steps[row],
         })
         .collect();
-    if !sampling_rows.is_empty() {
-        let sampled = gpu_sample_batch_into(
-            ctx,
-            logits.as_ref(),
-            &sampling_rows,
-            seed,
-            &mut scratch.sampling,
-        )?;
-        for (r, token) in sampling_rows.iter().zip(&sampled) {
-            tokens[r.row] = *token;
+    let sampled = sample_rows(
+        ctx,
+        logits.as_ref(),
+        &sampled_rows,
+        seed,
+        &mut scratch.sampling,
+    )?;
+    for (r, token) in sampled_rows.iter().zip(sampled) {
+        tokens[r.row] = token;
+    }
+
+    Ok(tokens)
+}
+
+/// One non-greedy row of a logits arena, for [`sample_rows`].
+#[derive(Clone, Copy, Debug)]
+pub struct SampledRow<'a> {
+    /// Row index into the logits arena.
+    pub row: usize,
+    pub params: &'a SamplingParams,
+    /// The row's request-local decode step, read only when `params` has a seed.
+    pub step: u64,
+}
+
+impl SampledRow<'_> {
+    fn batch_row(&self) -> BatchSamplingRow {
+        BatchSamplingRow {
+            row: self.row,
+            temperature: self.params.temperature,
+            top_k: self.params.top_k,
+            top_p: self.params.top_p,
+            min_p: self.params.min_p,
+        }
+    }
+}
+
+/// The sampled half of [`select_batch`], for a model that drives its own greedy
+/// path. The caller keeps greedy rows out. Returns one token id per entry of
+/// `rows`, in order, under the seed contract of [`select_batch`].
+pub fn sample_rows(
+    ctx: &DeviceContext,
+    logits: HiddenStatesRef<'_>,
+    rows: &[SampledRow<'_>],
+    seed: u64,
+    scratch: &mut BatchSamplingScratch,
+) -> Result<Vec<u32>> {
+    let mut tokens = vec![0u32; rows.len()];
+
+    // Unseeded rows -> batched FlashInfer sampling. min_p rows may mix freely:
+    // `gpu_sample_batch_into` partitions them into their own pass so min_p-free
+    // rows always ride the fused fast path.
+    let (unseeded_at, unseeded): (Vec<usize>, Vec<BatchSamplingRow>) = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.params.seed.is_none())
+        .map(|(i, r)| (i, r.batch_row()))
+        .unzip();
+    if !unseeded.is_empty() {
+        let sampled = gpu_sample_batch_into(ctx, logits, &unseeded, seed, scratch)?;
+        for (i, token) in unseeded_at.into_iter().zip(sampled) {
+            tokens[i] = token;
         }
     }
 
     // Seeded rows -> one single-row call each, philox seed mixed from the
     // request seed and step so replay is independent of batch composition
     // (blockIdx is always 0 in an n=1 call).
-    for (i, p) in params.iter().enumerate() {
-        let Some(request_seed) = p.seed else {
+    for (i, r) in rows.iter().enumerate() {
+        let Some(request_seed) = r.params.seed else {
             continue;
         };
-        if is_argmax(p) {
-            continue;
-        }
-        let row = [BatchSamplingRow {
-            row: i,
-            temperature: p.temperature,
-            top_k: p.top_k,
-            top_p: p.top_p,
-            min_p: p.min_p,
-        }];
         let sampled = gpu_sample_batch_into(
             ctx,
-            logits.as_ref(),
-            &row,
-            mix_seed(request_seed, steps[i]),
-            &mut scratch.sampling,
+            logits,
+            &[r.batch_row()],
+            mix_seed(request_seed, r.step),
+            scratch,
         )?;
         tokens[i] = sampled[0];
     }

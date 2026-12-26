@@ -24,10 +24,13 @@ with tempfile.TemporaryDirectory() as directory:
     for file in model.glob("*.json"):
         shutil.copyfile(file, Path(directory, file.name))
     config = json.loads((model / "config.json").read_text())
-    config["quantization_config"] = {"quant_method": "gptq"}
-    Path(directory, "config.json").write_text(json.dumps(config))
-    result = subprocess.run([binary, "--model-path", directory],
-                            capture_output=True, text=True, timeout=30)
-    assert result.returncode != 0 and "requires unquantized BF16" in result.stdout + result.stderr, result
-    checks.append({"quantized_checkpoint": "rejected", "passed": True})
+    for key, value, expected in [
+        ("quantization_config", {"quant_method": "gptq"}, "quant_method gptq"),
+        ("rope_parameters", {"rope_type": "yarn", "factor": 4.0}, "rope_parameters.rope_type yarn"),
+    ]:
+        Path(directory, "config.json").write_text(json.dumps({**config, key: value}))
+        result = subprocess.run([binary, "--model-path", directory],
+                                capture_output=True, text=True, timeout=30)
+        assert result.returncode != 0 and expected in result.stdout + result.stderr, result
+        checks.append({"config": key, "expected": expected, "passed": True})
 print(json.dumps(checks, indent=2))

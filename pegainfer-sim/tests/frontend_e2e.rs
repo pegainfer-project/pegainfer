@@ -1517,6 +1517,7 @@ async fn serve_schedulers_as(
             kv_capacity: None,
             servable_len: None,
             features: RequestFeatures::ALL,
+            max_num_seqs: None,
         },
         lora: None,
     };
@@ -2018,6 +2019,28 @@ async fn simulated_frontend_metadata_contract_is_executable() -> Result<()> {
 
 #[path = "frontend_e2e/features.rs"]
 mod features;
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repeated_multi_engine_graceful_shutdown_succeeds_cleanly() -> Result<()> {
+    const SHUTDOWN_MODEL_NAME: &str = "pegainfer-sim-e2e-shutdown";
+    let client = test_client()?;
+    for cycle in 0..3 {
+        let server = SimServer::spawn_with_config(
+            model_dir_with_minimal_metadata()?,
+            2,
+            SHUTDOWN_MODEL_NAME,
+            SimulatedEngineConfig::new(0.0, 1000.0, 0.0, 1)?,
+        )
+        .await?;
+        assert_non_streaming_completion_has_output(&client, &server.base_url, &server.model_name)
+            .await?;
+        server
+            .shutdown()
+            .await
+            .with_context(|| format!("graceful shutdown failed on cycle {cycle}"))?;
+    }
+    Ok(())
+}
+
 #[path = "frontend_e2e/logprobs.rs"]
 mod logprobs;
 

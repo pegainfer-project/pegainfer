@@ -20,11 +20,11 @@ type RankDecl = (usize, Arc<BlockPool>, Option<Arc<dyn HostTier>>);
 /// A healthy host restore settles within a handful of polls, so this
 /// interval adds no visible latency to one — it only paces how often the
 /// tier (and the pool) is re-asked while waiting.
-const DEFAULT_REQUERY_INTERVAL: Duration = Duration::from_millis(5);
+pub(crate) const DEFAULT_REQUERY_INTERVAL: Duration = Duration::from_millis(5);
 /// A safety net for a hung tier, not a latency target: set far above any
 /// healthy restore, so the failure mode is a degraded resolve instead of a
 /// request stranded on the tier.
-const DEFAULT_RESOLVE_DEADLINE: Duration = Duration::from_secs(15);
+pub(crate) const DEFAULT_RESOLVE_DEADLINE: Duration = Duration::from_secs(15);
 
 /// Builds a [`KvStore`]. The rank table freezes at [`Self::build`] — the
 /// store's read paths take no lock. A `BlockPool` is a pure CPU object with

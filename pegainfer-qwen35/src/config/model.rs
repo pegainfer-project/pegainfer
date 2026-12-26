@@ -19,9 +19,10 @@ pub(crate) enum LayerType {
     LinearAttention,
 }
 
-/// RoPE block inside `text_config`. Only these two keys are read.
+/// RoPE block inside `text_config`. Only these three keys are read.
 #[derive(Debug, Deserialize)]
 struct RopeParameters {
+    rope_type: Option<String>,
     rope_theta: f64,
     partial_rotary_factor: f64,
 }
@@ -55,6 +56,7 @@ pub(crate) struct RawConfig {
     text_config: TextConfig,
     max_position_embeddings: Option<usize>,
     tie_word_embeddings: Option<bool>,
+    quantization_config: Option<serde_json::Value>,
 }
 
 /// Head dims baked into the kernels; head counts are runtime parameters. They
@@ -183,6 +185,25 @@ impl Config35 {
     }
 }
 
+/// Checkpoint context ceiling, resolved with the precedence the config file
+/// states it: `text_config.max_position_embeddings` first, then the root field.
+///
+/// The loader and the CLI probe both resolve through here, so an explicit
+/// `--max-model-len` is validated against the same number the loaded config
+/// reports.
+pub(crate) fn resolve_max_position_embeddings(
+    text: Option<usize>,
+    root: Option<usize>,
+) -> std::result::Result<usize, ConfigError> {
+    let resolved = text
+        .or(root)
+        .ok_or(ConfigError::MissingMaxPositionEmbeddings)?;
+    if resolved == 0 {
+        return Err(ConfigError::NonPositiveMaxPositionEmbeddings);
+    }
+    Ok(resolved)
+}
+
 /// Validate a raw Qwen3.5 config into a [`Config35`].
 ///
 /// Every check here is a static, load-time invariant: an invalid model file is
@@ -193,6 +214,14 @@ impl TryFrom<RawConfig> for Config35 {
     type Error = ConfigError;
 
     fn try_from(raw: RawConfig) -> std::result::Result<Self, Self::Error> {
+        if let Some(quant) = raw.quantization_config {
+            let method = quant
+                .get("quant_method")
+                .and_then(serde_json::Value::as_str);
+            return Err(ConfigError::QuantizedCheckpoint(
+                method.unwrap_or("unknown").to_string(),
+            ));
+        }
         let root_max_position_embeddings = raw.max_position_embeddings;
         let root_tie_word_embeddings = raw.tie_word_embeddings;
         let t = raw.text_config;
@@ -219,18 +248,19 @@ impl TryFrom<RawConfig> for Config35 {
             });
         }
 
+        let rope_type = t.rope_parameters.rope_type.as_deref().unwrap_or("default");
+        if rope_type != "default" {
+            return Err(ConfigError::UnsupportedRopeType(rope_type.to_string()));
+        }
         let rotary_dim = (t.head_dim as f64 * t.rope_parameters.partial_rotary_factor) as usize;
         if rotary_dim == 0 {
             return Err(ConfigError::ZeroRotaryDim);
         }
 
-        let max_position_embeddings = t
-            .max_position_embeddings
-            .or(root_max_position_embeddings)
-            .ok_or(ConfigError::MissingMaxPositionEmbeddings)?;
-        if max_position_embeddings == 0 {
-            return Err(ConfigError::NonPositiveMaxPositionEmbeddings);
-        }
+        let max_position_embeddings = resolve_max_position_embeddings(
+            t.max_position_embeddings,
+            root_max_position_embeddings,
+        )?;
 
         if t.linear_key_head_dim != GDN_AOT_KEY_HEAD_DIM
             || t.linear_value_head_dim != GDN_AOT_VALUE_HEAD_DIM
@@ -377,6 +407,30 @@ mod tests {
         let json = VALID_RAW.replace("\"tie_word_embeddings\": true,", "");
         let err = Config35::try_from(parse(&json)).unwrap_err();
         assert_eq!(err, ConfigError::MissingTieWordEmbeddings);
+    }
+
+    #[test]
+    fn scaled_rope_and_quantized_checkpoints_are_typed() {
+        let rope = |kind: &str| {
+            VALID_RAW.replace(
+                "\"rope_theta\": 10000.0",
+                &format!("\"rope_type\": \"{kind}\", \"rope_theta\": 10000.0"),
+            )
+        };
+        config(&rope("default"));
+        assert_eq!(
+            Config35::try_from(parse(&rope("yarn"))).unwrap_err(),
+            ConfigError::UnsupportedRopeType("yarn".to_string())
+        );
+        let quantized = VALID_RAW.replacen(
+            '{',
+            "{\n  \"quantization_config\": { \"quant_method\": \"fp8\" },",
+            1,
+        );
+        assert_eq!(
+            Config35::try_from(parse(&quantized)).unwrap_err(),
+            ConfigError::QuantizedCheckpoint("fp8".to_string())
+        );
     }
 
     #[test]

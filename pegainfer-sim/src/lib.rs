@@ -224,6 +224,7 @@ pub fn start_engine_with_partitions(config: &SimulatedEngineConfig, partitions: 
             kv_capacity: None,
             servable_len: None,
             features: config.features,
+            max_num_seqs: None,
         },
         lora: None,
     }

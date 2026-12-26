@@ -11,7 +11,9 @@
 //! server binary uses to dispatch a detected model to its crate.
 //!
 //! The process and checkpoint helpers every line needs whatever device it runs
-//! on (`logging`, `tracing`, `eos`, `decodable_vocab`) live here too.
+//! on (`logging`, `tracing`, `eos`, `decodable_vocab`) live here too, as does
+//! the fixed slot scheduler the ROCm and Ascend backends share
+//! (`slot_scheduler`).
 
 pub mod decodable_vocab;
 pub mod engine;
@@ -20,6 +22,7 @@ pub mod logging;
 pub mod model_line;
 pub mod parallel;
 pub mod sampler;
+pub mod slot_scheduler;
 pub mod tracing;
 pub mod tracing_state;
 pub mod vllm;

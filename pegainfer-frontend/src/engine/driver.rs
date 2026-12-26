@@ -8,12 +8,19 @@
 //! scheduler that serves an extra capability captures its own channel before
 //! spawn and drains it inside `step`.
 
+use std::time::Duration;
+
 use super::ledger::RequestLedger;
 use super::metrics::SchedulerMetrics;
 use super::step::QueuedRequest;
 use super::wiring::LiveScheduler;
 use super::wiring::SchedulerBackend;
 use super::wiring::scheduler_pair;
+
+/// Maximum time an idle parkable driver sleeps before waking to refresh the
+/// engine health heartbeat (well below the 30 s watchdog threshold). Incoming
+/// submissions and channel disconnects wake the thread immediately.
+const IDLE_PARK_TIMEOUT: Duration = Duration::from_millis(50);
 
 /// One scheduler's runtime behavior. Runs on a dedicated OS thread spawned
 /// by [`spawn_scheduler`]; `Send` suffices.
@@ -27,17 +34,31 @@ pub trait Scheduler: Send {
     fn submit(&mut self, request: QueuedRequest);
 
     /// Advance one step: admission, GPU work, and per-request ledger writes.
-    /// The driver loops over this without pause — an idle scheduler returns
-    /// quickly and gets polled again, so in-flight completions from the
-    /// scheduler's own worker threads are picked up within a step. Recoverable
-    /// execution failures are the scheduler's to absorb (fail the touched
-    /// requests, keep serving); `Err` means the engine is beyond use. The
-    /// driver then writes off every open account with the error and winds
-    /// down.
+    /// The driver loops over this without pause while busy, and polls again
+    /// continuously while idle unless [`Self::may_park_when_idle`] returns
+    /// `true` (in which case idle polling backs off to [`IDLE_PARK_TIMEOUT`]
+    /// while waking immediately on new submissions). Recoverable execution
+    /// failures are the scheduler's to absorb (fail the touched requests, keep
+    /// serving); `Err` means the engine is beyond use. The driver then writes
+    /// off every open account with the error and winds down.
     fn step(&mut self, ledger: &mut RequestLedger) -> anyhow::Result<()>;
 
     /// Metrics snapshot; the driver publishes it once per iteration.
     fn metrics(&self) -> SchedulerMetrics;
+
+    /// Whether the driver may park on the submission channel while idle
+    /// (`num_running_reqs == 0 && num_waiting_reqs == 0`) instead of
+    /// busy-spinning.
+    ///
+    /// Free-running / collective-coupled schedulers (such as EP or CP gangs
+    /// whose idle ranks must keep stepping with padding rows) and schedulers
+    /// that must promptly poll private out-of-band channels keep the default
+    /// `false`. Pure request-driven schedulers with no out-of-band work while
+    /// empty can return `true` to avoid burning a full CPU core per idle
+    /// replica.
+    fn may_park_when_idle(&self) -> bool {
+        false
+    }
 }
 
 /// Spawn one scheduler: mint the wiring, start the driver thread, return the
@@ -59,9 +80,9 @@ pub fn spawn_scheduler<S: Scheduler + 'static>(name: &str, scheduler: S) -> Live
 
 /// The polling loop. Exits when the frontend is gone (submission channel
 /// disconnected) and the scheduler reports itself drained, or when `step`
-/// reports a fatal error. An idle iteration (nothing running or waiting) ends
-/// in a [`std::hint::spin_loop`] before the next probe; busy iterations never
-/// pause.
+/// reports a fatal error. An idle iteration (nothing running or waiting) either
+/// parks on the submission channel (when [`Scheduler::may_park_when_idle`] is
+/// `true`) or issues [`std::hint::spin_loop`]; busy iterations never pause.
 pub fn drive<S: Scheduler>(scheduler: S, backend: SchedulerBackend) {
     drive_with_health(scheduler, backend, &super::health::EngineHealth::new());
 }
@@ -117,16 +138,34 @@ pub fn drive_with_health<S: Scheduler>(
                 log::info!("scheduler drained after frontend shutdown, exiting");
                 return;
             }
-            // The iteration did no work; relax the core's issue slots before
-            // probing again. Latency is untouched — busy iterations never
-            // reach this hint.
-            std::hint::spin_loop();
+            if scheduler.may_park_when_idle() {
+                match submissions.recv_timeout(IDLE_PARK_TIMEOUT) {
+                    Ok(envelope) => {
+                        let queued = ledger.register(envelope);
+                        scheduler.submit(queued);
+                    }
+                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                        submissions_open = false;
+                    }
+                }
+            } else {
+                // The iteration did no work; relax the core's issue slots before
+                // probing again. Latency is untouched — busy iterations never
+                // reach this hint.
+                std::hint::spin_loop();
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
     use super::super::step::Request;
     use super::super::step::RequestId;
     use super::super::step::Terminal;
@@ -370,5 +409,118 @@ mod tests {
             .join
             .join()
             .expect("driver thread exits after fatal");
+    }
+
+    #[test]
+    fn parkable_idle_scheduler_sleeps_between_heartbeats_and_wakes_immediately() {
+        struct ParkableEchoScheduler {
+            inner: EchoScheduler,
+            steps: Arc<AtomicUsize>,
+        }
+
+        impl Scheduler for ParkableEchoScheduler {
+            fn submit(&mut self, request: QueuedRequest) {
+                self.inner.submit(request);
+            }
+
+            fn step(&mut self, ledger: &mut RequestLedger) -> anyhow::Result<()> {
+                self.steps.fetch_add(1, Ordering::Relaxed);
+                self.inner.step(ledger)
+            }
+
+            fn metrics(&self) -> SchedulerMetrics {
+                self.inner.metrics()
+            }
+
+            fn may_park_when_idle(&self) -> bool {
+                true
+            }
+        }
+
+        let step_count = Arc::new(AtomicUsize::new(0));
+        let partition = spawn_scheduler(
+            "test-parkable",
+            ParkableEchoScheduler {
+                inner: EchoScheduler::default(),
+                steps: Arc::clone(&step_count),
+            },
+        );
+        let mut handle = partition.handle;
+        let mut steps = handle.take_steps().expect("step stream");
+
+        // Wait for the driver thread to enter its first idle park before timing.
+        let boot_deadline = Instant::now() + Duration::from_secs(2);
+        while step_count.load(Ordering::Relaxed) == 0 {
+            assert!(
+                Instant::now() < boot_deadline,
+                "driver did not run initial step"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        // Idle for 250ms: parked at ~20 Hz instead of busy-spinning millions of
+        // iterations, while keeping the health heartbeat fresh well below 30s.
+        let before_idle = step_count.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(250));
+        let idle_steps = step_count.load(Ordering::Relaxed) - before_idle;
+        assert!(
+            (1..=20).contains(&idle_steps),
+            "expected parked idle steps in 1..=20 over 250ms, got {idle_steps}"
+        );
+        assert!(
+            partition.health.heartbeat_age() < Duration::from_secs(1),
+            "heartbeat went stale while parked: {:?}",
+            partition.health.heartbeat_age()
+        );
+
+        // Wait for a fresh park boundary so submitting proves immediate channel
+        // wakeup (well below one full IDLE_PARK_TIMEOUT).
+        let boundary = step_count.load(Ordering::Relaxed);
+        let boundary_deadline = Instant::now() + Duration::from_secs(2);
+        while step_count.load(Ordering::Relaxed) == boundary {
+            assert!(
+                Instant::now() < boundary_deadline,
+                "parked driver did not wake on heartbeat timeout"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let submit_started = Instant::now();
+        let control = handle.submit(request(2));
+        let mut finished = false;
+        while let Some(step) = steps.blocking_recv() {
+            if step
+                .updates
+                .iter()
+                .any(|u| u.id == control.id() && u.terminal.is_some())
+            {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "submitted request must complete");
+        assert!(
+            submit_started.elapsed() < IDLE_PARK_TIMEOUT,
+            "parked driver waited for timeout instead of waking immediately: {:?}",
+            submit_started.elapsed()
+        );
+
+        // Dropping the handle disconnects the channel and wakes immediately.
+        let close_started = Instant::now();
+        drop(handle);
+        partition
+            .join
+            .join()
+            .expect("parked driver exits cleanly on disconnect");
+        assert!(
+            close_started.elapsed() < IDLE_PARK_TIMEOUT,
+            "parked driver waited for timeout on disconnect: {:?}",
+            close_started.elapsed()
+        );
+    }
+
+    #[test]
+    fn default_scheduler_keeps_free_running_polling() {
+        let scheduler = EchoScheduler::default();
+        assert!(!scheduler.may_park_when_idle());
     }
 }

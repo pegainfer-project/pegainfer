@@ -196,6 +196,81 @@ fn chat_request(stream: bool) -> Value {
     })
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn qwen3_first_sample_is_reasoning_only_with_an_open_generation_prompt() -> Result<()> {
+    let stock = include_str!("../../pegainfer-frontend/src/vllm/qwen3_chat.jinja").trim_end();
+    let server = ToolCallSimServer::spawn_with(qwen_model_dir("qwen3", stock)?, vec![2, 6]).await?;
+    let client = test_client()?;
+    for (extra, tail, reasoning) in [
+        (json!({}), "<|im_start|>assistant\n<think>\n", true),
+        (
+            json!({"chat_template_kwargs": {"enable_thinking": true}}),
+            "<|im_start|>assistant\n<think>\n",
+            true,
+        ),
+        (
+            json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            "<|im_start|>assistant\n<think>\n\n</think>\n\n",
+            false,
+        ),
+        (
+            json!({"messages": [{"role":"system","content":"/no_think"},{"role":"user","content":"hi"}]}),
+            "<|im_start|>assistant\n",
+            false,
+        ),
+        (
+            json!({"stop_token_ids": [4]}),
+            "<|im_start|>assistant\n",
+            false,
+        ),
+        (
+            json!({"add_generation_prompt": false}),
+            "hi<|im_end|>\n",
+            false,
+        ),
+        (
+            json!({"messages": [{"role":"user","content":"hi"},{"role":"assistant","content":"alpha"}],
+            "continue_final_message": true, "add_generation_prompt": false}),
+            "alpha",
+            false,
+        ),
+    ] {
+        let mut body = json!({"model": MODEL_NAME, "messages": [{"role": "user", "content": "hi"}],
+            "max_tokens": 1, "return_prompt_text": true, "return_token_ids": true});
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let result: Value = client
+            .post(format!("{}/v1/chat/completions", server.base_url))
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert!(
+            result["prompt_text"].as_str().unwrap().ends_with(tail),
+            "{result}"
+        );
+        let tokenized: Value = client
+            .post(format!("{}/tokenize", server.base_url))
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(tokenized["tokens"], result["prompt_token_ids"]);
+        let message = &result["choices"][0]["message"];
+        assert_eq!(
+            message[if reasoning { "reasoning" } else { "content" }],
+            CHUNK_2
+        );
+        assert_eq!(result["usage"]["completion_tokens"], 1);
+    }
+    server.shutdown().await
+}
+
 struct ToolCallSimServer {
     base_url: String,
     shutdown: CancellationToken,
@@ -214,7 +289,14 @@ impl ToolCallSimServer {
         // token and truncate the JSON to `{"location": "S`. The throwaway EOS
         // absorbs the suppression instead. Engine-side contract alignment: #584.
         let script = vec![1u32, 2, 3, 6];
-        let model_dir = qwen_model_dir()?;
+        let model_dir = qwen_model_dir(
+            "pegainfer_sim",
+            "{% for message in messages %}{{ message['content'] }}{% endfor %}",
+        )?;
+        Self::spawn_with(model_dir, script).await
+    }
+
+    async fn spawn_with(model_dir: TempDir, script: Vec<u32>) -> Result<Self> {
         let port = reserve_loopback_port()?;
         let base_url = format!("http://127.0.0.1:{port}");
 
@@ -277,7 +359,7 @@ impl ToolCallSimServer {
 /// dir has no model-family name and would fail with `ParserUnavailableForModel`.
 /// The `qwen3-` prefix makes `Auto` select the qwen3 JSON parser exactly as it
 /// would for `models/Qwen3-4B` in production.
-fn qwen_model_dir() -> Result<TempDir> {
+fn qwen_model_dir(model_type: &str, template: &str) -> Result<TempDir> {
     let dir = tempfile::Builder::new()
         .prefix("qwen3-sim-toolcall-")
         .tempdir()
@@ -291,15 +373,14 @@ fn qwen_model_dir() -> Result<TempDir> {
             "unk_token": "<unk>",
             "eos_token": "<|endoftext|>",
             "tokenizer_class": "PreTrainedTokenizerFast",
-            // Minimal template so /v1/chat/completions can render messages.
-            "chat_template": "{% for message in messages %}{{ message['content'] }}{% endfor %}"
+            "chat_template": template
         }))?,
     )
     .context("failed to write tokenizer_config.json")?;
     fs::write(
         dir.path().join("config.json"),
         serde_json::to_string_pretty(&json!({
-            "model_type": "pegainfer_sim",
+            "model_type": model_type,
             "max_position_embeddings": 128,
             "eos_token_id": 6,
             "vocab_size": 7

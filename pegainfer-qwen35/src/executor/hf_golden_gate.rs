@@ -688,20 +688,22 @@ fn build_executor(model: crate::weights::Qwen35Model) -> Qwen35Executor {
     model
         .tune_decode_gemm_algos()
         .expect("tune Qwen3.5 logits executor GEMMs");
-    let manager = pegainfer_kv_cache::KvCacheManager::from_buffer(
+    let kv_cache = crate::prefix_cache::Qwen35PrefixCache::new(
         model.kv_buffer().clone(),
         model.kv_buffer().num_blocks(),
+        0,
     )
-    .expect("create Qwen3.5 logits executor KV pool");
-    let kv_cache = crate::prefix_cache::Qwen35PrefixCache::new(manager, 0)
-        .expect("create Qwen3.5 logits executor KV cache");
+    .expect("create Qwen3.5 logits executor KV cache");
     let graph_state = model
         .create_batch_decode_graph_state(kv_cache.pool().padding_block_id())
         .expect("capture Qwen3.5 logits executor graph");
+    let free_slots = (0..graph_state.slot_states.len()).rev().collect();
     Qwen35Executor {
         model,
         kv_cache,
         graph_state,
+        prefill_workspace: None,
+        free_slots,
         active: Vec::new(),
     }
 }

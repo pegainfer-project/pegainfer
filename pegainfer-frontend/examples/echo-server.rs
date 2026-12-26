@@ -86,6 +86,7 @@ impl ModelLine for EchoLine {
                 kv_capacity: None,
                 servable_len: None,
                 features: RequestFeatures::default(),
+                max_num_seqs: None,
             },
             lora: None,
         }

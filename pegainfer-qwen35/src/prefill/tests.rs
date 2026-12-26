@@ -1,6 +1,5 @@
 use anyhow::Result;
-use pegainfer_kv_cache::KvCacheManager;
-use pegainfer_kv_cache::RequestKv;
+use pegainfer_kv_store::RequestKv;
 
 use crate::prefix_cache::Qwen35PrefixCache;
 use crate::recurrent_state::RecurrentState;
@@ -62,17 +61,27 @@ fn assert_recurrent_continuation(
     assert_eq!(unchunked.seq_len, 128);
     assert_eq!(chunked.seq_len, 128);
     assert_eq!(
-        unchunked.layers.len(),
-        chunked.layers.len(),
-        "linear recurrent layer count mismatch"
+        unchunked.layout(),
+        chunked.layout(),
+        "linear recurrent layout mismatch"
     );
 
     let ctx = model.device_ctx();
-    for (layer, (expected, actual)) in unchunked.layers.iter().zip(&chunked.layers).enumerate() {
-        let expected_state = ctx.stream.clone_dtoh(&expected.state)?;
-        let actual_state = ctx.stream.clone_dtoh(&actual.state)?;
-        let expected_conv = expected.conv_state.to_host(ctx)?;
-        let actual_conv = actual.conv_state.to_host(ctx)?;
+    for layer in 0..unchunked.layout().num_linear_layers {
+        let expected_state = ctx.stream.clone_dtoh(&unchunked.layer_state_view(layer))?;
+        let actual_state = ctx.stream.clone_dtoh(&chunked.layer_state_view(layer))?;
+        let expected_conv: Vec<f32> = ctx
+            .stream
+            .clone_dtoh(&unchunked.layer_conv_view(layer))?
+            .into_iter()
+            .map(half::bf16::to_f32)
+            .collect();
+        let actual_conv: Vec<f32> = ctx
+            .stream
+            .clone_dtoh(&chunked.layer_conv_view(layer))?
+            .into_iter()
+            .map(half::bf16::to_f32)
+            .collect();
         ctx.sync()?;
 
         assert_distribution_close(
@@ -119,6 +128,17 @@ fn run_prefill_case(
     tokens: &[u32],
     split_at: Option<usize>,
 ) -> Result<(RequestKv, RecurrentState, Vec<f32>)> {
+    let mut workspace = model.create_prefill_workspace(tokens.len())?;
+    run_prefill_case_with_workspace(model, cache, tokens, split_at, &mut workspace)
+}
+
+fn run_prefill_case_with_workspace(
+    model: &Qwen35Model,
+    cache: &Qwen35PrefixCache,
+    tokens: &[u32],
+    split_at: Option<usize>,
+    workspace: &mut crate::prefill::PrefillWorkspace,
+) -> Result<(RequestKv, RecurrentState, Vec<f32>)> {
     let mut kv = cache.pool().new_request(tokens.to_vec(), 2, None);
     let mut recurrent = RecurrentState::new(model.device_ctx(), model.config(), model.geometry)?;
     let remaining = if let Some(split) = split_at {
@@ -128,6 +148,7 @@ fn run_prefill_case(
             &cache.prefill_view(&kv, split),
             cache.buffer(),
             &mut recurrent,
+            workspace,
         )?);
         cache.apply_prefill(&mut kv, None)?;
         assert_eq!(recurrent.seq_len, split);
@@ -141,6 +162,7 @@ fn run_prefill_case(
         &cache.prefill_view(&kv, remaining.len()),
         cache.buffer(),
         &mut recurrent,
+        workspace,
     )?;
     let mut logits = model
         .batch_last_hidden_logits(&[last])?
@@ -165,6 +187,7 @@ fn first_decode_logits(
     model.batch_decode_graph(
         &[token],
         &[cache.decode_view(kv)],
+        &[0],
         cache.buffer(),
         &mut graph,
         crate::batch_decode::DecodeGraphUse::Serve,
@@ -190,9 +213,8 @@ fn flashinfer_gdn_chunk_continuation_and_model_outputs_match() -> Result<()> {
         crate::Qwen35DecodeOverlap::Off,
     )?;
 
-    let manager =
-        KvCacheManager::from_buffer(model.kv_buffer().clone(), model.kv_buffer().num_blocks())?;
-    let cache = Qwen35PrefixCache::new(manager, 0)?;
+    let cache =
+        Qwen35PrefixCache::new(model.kv_buffer().clone(), model.kv_buffer().num_blocks(), 0)?;
 
     // These deterministic token ids are only model inputs. All hidden values,
     // Q/K/V/gates, recurrent state, and logits come from the real 4B weights.
@@ -230,6 +252,143 @@ fn flashinfer_gdn_chunk_continuation_and_model_outputs_match() -> Result<()> {
         &unchunked_decode,
         &chunked_decode,
     );
+
+    Ok(())
+}
+
+fn assert_recurrent_states_exact(
+    model: &Qwen35Model,
+    lhs: &RecurrentState,
+    rhs: &RecurrentState,
+    context: &str,
+) -> Result<()> {
+    assert_eq!(
+        lhs.seq_len, rhs.seq_len,
+        "{context} recurrent seq_len mismatch"
+    );
+    assert_eq!(
+        lhs.layout(),
+        rhs.layout(),
+        "{context} linear recurrent layout mismatch"
+    );
+    let ctx = model.device_ctx();
+    for layer_idx in 0..lhs.layout().num_linear_layers {
+        let lhs_state = ctx.stream.clone_dtoh(&lhs.layer_state_view(layer_idx))?;
+        let rhs_state = ctx.stream.clone_dtoh(&rhs.layer_state_view(layer_idx))?;
+        let lhs_conv = ctx.stream.clone_dtoh(&lhs.layer_conv_view(layer_idx))?;
+        let rhs_conv = ctx.stream.clone_dtoh(&rhs.layer_conv_view(layer_idx))?;
+        ctx.sync()?;
+        assert_eq!(
+            lhs_state, rhs_state,
+            "{context} recurrent state diverged at layer={layer_idx}"
+        );
+        assert_eq!(
+            lhs_conv, rhs_conv,
+            "{context} conv state diverged at layer={layer_idx}"
+        );
+    }
+    Ok(())
+}
+
+/// Reusing one `PrefillWorkspace` across shrinking, growing, and non-64-aligned
+/// chunk lengths must match fresh per-pass workspaces bit-for-bit, proving no
+/// stale tail values leak through pass buffers or GDR scratch (`a_inv` upper
+/// triangle included).
+#[test]
+fn prefill_workspace_reuse_matches_fresh_across_varying_chunk_lengths() -> Result<()> {
+    let Some(model_path) = crate::test_fixture::model_path_or_skip(
+        "prefill_workspace_reuse_matches_fresh_across_varying_chunk_lengths",
+    ) else {
+        return Ok(());
+    };
+    let model = Qwen35Model::from_safetensors(&model_path, 0, 1, 0)?;
+    let cache =
+        Qwen35PrefixCache::new(model.kv_buffer().clone(), model.kv_buffer().num_blocks(), 0)?;
+
+    let mut shared_workspace = model.create_prefill_workspace(512)?;
+
+    // Start with a wide pass (300 tokens) to populate every buffer well past
+    // subsequent smaller/partial-tile lengths, then exercise 1, 17, 64, 131, 257.
+    let lengths = [300usize, 17, 131, 64, 1, 257, 45];
+    for (idx, &len) in lengths.iter().enumerate() {
+        let tokens: Vec<u32> = (0..len)
+            .map(|pos| 100 + ((pos * 31 + idx * 97) % 1000) as u32)
+            .collect();
+
+        let (mut reused_kv, reused_state, reused_logits) =
+            run_prefill_case_with_workspace(&model, &cache, &tokens, None, &mut shared_workspace)?;
+        cache.apply_prefill(&mut reused_kv, Some(0))?;
+        cache.release_request(&mut reused_kv)?;
+
+        let (mut fresh_kv, fresh_state, fresh_logits) =
+            run_prefill_case(&model, &cache, &tokens, None)?;
+        cache.apply_prefill(&mut fresh_kv, Some(0))?;
+        cache.release_request(&mut fresh_kv)?;
+
+        assert_eq!(
+            reused_logits, fresh_logits,
+            "reused workspace logits diverged from fresh workspace at len={len}"
+        );
+        assert_recurrent_states_exact(
+            &model,
+            &reused_state,
+            &fresh_state,
+            &format!("reused workspace at len={len}"),
+        )?;
+    }
+
+    // Also verify a prompt longer than workspace capacity chunks cleanly through
+    // the same workspace without reallocating, matching fresh per-chunk
+    // workspaces at the exact same 96/96/28 boundaries bit-for-bit.
+    let mut small_workspace = model.create_prefill_workspace(96)?;
+    let long_tokens: Vec<u32> = (0..220).map(|pos| 200 + (pos * 13 % 900) as u32).collect();
+    let (mut long_kv, long_state, long_logits) =
+        run_prefill_case_with_workspace(&model, &cache, &long_tokens, None, &mut small_workspace)?;
+    cache.apply_prefill(&mut long_kv, Some(0))?;
+    cache.release_request(&mut long_kv)?;
+
+    let mut fresh_long_kv = cache.pool().new_request(long_tokens.clone(), 2, None);
+    let mut fresh_long_state =
+        RecurrentState::new(model.device_ctx(), model.config(), model.geometry)?;
+    let chunks: Vec<&[u32]> = long_tokens.chunks(96).collect();
+    assert_eq!(
+        chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+        vec![96, 96, 28]
+    );
+    let mut fresh_last = None;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let mut fresh_ws = model.create_prefill_workspace(chunk.len())?;
+        cache.schedule_prefill(&mut fresh_long_kv, chunk.len())?;
+        let last = model.prefill_last_hidden(
+            chunk,
+            &cache.prefill_view(&fresh_long_kv, chunk.len()),
+            cache.buffer(),
+            &mut fresh_long_state,
+            &mut fresh_ws,
+        )?;
+        if idx + 1 < chunks.len() {
+            cache.apply_prefill(&mut fresh_long_kv, None)?;
+        } else {
+            fresh_last = Some(last);
+        }
+    }
+    let mut fresh_long_logits = model
+        .batch_last_hidden_logits(&[fresh_last.expect("final chunk must produce hidden state")])?
+        .to_host(model.device_ctx())?;
+    fresh_long_logits.truncate(model.config().decodable_vocab);
+    cache.apply_prefill(&mut fresh_long_kv, Some(0))?;
+    cache.release_request(&mut fresh_long_kv)?;
+
+    assert_eq!(
+        long_logits, fresh_long_logits,
+        "over-capacity 96/96/28 logits diverged from fresh per-chunk workspaces"
+    );
+    assert_recurrent_states_exact(
+        &model,
+        &long_state,
+        &fresh_long_state,
+        "over-capacity 96/96/28 workspace reuse",
+    )?;
 
     Ok(())
 }

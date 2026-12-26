@@ -279,6 +279,7 @@ pub fn launch(model_path: &Path) -> Result<Engine> {
                 kv_transfer: false,
                 ..RequestFeatures::ALL
             },
+            max_num_seqs: None,
         },
         lora: None,
     })

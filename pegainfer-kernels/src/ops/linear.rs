@@ -820,21 +820,13 @@ pub fn set_n1_matvec(enabled: bool) {
     N1_MATVEC.store(enabled, Ordering::Release);
 }
 
-fn n1_matvec_enabled() -> bool {
-    N1_MATVEC.load(Ordering::Acquire)
-}
-
 /// Smallest output width the matvec serves. Below it the grid cannot fill the
 /// device either way, so the tiled GEMM stays.
 const GEMV_MIN_ROWS: usize = 256;
 
-/// Whether one decode token should take the matvec: the weight matrix must be
-/// read in whole 16-byte beats and both buffers 16-byte aligned.
-fn gemv_eligible(m: usize, k: usize, w: *const ffi::Half, x: *const ffi::Half) -> bool {
-    m >= GEMV_MIN_ROWS
-        && k.is_multiple_of(8)
-        && (w as usize).is_multiple_of(16)
-        && (x as usize).is_multiple_of(16)
+/// Tuned dispatch for projections with 16-byte aligned weights and activations.
+pub fn uses_matvec_for_aligned_projection(m: usize, n: usize, k: usize) -> bool {
+    n == 1 && N1_MATVEC.load(Ordering::Acquire) && m >= GEMV_MIN_ROWS && k.is_multiple_of(8)
 }
 
 /// Fixed representative N at which every (M,K) pin is resolved — one algo for ALL
@@ -945,7 +937,10 @@ fn launch_gemm(
         NumericPolicy::Tuned => {}
     }
     // Nothing is reused at N=1, so the bandwidth-shaped kernel in gemv.cu serves it.
-    if n1_matvec_enabled() && n == 1 && gemv_eligible(m, k, w_ptr, x_ptr) {
+    if uses_matvec_for_aligned_projection(m, n, k)
+        && (w_ptr as usize).is_multiple_of(16)
+        && (x_ptr as usize).is_multiple_of(16)
+    {
         let status = unsafe {
             ffi::gemv_bf16_cuda(
                 w_ptr,

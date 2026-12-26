@@ -108,11 +108,7 @@ impl KimiWorkerDecodeArena {
         );
         ensure!(pool_pages > 0, "Kimi decode arena needs a KV pool");
         let page_size = KIMI_KV_PAGE_SIZE;
-        // Worst case per step: every active row's pages (disjoint pool pages,
-        // so ≤ pool_pages total) plus one padding entry per idle row.
-        let page_table_capacity = pool_pages
-            .checked_add(batch_size)
-            .ok_or_else(|| anyhow::anyhow!("Kimi decode arena page table capacity overflow"))?;
+        let page_table_capacity = decode_page_table_capacity(batch_size, page_size)?;
         let append_capacity = KIMI_MAX_REQUEST_TOKENS.max(batch_size);
         let layout = KimiMlaPagedKvLayout::separate_contiguous(pool_pages, page_size, batch_size);
         // `batch_size * (rows / batch_size)` rows, the same count in every
@@ -397,6 +393,20 @@ impl KimiWorkerDecodeArena {
             &self.positions_d,
         )
     }
+}
+
+/// Worst-case CSR page-table entries for a decode arena of `batch_size` rows.
+///
+/// Prefix caching allows multiple active rows to share physical pages while the
+/// CSR table lists each row's full sequence independently, so `pool_pages +
+/// batch_size` is not an upper bound when several long-prefix requests share
+/// pages. Every row holds at most `ceil(KIMI_MAX_REQUEST_TOKENS / page_size)`
+/// pages (idle rows hold 1 padding page).
+pub(super) fn decode_page_table_capacity(batch_size: usize, page_size: usize) -> Result<usize> {
+    let max_pages_per_row = KIMI_MAX_REQUEST_TOKENS.div_ceil(page_size).max(1);
+    batch_size
+        .checked_mul(max_pages_per_row)
+        .ok_or_else(|| anyhow::anyhow!("Kimi decode arena page table capacity overflow"))
 }
 
 /// Build the page table (FlashInfer CSR over all `batch_size` arena rows) from

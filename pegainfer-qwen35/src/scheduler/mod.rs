@@ -5,6 +5,7 @@
 //! - `BatchDecodeGraphState` for CUDA Graph batch decode (stable-address slots)
 
 mod backend;
+pub(crate) use backend::SingleGpuBackend;
 #[cfg(test)]
 mod chunked_prefill_tests;
 #[cfg(test)]
@@ -14,12 +15,16 @@ pub(crate) mod plan;
 mod steps;
 mod telemetry;
 mod tp;
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::OnceLock;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
 use std::thread;
+use std::time::Duration;
 use std::time::Instant;
 use std::time::SystemTime;
 use std::time::UNIX_EPOCH;
@@ -31,6 +36,7 @@ use cudarc::driver::sys;
 use log::debug;
 use log::info;
 use log::warn;
+use pegainfer_core::tensor::CublasThreadGuard;
 use pegainfer_core::tensor::HiddenStates;
 use pegainfer_frontend::engine::Engine;
 use pegainfer_frontend::engine::EngineHealth;
@@ -53,25 +59,29 @@ use pegainfer_frontend::engine::panic_message;
 use pegainfer_frontend::engine::scheduler_pair;
 use pegainfer_frontend::engine::spawn_scheduler;
 use pegainfer_frontend::sampler::SamplingParams;
-use pegainfer_kv_cache::KvCacheManager;
 use pegainfer_kv_cache::KvView;
-use pegainfer_kv_cache::RequestKv;
+use pegainfer_kv_store::RequestKv;
+use pegainfer_kv_store::SaveCursor;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
 use self::backend::*;
 use self::emit::*;
 use self::plan::ActiveKvBudget;
+use self::plan::CohortId;
 use self::plan::PrefillKvBudget;
 use self::plan::PrefillQueueState;
 use self::plan::RejectReason;
 use self::plan::StepPlan;
 use self::plan::StepPolicy;
 use self::plan::admit_pending_requests;
+use self::plan::assign_cohort;
 use self::plan::compaction_after_retire;
+use self::plan::next_decode_cohort;
 use self::plan::plan_step;
 use self::plan::prefilling_future_pages;
 use self::plan::slot_for_new_request;
+use self::plan::survivors_fit_one_cohort;
 use self::steps::*;
 use self::telemetry::*;
 use self::tp::*;
@@ -83,6 +93,11 @@ use crate::executor::PrefillRequestResult;
 use crate::executor::PrefillResult;
 use crate::executor::RequestId;
 use crate::logprobs::snapshot_requested_logprobs;
+use crate::offload::AtomicCancelProbe;
+use crate::offload::OFFLOAD_SHUTDOWN_TIMEOUT;
+use crate::offload::RestoredOffloadState;
+use crate::offload::resolve_prefix_checkpoint;
+use crate::offload::run_on_runtime_bounded;
 use crate::prefix_cache::Qwen35PrefixCache;
 use crate::prefix_cache::RecurrentStateStore;
 use crate::recurrent_state::RecurrentState;
@@ -129,11 +144,36 @@ struct PrefillingRequest35 {
     step_chunk: usize,
 }
 
+/// A pending request waiting for admission, optionally carrying hybrid KV+GDN
+/// state already resolved off the scheduler thread from external offload.
+struct PendingRequest35 {
+    req: QueuedRequest,
+    restored: Option<RestoredOffloadState>,
+}
+
+impl PendingRequest35 {
+    fn plain(req: QueuedRequest) -> Self {
+        Self {
+            req,
+            restored: None,
+        }
+    }
+}
+
+impl Borrow<QueuedRequest> for PendingRequest35 {
+    fn borrow(&self) -> &QueuedRequest {
+        &self.req
+    }
+}
+
 enum ActiveBackendState {
     Single {
         kv: Box<RequestKv>,
-        /// Index into `BatchDecodeGraphState.slot_states`.
+        /// Decode cohort owning this request (A or B).
+        cohort: CohortId,
+        /// Slot index within this cohort's `BatchDecodeGraphState.slot_states`.
         graph_slot_idx: usize,
+        save_cursor: SaveCursor,
     },
     Tp {
         request_id: RequestId,
@@ -146,7 +186,10 @@ enum ActiveBackendState {
 enum PrefillBackendState {
     Single {
         kv: Box<RequestKv>,
-        rec: RecurrentState,
+        /// Target cohort and slot reserved at admission; prefill writes in place without allocating a new RecurrentState.
+        cohort: CohortId,
+        slot_idx: usize,
+        save_cursor: SaveCursor,
     },
     Tp {
         request_id: RequestId,
@@ -200,17 +243,16 @@ pub const DEFAULT_MAX_PREFILL_TOKENS: usize = plan::STANDARD_PROMPT_CHUNK;
 pub fn start_with_capacity(
     model: Qwen35Model,
     seed: u64,
-    max_batch: usize,
     max_prefill_tokens: usize,
 ) -> Result<Engine> {
     start_with_capacity_and_overlap(
         model,
         seed,
-        max_batch,
         max_prefill_tokens,
         Qwen35DecodeOverlap::Off,
         StepPolicy::Fixed,
         None,
+        0,
     )
 }
 
@@ -224,11 +266,11 @@ fn scheduler_thread_name(base: &str, dp_rank: Option<usize>) -> String {
 pub(crate) fn start_with_capacity_and_overlap(
     model: Qwen35Model,
     seed: u64,
-    max_batch: usize,
     max_prefill_tokens: usize,
     decode_overlap: Qwen35DecodeOverlap,
     step_policy: StepPolicy,
     dp_rank: Option<usize>,
+    host_slot_count: usize,
 ) -> Result<Engine> {
     assert!(
         max_prefill_tokens > 0,
@@ -236,11 +278,23 @@ pub(crate) fn start_with_capacity_and_overlap(
     );
     // Static instance cap for the vLLM bridge's max_model_len. Live admission
     // still uses the current page budget inside the scheduler loop.
-    let backend = SingleGpuBackend::new(model, max_batch, decode_overlap)?;
+    let backend =
+        SingleGpuBackend::new(model, max_prefill_tokens, decode_overlap, host_slot_count)?;
+    start_single_backend(backend, seed, max_prefill_tokens, step_policy, dp_rank)
+}
+
+pub(crate) fn start_single_backend(
+    backend: SingleGpuBackend,
+    seed: u64,
+    max_prefill_tokens: usize,
+    step_policy: StepPolicy,
+    dp_rank: Option<usize>,
+) -> Result<Engine> {
     let total_blocks = backend.capacity_pages_for_requests();
     let block_size = backend.page_size();
+    let max_num_seqs = backend.max_resident();
     let servable = servable_len(
-        backend.model().config().max_position_embeddings,
+        backend.model().capacity().max_model_len,
         total_blocks,
         block_size,
     );
@@ -296,6 +350,7 @@ pub(crate) fn start_with_capacity_and_overlap(
                 block_size,
             }),
             features: QWEN35_FEATURES,
+            max_num_seqs: Some(max_num_seqs),
         },
         lora: None,
     })
@@ -305,25 +360,36 @@ pub(crate) fn start_tp_with_capacity(
     model_path: &str,
     seed: u64,
     device_ordinals: &[usize],
-    max_batch: usize,
+    decode_width: usize,
+    max_resident: usize,
+    max_model_len: Option<usize>,
     max_prefill_tokens: usize,
     enable_cuda_graph: bool,
     prefix_snapshot_bytes: usize,
     step_policy: StepPolicy,
     dp_rank: Option<usize>,
+    host_snapshot_bytes: usize,
 ) -> Result<Engine> {
     assert!(
         max_prefill_tokens > 0,
         "max_prefill_tokens must be positive: a zero budget can never schedule a prefill chunk"
     );
+    crate::capacity::ServingCapacity::validate_request(
+        decode_width,
+        max_resident,
+        device_ordinals.len(),
+    )?;
     let backend = TpSchedulerBackend::new(
         model_path,
         device_ordinals,
-        max_batch,
+        max_resident,
+        max_model_len,
         max_prefill_tokens,
         enable_cuda_graph,
         prefix_snapshot_bytes,
+        host_snapshot_bytes,
     )?;
+    let max_num_seqs = backend.max_batch();
     let servable = servable_len(
         backend.max_position_embeddings(),
         backend.capacity_pages_for_requests(),
@@ -349,6 +415,7 @@ pub(crate) fn start_tp_with_capacity(
             servable_len: Some(servable),
             kv_capacity: Some(kv_capacity),
             features: QWEN35_FEATURES,
+            max_num_seqs: Some(max_num_seqs),
         },
         lora: None,
     })
@@ -361,35 +428,8 @@ fn servable_len(max_context: usize, max_pages: usize, page_size: usize) -> u32 {
         .unwrap_or(u32::MAX)
 }
 
-struct CublasThreadGuard;
-
-impl Drop for CublasThreadGuard {
-    fn drop(&mut self) {
-        unsafe {
-            crate::ffi::cublas_destroy();
-        }
-    }
-}
-
 fn bind_model_thread(model: &Qwen35Model) -> Result<CublasThreadGuard> {
-    let ctx = model.device_ctx();
-    unsafe {
-        let err = crate::ffi::cuda_set_device(ctx.device_ordinal as i32);
-        if err != 0 {
-            return Err(anyhow::anyhow!(
-                "Failed to set CUDA device {} on Qwen3.5 scheduler thread: cudaError={}",
-                ctx.device_ordinal,
-                err
-            ));
-        }
-    }
-    ctx.ctx.bind_to_thread().map_err(|e| {
-        anyhow::anyhow!("Failed to bind CUDA context to Qwen3.5 scheduler thread: {e}")
-    })?;
-    unsafe {
-        crate::ffi::cublas_init();
-    }
-    let guard = CublasThreadGuard;
+    let guard = model.device_ctx().bind_thread()?;
     model.tune_decode_gemm_algos()?;
     Ok(guard)
 }
@@ -415,14 +455,58 @@ fn fail_or_retire(id: FrontendRequestId, message: impl Into<String>, ledger: &mu
 struct Qwen35Scheduler {
     // Drain asynchronous work before releasing its request allocations or backend.
     inflight_prefill: Option<InflightPrefill>,
-    active: Vec<ActiveRequest35>,
+    /// Active decode requests grouped by cohort (A/B on single GPU, A only on TP).
+    active_cohorts: [Vec<ActiveRequest35>; 2],
+    /// Next turn cursor when both cohorts are active.
+    next_decode_turn: CohortId,
     prefilling: Vec<PrefillingRequest35>,
-    pending: Vec<QueuedRequest>,
+    pending: Vec<PendingRequest35>,
+    /// Requests currently resolving external KV+GDN state off the scheduler
+    /// thread, mapped to their atomic cancellation flag and task handle so
+    /// shutdown can drain every resolver before GPU arenas are freed.
+    inflight_resolves: HashMap<FrontendRequestId, (Arc<AtomicBool>, tokio::task::JoinHandle<()>)>,
+    resolved_tx: std_mpsc::Sender<PendingRequest35>,
+    resolved_rx: std_mpsc::Receiver<PendingRequest35>,
     rng: StdRng,
     prefill_budget: usize,
     step_policy: StepPolicy,
     failed: bool,
     backend: SchedulerBackend,
+}
+
+impl Drop for Qwen35Scheduler {
+    fn drop(&mut self) {
+        let handles: Vec<tokio::task::JoinHandle<()>> = self
+            .inflight_resolves
+            .drain()
+            .map(|(_, (flag, handle))| {
+                flag.store(true, Ordering::Release);
+                handle
+            })
+            .collect();
+        if !handles.is_empty()
+            && let Some(offload) = self.backend.offload()
+        {
+            let completed =
+                run_on_runtime_bounded(offload.runtime(), OFFLOAD_SHUTDOWN_TIMEOUT, async move {
+                    for handle in handles {
+                        let _ = handle.await;
+                    }
+                })
+                .is_some();
+            if !completed {
+                warn!(
+                    "Qwen3.5 offload resolver shutdown timed out after {:?}",
+                    OFFLOAD_SHUTDOWN_TIMEOUT
+                );
+                self.backend.mark_offload_resolvers_incomplete();
+            }
+        }
+        // Release any restored KV/GDN pins that arrived while draining before
+        // `backend` drops and flushes GPU arenas.
+        while self.resolved_rx.try_recv().is_ok() {}
+        self.pending.clear();
+    }
 }
 
 impl Qwen35Scheduler {
@@ -432,12 +516,22 @@ impl Qwen35Scheduler {
         prefill_budget: usize,
         step_policy: StepPolicy,
     ) -> Self {
-        info!("scheduler ready (max_batch={})", backend.max_batch());
+        info!(
+            "scheduler ready (decode_width={}, max_resident={}, cohorts={})",
+            backend.decode_width(),
+            backend.max_resident(),
+            backend.cohort_count(),
+        );
+        let (resolved_tx, resolved_rx) = std_mpsc::channel();
         Self {
             inflight_prefill: None,
-            active: Vec::new(),
+            active_cohorts: [Vec::new(), Vec::new()],
+            next_decode_turn: CohortId::A,
             prefilling: Vec::new(),
             pending: Vec::new(),
+            inflight_resolves: HashMap::new(),
+            resolved_tx,
+            resolved_rx,
             rng: StdRng::seed_from_u64(seed),
             prefill_budget,
             step_policy,
@@ -446,10 +540,68 @@ impl Qwen35Scheduler {
         }
     }
 
+    fn drain_offload_resolves(&mut self, ledger: &mut RequestLedger) {
+        for (&id, (flag, _)) in &self.inflight_resolves {
+            if ledger.is_aborted(id) {
+                flag.store(true, Ordering::Release);
+            }
+        }
+        let idle_only_resolving = self.active_cohorts[0].is_empty()
+            && self.active_cohorts[1].is_empty()
+            && self.prefilling.is_empty()
+            && self.pending.is_empty()
+            && self.inflight_prefill.is_none()
+            && !self.inflight_resolves.is_empty();
+        if idle_only_resolving
+            && let Ok(item) = self.resolved_rx.recv_timeout(Duration::from_millis(1))
+        {
+            self.accept_resolved_intake(item, ledger);
+        }
+        while let Ok(item) = self.resolved_rx.try_recv() {
+            self.accept_resolved_intake(item, ledger);
+        }
+        // Sweep any resolver task that panicked before sending on `resolved_rx`
+        // so its ledger account and `num_waiting_reqs` can never leak.
+        // Snapshot finished handles first, then drain `resolved_rx` once more:
+        // task completion happens-after `tx.send(...)`, so any normal exit is
+        // guaranteed visible in the second drain and will not be falsely failed.
+        let finished_ids: Vec<FrontendRequestId> = self
+            .inflight_resolves
+            .iter()
+            .filter_map(|(&id, (_, handle))| handle.is_finished().then_some(id))
+            .collect();
+        if !finished_ids.is_empty() {
+            while let Ok(item) = self.resolved_rx.try_recv() {
+                self.accept_resolved_intake(item, ledger);
+            }
+            for id in finished_ids {
+                if self.inflight_resolves.remove(&id).is_some() {
+                    warn!("Qwen3.5 offload prefix resolver task ended unexpectedly for {id}");
+                    fail_or_retire(id, "offload prefix resolve task failed", ledger);
+                }
+            }
+        }
+    }
+
+    fn accept_resolved_intake(&mut self, item: PendingRequest35, ledger: &mut RequestLedger) {
+        if self.inflight_resolves.remove(&item.req.id).is_none() {
+            drop(item.restored);
+            return;
+        }
+        if ledger.is_aborted(item.req.id) {
+            drop(item.restored);
+            ledger.retire(item.req.id);
+        } else {
+            self.pending.push(item);
+        }
+    }
+
     fn advance(&mut self, ledger: &mut RequestLedger) -> Result<()> {
+        self.drain_offload_resolves(ledger);
         let Self {
             inflight_prefill,
-            active,
+            active_cohorts,
+            next_decode_turn,
             prefilling,
             pending,
             rng,
@@ -458,7 +610,13 @@ impl Qwen35Scheduler {
             backend,
             ..
         } = self;
-        let max_batch = backend.max_batch();
+        let decode_width = backend.decode_width();
+        let max_resident = backend.max_resident();
+        backend.debug_assert_slot_conservation(
+            active_cohorts,
+            prefilling,
+            inflight_prefill.as_ref(),
+        );
 
         let prefill_ready = inflight_prefill
             .as_mut()
@@ -471,11 +629,11 @@ impl Qwen35Scheduler {
                         prefill.chunk.reqs.len(),
                     )
                 });
-            let decode_n = active.len();
+            let decode_n = active_cohorts[0].len() + active_cohorts[1].len();
             let step_start = itl_debug_enabled().then(Instant::now);
             let finish_result = finish_async_prefill(
                 backend,
-                active,
+                active_cohorts,
                 prefilling,
                 inflight_prefill
                     .take()
@@ -499,7 +657,10 @@ impl Qwen35Scheduler {
             finish_result?;
         }
 
-        prune_closed_requests(backend, active, prefilling, pending, ledger)?;
+        prune_closed_requests(backend, active_cohorts, prefilling, pending, ledger)?;
+        // Repack before the decode decision: survivors of a burst that now fit one
+        // cohort decode together instead of alternating one cohort per step.
+        backend.repack_survivors_into_cohort_a(active_cohorts)?;
 
         if prefill_ready {
             // Commit completed prefill updates before starting another prefill or decode.
@@ -518,20 +679,11 @@ impl Qwen35Scheduler {
                         prefill.chunk.reqs.len(),
                     )
                 });
-            let itl_decode_n = active.len();
-            let (itl_plan_kind, step_result) = if active.is_empty() {
-                let result = finish_async_prefill(
-                    backend,
-                    active,
-                    prefilling,
-                    inflight_prefill
-                        .take()
-                        .expect("async prefill must be present before blocking wait"),
-                    ledger,
-                );
-                ("overlap_wait", result)
-            } else {
-                // Only decode advances while async prefill is in flight.
+            let active_counts = [active_cohorts[0].len(), active_cohorts[1].len()];
+            let chosen = next_decode_cohort(active_counts, *next_decode_turn);
+            let itl_decode_n = chosen.map_or(0, |(c, _)| active_cohorts[c.index()].len());
+            let (itl_plan_kind, step_result) = if let Some((cohort, next_after)) = chosen {
+                *next_decode_turn = next_after;
                 let plan = StepPlan {
                     decode: true,
                     prefill: Vec::new(),
@@ -539,7 +691,8 @@ impl Qwen35Scheduler {
                 let snapshot_stride = backend.snapshot_stride();
                 let result = run_step(
                     backend,
-                    active,
+                    Some(cohort),
+                    active_cohorts,
                     prefilling,
                     &plan,
                     inflight_prefill,
@@ -549,6 +702,17 @@ impl Qwen35Scheduler {
                 )
                 .map(|_| ());
                 ("overlap_decode", result)
+            } else {
+                let result = finish_async_prefill(
+                    backend,
+                    active_cohorts,
+                    prefilling,
+                    inflight_prefill
+                        .take()
+                        .expect("async prefill must be present before blocking wait"),
+                    ledger,
+                );
+                ("overlap_wait", result)
             };
             let (itl_queue_reqs, itl_queue_tok) = if itl_step_start.is_some() {
                 prefill_queue_depth(prefilling)
@@ -567,14 +731,16 @@ impl Qwen35Scheduler {
             return step_result;
         }
 
-        if pending.is_empty() && active.is_empty() && prefilling.is_empty() {
+        let total_active = active_cohorts[0].len() + active_cohorts[1].len();
+        if pending.is_empty() && total_active == 0 && prefilling.is_empty() {
             return Ok(());
         }
 
-        // Admit new prompts. In-flight prefills reserve their promotion slot
-        // and future KV growth, so shrink the slot/page budgets accordingly.
-        let active_budget: Vec<ActiveKvBudget> = active
+        // Admit pending requests against total resident capacity `max_resident` (128 single-GPU, 64 TP),
+        // summing future KV growth across both cohorts' active requests and in-flight prefills.
+        let active_budget: Vec<ActiveKvBudget> = active_cohorts
             .iter()
+            .flat_map(|cohort| cohort.iter())
             .map(|req| ActiveKvBudget {
                 prompt_len: req.prompt_len,
                 generated_count: ledger.completion_tokens(req.id),
@@ -595,38 +761,49 @@ impl Qwen35Scheduler {
             let page_budget = backend
                 .available_pages()
                 .saturating_sub(prefilling_future_pages(&prefilling_budget, page_size));
-            let decode_batching_slot = max_batch.saturating_sub(prefilling.len());
+            let resident_slot_cap = max_resident.saturating_sub(prefilling.len());
             let admission = admit_pending_requests(
                 admission_pending,
                 &active_budget,
-                decode_batching_slot,
+                resident_slot_cap,
                 page_size,
                 page_budget,
                 // KvPool capacity includes the CUDA Graph padding page reserved at
                 // construction, so a real request can use at most the remaining pages.
                 backend.capacity_pages_for_requests(),
                 backend.max_position_embeddings(),
-                |req| req.request.prompt_tokens.len(),
-                |req| req.request.max_tokens,
-                |req| backend.active_joint_prefix_pages(&req.request),
+                |item| item.req.request.prompt_tokens.len(),
+                |item| item.req.request.max_tokens,
+                |item| {
+                    let offload_pages = item
+                        .restored
+                        .as_ref()
+                        .map_or(0, |r| r.boundary_tokens / page_size);
+                    offload_pages.max(backend.active_joint_prefix_pages(&item.req.request))
+                },
             );
             for (rejected, reason) in &admission.rejected {
-                send_rejection(rejected, *reason, ledger);
+                send_rejection(&rejected.req, *reason, ledger);
             }
 
-            // Materialize admitted prompts. A restore can move cached KV out
-            // of the available pool, so re-run admission for FIFO followers.
-            let mut restored_prefix = false;
-            for req in admission.pending {
+            // Materialize admitted prompts. A restore or a cold fallback can
+            // shift the live page budget, so re-run admission for FIFO followers.
+            let mut rerun_admission = false;
+            let mut deferred_tail = Vec::new();
+            let mut admitted_iter = admission.pending.into_iter();
+            while let Some(item) = admitted_iter.next() {
+                let PendingRequest35 { req, restored } = item;
+                let expected_offload_tokens = restored.as_ref().map_or(0, |r| r.boundary_tokens);
                 debug!(
                     "request admitted: request_id={:?} prompt_len={} max_tokens={}",
                     req.request.client_label,
                     req.request.prompt_tokens.len(),
                     req.request.max_tokens
                 );
-                match backend.alloc_prefill_state(&req.request) {
+                match backend.alloc_prefill_state(&req.request, restored) {
                     Ok((backend_state, cached_tokens)) => {
-                        restored_prefix |= cached_tokens > 0;
+                        let fell_back_cold = cached_tokens < expected_offload_tokens;
+                        rerun_admission |= cached_tokens > 0 || fell_back_cold;
                         ledger.admit(req.id);
                         ledger.set_cached_tokens(req.id, cached_tokens);
                         prefilling.push(PrefillingRequest35 {
@@ -635,6 +812,19 @@ impl Qwen35Scheduler {
                             cursor: cached_tokens,
                             step_chunk: 0,
                         });
+                        if fell_back_cold {
+                            // Cold fallback consumed more pages than credited;
+                            // re-budget remaining candidates against the updated pool.
+                            deferred_tail.extend(admitted_iter);
+                            break;
+                        }
+                    }
+                    Err(AdmissionError::Busy) => {
+                        // Drop any stale offload hold so deferred waiters never
+                        // starve the pool or staging slots, then retry later.
+                        deferred_tail.push(PendingRequest35::plain(req));
+                        deferred_tail.extend(admitted_iter);
+                        break;
                     }
                     Err(AdmissionError::Recoverable(error)) => {
                         warn!("failed to admit new request: {error}");
@@ -643,12 +833,38 @@ impl Qwen35Scheduler {
                     Err(AdmissionError::Fatal(error)) => return Err(error),
                 }
             }
-            if admission.deferred.is_empty() || !restored_prefix {
-                *pending = admission.deferred;
+            deferred_tail.extend(admission.deferred);
+            if deferred_tail.is_empty() {
+                *pending = deferred_tail;
                 break;
             }
-            admission_pending = admission.deferred;
+            // Shed offload holds behind a stalled FIFO front so queued followers
+            // never pin KV pages or GDN staging slots needed to make progress.
+            let mut shed_holds = false;
+            for follower in deferred_tail.iter_mut().skip(1) {
+                if follower.restored.take().is_some() {
+                    shed_holds = true;
+                }
+            }
+            if !shed_holds
+                && active_cohorts[0].is_empty()
+                && active_cohorts[1].is_empty()
+                && prefilling.is_empty()
+                && deferred_tail[0].restored.take().is_some()
+            {
+                shed_holds = true;
+            }
+            if !rerun_admission && !shed_holds {
+                *pending = deferred_tail;
+                break;
+            }
+            admission_pending = deferred_tail;
         }
+
+        let active_counts = [active_cohorts[0].len(), active_cohorts[1].len()];
+        let chosen_decode = next_decode_cohort(active_counts, *next_decode_turn);
+        let decode_cohort = chosen_decode.map(|(cohort, _)| cohort);
+        let decode_rows = decode_cohort.map_or(0, |cohort| active_cohorts[cohort.index()].len());
 
         let prefill_queue: Vec<PrefillQueueState> = prefilling
             .iter()
@@ -662,8 +878,20 @@ impl Qwen35Scheduler {
                     .saturating_sub(req.cursor),
             })
             .collect();
-        let plan = plan_step(active.len(), *prefill_budget, &prefill_queue, *step_policy);
+        let max_prefill_reqs = decode_width.min(max_resident);
+        let plan = plan_step(
+            decode_rows,
+            *prefill_budget,
+            max_prefill_reqs,
+            &prefill_queue,
+            *step_policy,
+        );
         if !plan.is_empty() {
+            if let Some((_, next_after)) = chosen_decode
+                && plan.decode
+            {
+                *next_decode_turn = next_after;
+            }
             let overlap = backend.overlap_enabled();
             let itl_plan_kind = match (plan.decode, plan.prefill.is_empty()) {
                 (true, true) => "decode",
@@ -675,7 +903,7 @@ impl Qwen35Scheduler {
             // reports the rows the executor actually forwards.
             let itl_debug = itl_debug_enabled();
             let itl_prefill_reqs = plan.prefill.len();
-            let itl_decode_n = active.len();
+            let itl_decode_n = decode_rows;
             let (itl_queue_reqs, itl_queue_tok) = if itl_debug {
                 prefill_queue_depth(prefilling)
             } else {
@@ -685,7 +913,8 @@ impl Qwen35Scheduler {
             let snapshot_stride = backend.snapshot_stride();
             let step_result = run_step(
                 backend,
-                active,
+                decode_cohort,
+                active_cohorts,
                 prefilling,
                 &plan,
                 inflight_prefill,
@@ -712,16 +941,88 @@ impl Qwen35Scheduler {
 
 impl Scheduler for Qwen35Scheduler {
     fn submit(&mut self, request: QueuedRequest) {
-        self.pending.push(request);
+        let Some(offload) = self.backend.offload() else {
+            self.pending.push(PendingRequest35::plain(request));
+            return;
+        };
+        let prompt_len = request.request.prompt_tokens.len();
+        let page_size = self.backend.page_size();
+        if request.request.max_tokens == 0
+            || request.request.prompt_logprobs.is_some()
+            || prompt_len.saturating_add(request.request.max_tokens)
+                > self.backend.max_position_embeddings()
+            || plan::request_lifetime_pages(prompt_len, request.request.max_tokens, page_size)
+                > self.backend.capacity_pages_for_requests()
+        {
+            self.pending.push(PendingRequest35::plain(request));
+            return;
+        }
+        let stride = crate::prefix_cache::SNAPSHOT_STRIDE_TOKENS;
+        let max_boundary = if prompt_len > stride {
+            crate::prefix_cache::history_stop(prompt_len, request.request.history_tokens, stride)
+                .min((prompt_len - 1) / stride * stride)
+        } else {
+            0
+        };
+        let local_hit_tokens = self.backend.active_joint_prefix_pages(&request.request) * page_size;
+        if max_boundary <= local_hit_tokens {
+            self.pending.push(PendingRequest35::plain(request));
+            return;
+        }
+
+        let (cancel_probe, cancel_flag) = AtomicCancelProbe::new();
+        let req_id = request.id;
+        let req_label = req_id.to_string();
+
+        let rank = offload.rank();
+        let kv_store = Arc::clone(offload.kv_store());
+        let bounded_store = Arc::clone(offload.bounded_store());
+        let pool = Arc::clone(offload.pool());
+        let tx = self.resolved_tx.clone();
+        let handle = offload.runtime().spawn(async move {
+            let restored = resolve_prefix_checkpoint(
+                rank,
+                &req_label,
+                &kv_store,
+                &bounded_store,
+                &pool,
+                &request.request.prompt_tokens,
+                request.request.history_tokens,
+                request.request.lora_adapter.as_deref(),
+                local_hit_tokens,
+                &cancel_probe,
+            )
+            .await;
+            let _ = tx.send(PendingRequest35 {
+                req: request,
+                restored,
+            });
+        });
+        self.inflight_resolves.insert(req_id, (cancel_flag, handle));
     }
 
     fn step(&mut self, ledger: &mut RequestLedger) -> Result<()> {
         let result = self.advance(ledger);
         if result.is_err() {
-            // The driver answers every open account after this returns.
-            drop(self.inflight_prefill.take());
-            self.active.clear();
-            self.prefilling.clear();
+            // The driver answers every open account after this returns; keep
+            // the handles in `inflight_resolves` so `Drop` drains every task
+            // before GPU arenas free.
+            for (flag, _) in self.inflight_resolves.values() {
+                flag.store(true, Ordering::Release);
+            }
+            if let Some(inflight) = self.inflight_prefill.take() {
+                self.backend.release_chunk_slots(&inflight.chunk);
+                drop(inflight);
+            }
+            for cohort in &mut self.active_cohorts {
+                self.backend.release_active_slots(cohort);
+                cohort.clear();
+            }
+            for p in self.prefilling.drain(..) {
+                let _ = self
+                    .backend
+                    .drop_prefill_state(p.backend_state, DropExpectation::MustExist);
+            }
             self.pending.clear();
             self.failed = true;
         }
@@ -734,6 +1035,7 @@ impl Scheduler for Qwen35Scheduler {
             .inflight_prefill
             .as_ref()
             .map_or(0, |prefill| prefill.chunk.reqs.len());
+        let active_reqs = self.active_cohorts[0].len() + self.active_cohorts[1].len();
         SchedulerMetrics {
             kv_used_blocks: if self.failed {
                 // TP pages stay owned until backend teardown; zero is display-only.
@@ -742,12 +1044,15 @@ impl Scheduler for Qwen35Scheduler {
                 kv_total_blocks.saturating_sub(self.backend.available_pages() as u64)
             },
             kv_total_blocks,
-            num_running_reqs: (self.active.len() + self.prefilling.len() + inflight_prefill_reqs)
-                as u64,
-            num_waiting_reqs: self.pending.len() as u64,
+            num_running_reqs: (active_reqs + self.prefilling.len() + inflight_prefill_reqs) as u64,
+            num_waiting_reqs: (self.pending.len() + self.inflight_resolves.len()) as u64,
             spec_decode: None,
-            prefix_cache: None,
+            prefix_cache: self.backend.prefix_cache_counters(),
         }
+    }
+
+    fn may_park_when_idle(&self) -> bool {
+        true
     }
 }
 

@@ -1,8 +1,8 @@
 # Kimi-K2 sampling: param surface and design
 
-**TL;DR**: temperature/top_k/top_p are honored on TP1/DP8 via one batched FlashInfer pass (greedy rows keep the in-graph argmax, zero perf cost); TP8 declares `RequestFeatures::default()` so the frontend bridge refuses non-greedy and logprobs requests with HTTP 400 before they reach the scheduler; everything else on the OpenAI surface is documented below, and nothing is silently ignored.
+**TL;DR**: temperature/top_k/top_p are honored on TP1/DP8 via one batched FlashInfer pass (greedy rows keep the in-graph argmax, zero perf cost); TP8 declares neither `sampling` nor `logprobs` in its `RequestFeatures`, so the frontend bridge refuses non-greedy and logprobs requests with HTTP 400 before they reach the scheduler; everything else on the OpenAI surface is documented below, and nothing is silently ignored.
 
-Last touched: 2026-11
+Last touched: 2026-12
 
 ## Param surface (`/v1/completions`)
 
@@ -21,10 +21,11 @@ scheduler/worker.
 | `top_k` ≥ 1 | **honored** (`top_k=1` routes greedy) | rejected if non-greedy | frontend bridge (`RequestFeatures.sampling`) / engine |
 | `top_k` = 0 | all tokens (disabled) | — | frontend maps 0 → -1; protocol type is `u32`, negatives don't parse |
 | `min_p` ∈ [0,1) | **honored** | rejected if non-greedy | frontend bridge (`RequestFeatures.sampling`) / engine |
-| `seed` | accepted; per-request seed ignored (TP1/DP8 draws from the engine step RNG) | ignored (greedy) | frontend / engine |
+| `seed` | **honored** for sampled rows; no effect on greedy rows | no effect (greedy only) | engine |
 | `logit_bias` | dropped at `convert_sampling` | same | frontend |
 | `logprobs` | honored; for sampled rows the logprob follows the **sampled** token (reported rank is a placeholder, see PR #96) | **rejected** (HTTP 400) | frontend bridge (`RequestFeatures.logprobs`) |
-| `prompt_logprobs`, custom `stop_token_ids`, `kv_transfer_params` | **rejected** (HTTP 400) | **rejected** (HTTP 400) | frontend bridge (`RequestFeatures`) |
+| custom `stop_token_ids` | **honored** | **honored** | engine (`StopPolicy`) |
+| `prompt_logprobs`, `kv_transfer_params` | **rejected** (HTTP 400) | **rejected** (HTTP 400) | frontend bridge (`RequestFeatures`) |
 | `max_tokens`, `echo`, `stop` (EOS) | honored | honored | engine / frontend |
 | `frequency_penalty`, `presence_penalty`, `repetition_penalty`, `min_tokens` | **rejected** (HTTP 400) | **rejected** (HTTP 400) | frontend (`unsupported_request_params`) |
 
@@ -50,7 +51,14 @@ Bridge- and engine-side rejections answer HTTP 400 with the refusal reason: the 
   draws a fresh u64 per rank per step. Ranks must not share a step seed: the
   philox subsequence inside FlashInfer is the *row index*, so same-index rows
   on two ranks with the same seed would draw identical uniforms.
-- TP8: each rank holds a vocab shard, so neither a per-shard softmax nor a per-shard logsumexp is the global one. TP8 declares `RequestFeatures::default()` on its `EngineHandle`, so the frontend bridge refuses non-greedy and logprobs requests per request with HTTP 400 before they reach the scheduler; `ensure_tp8_row` in the executor remains as a batch-level invariant for direct callers.
+- Per-request seeds: a row that carries a `seed` leaves the batched pass and is
+  sampled alone with a philox seed mixed from the request seed and the number of
+  tokens the request has generated (`pegainfer_sample::sample_rows`). Its draw
+  does not depend on the rank, the batch or the engine seed. The logits still
+  do: batch composition moves them by bf16 rounding, so a replay under different
+  traffic can diverge where two tokens are nearly tied. Each seeded row costs
+  one extra sampling pass and sync per step.
+- TP8: each rank holds a vocab shard, so neither a per-shard softmax nor a per-shard logsumexp is the global one. TP8 declares only `request_stop_ids` in `EngineInfo.features`, so non-greedy and logprobs requests are refused one by one before they reach the scheduler, at the bridge and at `SchedulerHandle::submit` (one bad request must not fail the decode batch); `ensure_tp8_row` in the executor backstops the invariant.
 
 ## Verified on 8×H200 (K2.6, TP1/DP8 PPLX, 2026-06-06)
 
@@ -66,8 +74,5 @@ Bridge- and engine-side rejections answer HTTP 400 with the refusal reason: the 
 
 ## Next
 
-- Per-request `seed` support (currently engine-global): needs a seed field
-  through `GenerateRequest` and per-row philox offsets instead of the
-  per-step scalar.
 - Migrate qwen3/qwen35 off the per-row single-block sampler onto
   `gpu_sample_batch_into` (see the qwen sampling audit issue).

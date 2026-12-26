@@ -10,8 +10,11 @@ use anyhow::ensure;
 use crossbeam_channel as channel;
 use cudarc::driver::DevicePtr;
 use pegainfer_core::cuda_graph::CudaGraphDumpSummary;
+use pegainfer_core::cuda_graph::PrecapturePhase;
+use pegainfer_core::cuda_graph::precapture_sweep;
 use pegainfer_core::kv_pool::KvLayout;
 use pegainfer_core::ops;
+use pegainfer_core::tensor::CublasThreadGuard;
 use pegainfer_core::tensor::DeviceContext;
 use pegainfer_core::tensor::HiddenStates;
 use pegainfer_core::weight_loader::WeightPrefetch;
@@ -47,7 +50,7 @@ use crate::weights::Qwen3MemoryOptions;
 use crate::weights::Qwen3Model;
 
 mod auto_hedge;
-mod dflash_lane;
+pub(crate) mod dflash_lane;
 pub(crate) mod dflash_prefill;
 mod dflash_sampling;
 mod eagle3_lane;
@@ -192,9 +195,13 @@ pub struct DecodeStepItem {
     pub(crate) params: SamplingParams,
     pub(crate) logprobs: Option<usize>,
     pub(crate) lora_adapter: Option<String>,
+    /// Request-local step a seeded row samples at: the number of tokens the
+    /// request has already generated.
+    pub(crate) sample_step: u64,
 }
 
 impl DecodeStepItem {
+    /// Samples at step 0; the scheduler builds its items with the live count.
     pub fn new(
         request_id: RequestId,
         token_id: u32,
@@ -207,6 +214,7 @@ impl DecodeStepItem {
             params,
             logprobs,
             lora_adapter: None,
+            sample_step: 0,
         }
     }
 
@@ -251,7 +259,8 @@ fn build_batch_decode_request_results(
 ) -> Result<Vec<DecodeRequestResult>> {
     let params: Vec<&SamplingParams> = requests.iter().map(|req| &req.params).collect();
     lane.steps_buf.clear();
-    lane.steps_buf.resize(params.len(), 0);
+    lane.steps_buf
+        .extend(requests.iter().map(|req| req.sample_step));
     let tokens = pegainfer_sample::select_batch(
         lane.model.device_ctx(),
         &lane.bufs.logits,
@@ -298,7 +307,7 @@ fn execute_step_on_lane(
                 .map(|req| req.lora_adapter.as_deref())
                 .collect();
             // A prefix hit already has the matched blocks' draft K/V in the
-            // paged pool; seed the request mirror before deciding eligibility
+            // paged pool; adopt the matched pages before deciding eligibility
             // so a warm request drafts exactly like a cold one.
             lane.restore_dflash_prefix_captures(requests)?;
             // When a drafter is loaded, capture target hidden states for eligible
@@ -333,7 +342,8 @@ fn execute_step_on_lane(
             };
             if collect_result {
                 let params: Vec<&SamplingParams> = requests.iter().map(|r| &r.params).collect();
-                let tokens = lane.select_step_tokens(&logits, &params, *sample_seed)?;
+                let steps = std::iter::repeat_n(0, params.len());
+                let tokens = lane.select_step_tokens(&logits, &params, steps, *sample_seed)?;
                 if log::log_enabled!(target: COMMIT_TRACE_TARGET, log::Level::Trace) {
                     let rows: Vec<_> = requests
                         .iter()
@@ -429,7 +439,9 @@ fn execute_step_on_lane(
                     .map(|r| &r.params)
                     .chain(decode_requests.iter().map(|r| &r.params))
                     .collect();
-                let tokens = lane.select_step_tokens(&logits, &params, *sample_seed)?;
+                let steps = std::iter::repeat_n(0, prefill_requests.len())
+                    .chain(decode_requests.iter().map(|r| r.sample_step));
+                let tokens = lane.select_step_tokens(&logits, &params, steps, *sample_seed)?;
                 if log::log_enabled!(target: COMMIT_TRACE_TARGET, log::Level::Trace) {
                     let prefill = prefill_requests
                         .iter()
@@ -592,38 +604,6 @@ fn execute_step_on_lane(
             Ok(WorkerStepOutcome::SpeculativeDraft(result))
         }
     }
-}
-
-struct CublasThreadGuard;
-
-impl Drop for CublasThreadGuard {
-    fn drop(&mut self) {
-        unsafe {
-            pegainfer_core::ffi::cublas_destroy();
-        }
-    }
-}
-
-fn bind_model_thread(model: &Qwen3Model) -> Result<()> {
-    unsafe {
-        let err = pegainfer_core::ffi::cuda_set_device(model.device_ctx().device_ordinal as i32);
-        if err != 0 {
-            return Err(anyhow::anyhow!(
-                "Failed to set CUDA device {} on worker thread: cudaError={}",
-                model.device_ctx().device_ordinal,
-                err
-            ));
-        }
-    }
-    model
-        .device_ctx()
-        .ctx
-        .bind_to_thread()
-        .map_err(|e| anyhow::anyhow!("Failed to bind CUDA context to thread: {e}"))?;
-    unsafe {
-        pegainfer_core::ffi::cublas_init();
-    }
-    Ok(())
 }
 
 /// Prepare decode GEMM algos before capture, per the active numeric policy: under `Pin`, eagerly pin
@@ -1061,12 +1041,6 @@ pub struct Qwen3Executor {
     /// In-flight async prefill state. Populated by the SplitConcurrent step,
     /// consumed by `poll_async_prefill`.
     async_prefill: Option<cudarc::driver::CudaEvent>,
-    /// Bytes the KV budget set aside for request-owned draft state (the pool
-    /// shrink from `dflash_kv_bytes_per_token`). Zero without a drafter.
-    draft_state_budget_bytes: usize,
-    /// Per-token bytes one request's draft state owns; charged against
-    /// `draft_state_budget_bytes`.
-    draft_request_state_bytes_per_token: usize,
     /// Per target block: the SequenceHash whose draft K/V rows are in the paged
     /// draft pool. `None` means the block was never materialized.
     draft_kv_tags: Vec<Option<[u8; 16]>>,
@@ -1193,7 +1167,6 @@ impl Qwen3Executor {
         offload_opts: &Qwen3OffloadOptions,
         max_prefill_tokens: usize,
         dflash_kv_bytes_per_token: usize,
-        dflash_request_state_bytes_per_token: usize,
         memory_options: Qwen3MemoryOptions,
         hedge_scratch_pages: usize,
     ) -> Result<Self> {
@@ -1203,16 +1176,6 @@ impl Qwen3Executor {
             dflash_kv_bytes_per_token,
             memory_options,
         )?;
-        // The pool was shrunk by the draft's per-token term for every pool
-        // block; that is the memory set aside for request-owned draft state.
-        // Charge each request against this budget so shared prefixes (where the
-        // pool only bills one physical copy) cannot allocate more lane state
-        // than was reserved.
-        let draft_state_budget_bytes = crate::sizing::product(&[
-            budget.num_blocks,
-            budget.block_size,
-            dflash_kv_bytes_per_token,
-        ])?;
         let kv_mgr = KvCacheManager::new_with_scratch_pages(
             &model.device_ctx().stream,
             budget.num_layers,
@@ -1304,8 +1267,6 @@ impl Qwen3Executor {
             vllm_compat,
             overlap: None,
             async_prefill: None,
-            draft_state_budget_bytes,
-            draft_request_state_bytes_per_token: dflash_request_state_bytes_per_token,
             draft_kv_tags: vec![None; total_blocks],
             draft_state_requests: HashSet::new(),
             draft_kv_tag_cursor: HashMap::new(),
@@ -1437,17 +1398,14 @@ impl Qwen3Executor {
             let max_verify_batch = *BATCH_BUCKETS.last().unwrap();
             // The draft K/V lives in a paged pool addressed by the target's
             // block IDs; there is no separate side-cache budget.
-            let (
-                draft_kv_bytes_per_token,
-                draft_request_state_bytes_per_token,
-                hedge_scratch_pages,
-            ) = match draft {
+            let (draft_kv_bytes_per_token, hedge_scratch_pages) = match draft {
                 Some(DraftModel::DFlash(path)) => {
                     let reservation = crate::dflash::DFlashMemoryReservation::from_path(
                         path,
                         model.config().logits_rows,
                         max_verify_batch,
                         max_prefill_tokens,
+                        memory_options.page_size,
                     )?;
                     memory_options.kv_cache_memory_margin_bytes = crate::sizing::sum(&[
                         memory_options.kv_cache_memory_margin_bytes,
@@ -1476,11 +1434,7 @@ impl Qwen3Executor {
                         // hedge env must not reserve scratch it cannot use.
                         0
                     };
-                    (
-                        reservation.kv_bytes_per_token,
-                        reservation.request_state_bytes_per_token,
-                        pages,
-                    )
+                    (reservation.kv_bytes_per_token, pages)
                 }
                 Some(DraftModel::Eagle3(path)) => {
                     let reservation = crate::eagle3::Eagle3MemoryReservation::from_path(
@@ -1492,9 +1446,9 @@ impl Qwen3Executor {
                         memory_options.kv_cache_memory_margin_bytes,
                         reservation.fixed_bytes,
                     ])?;
-                    (reservation.kv_bytes_per_token, 0, 0)
+                    (reservation.kv_bytes_per_token, 0)
                 }
-                None => (0, 0, 0),
+                None => (0, 0),
             };
             if hedge_scratch_pages > 0 {
                 let page_bytes = model.kv_page_bytes(memory_options.page_size)?;
@@ -1508,7 +1462,6 @@ impl Qwen3Executor {
                 &offload_options,
                 max_prefill_tokens,
                 draft_kv_bytes_per_token,
-                draft_request_state_bytes_per_token,
                 memory_options,
                 hedge_scratch_pages,
             )?;
@@ -1648,32 +1601,7 @@ impl Qwen3Executor {
         // exactly once (a mid-serving re-run is the #481 capture window).
         // Uncompiled GQA groups reroute decode to the eager unified path and skip it.
         if enable_cuda_graph && metadata.config.decode_group_is_compiled() {
-            // NCCL has no device timeout, so a desynced sweep wedges forever;
-            // this watchdog aborts on the deadline. abort() not exit() — exit's
-            // cudart atexit teardown takes the same wedged driver lock — and it
-            // disarms only on the explicit success send (drop-on-error stays armed).
-            let (sweep_done_tx, sweep_done_rx) = channel::bounded::<()>(1);
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
-            thread::Builder::new()
-                .name("qwen3-tp-precapture-watchdog".into())
-                .spawn(move || {
-                    if sweep_done_rx.recv_deadline(deadline).is_ok() {
-                        return;
-                    }
-                    // A sender drop (error path) can wake us early; stay armed
-                    // to the deadline before deciding startup is wedged.
-                    std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
-                    eprintln!(
-                        "qwen3 TP decode graph pre-capture did not complete within 600s — NCCL wedge suspected, aborting"
-                    );
-                    log::error!(
-                        "qwen3 TP decode graph pre-capture did not complete within 600s — NCCL wedge suspected, aborting"
-                    );
-                    std::process::abort();
-                })
-                .map_err(|e| anyhow::anyhow!("failed to spawn pre-capture watchdog: {e}"))?;
-            let started = std::time::Instant::now();
-            let run_phase = |phase: PrecapturePhase| -> Result<()> {
+            precapture_sweep("Qwen3 TP", BATCH_BUCKETS.len(), |phase| {
                 let pending = std::iter::once(&primary)
                     .chain(workers.iter())
                     .map(|worker| worker.precapture(phase))
@@ -1702,19 +1630,7 @@ impl Qwen3Executor {
                     }
                 }
                 Ok(())
-            };
-            run_phase(PrecapturePhase::Warmup)?;
-            for bucket_idx in 0..BATCH_BUCKETS.len() {
-                run_phase(PrecapturePhase::Capture { bucket_idx })?;
-                run_phase(PrecapturePhase::Launch { bucket_idx })?;
-            }
-            run_phase(PrecapturePhase::Finalize)?;
-            let _ = sweep_done_tx.send(());
-            log::info!(
-                "TP decode graph pre-capture: {} buckets per rank captured in {:.2}s",
-                BATCH_BUCKETS.len(),
-                started.elapsed().as_secs_f64()
-            );
+            })?;
         }
 
         Ok(Self {
@@ -1737,8 +1653,6 @@ impl Qwen3Executor {
             vllm_compat: None,
             overlap: None,
             async_prefill: None,
-            draft_state_budget_bytes: 0,
-            draft_request_state_bytes_per_token: 0,
             draft_kv_tags: Vec::new(),
             draft_state_requests: HashSet::new(),
             draft_kv_tag_cursor: HashMap::new(),
@@ -1905,12 +1819,7 @@ impl Qwen3Executor {
         );
         let meta = match draft {
             DraftModel::DFlash(path) => {
-                let meta = self.primary.load_dflash(
-                    path.to_string(),
-                    self.prefix_cache_requested,
-                    self.draft_state_budget_bytes,
-                    self.draft_request_state_bytes_per_token,
-                )?;
+                let meta = self.primary.load_dflash(path.to_string())?;
                 log::info!(
                     "Qwen3 DFlash speculative decoding enabled: draft block size {}",
                     meta.block_size
@@ -2489,8 +2398,7 @@ fn profile_kv_budget_on_worker(
             model.device_ctx().device_ordinal
         ))
         .spawn(move || -> Result<(Qwen3Model, KvBudget)> {
-            bind_model_thread(&model)?;
-            let _guard = CublasThreadGuard;
+            let _guard = model.device_ctx().bind_thread()?;
             tune_decode_gemm_algos(&model, max_prefill_tokens, false)?;
             let budget = model.profiled_kv_budget(
                 max_prefill_tokens,
@@ -3597,8 +3505,7 @@ struct LocalQwen3Lane {
     /// in place; `None` for a compiled group (see `unified_attention_plan`).
     unified_plan: Option<ops::PrefillPagedPlan>,
     /// Request-local decode steps handed to `select_batch`, reused across
-    /// steps to keep the sampling hot path allocation-free. All zeros until
-    /// the scheduler wires generated counts through (sampling-parity 1b).
+    /// steps to keep the sampling hot path allocation-free.
     steps_buf: Vec<u64>,
     /// Prefill-chunk token cap; bounds the Pin self-check's unified-N envelope in `bind`.
     max_prefill_tokens: usize,
@@ -3790,13 +3697,7 @@ impl LocalQwen3Lane {
     /// Load the DFlash draft model into this lane (primary rank only). The draft
     /// model is built here on the worker thread because it reads the co-located
     /// target model's embeddings and head.
-    fn load_dflash(
-        &mut self,
-        draft_path: &str,
-        prefix_cache: bool,
-        draft_state_budget_bytes: usize,
-        draft_request_state_bytes_per_token: usize,
-    ) -> Result<DraftMeta> {
+    fn load_dflash(&mut self, draft_path: &str) -> Result<DraftMeta> {
         let model = DFlashDraftModel::from_safetensors_for_target(
             self.model.device_ctx(),
             draft_path,
@@ -3818,9 +3719,6 @@ impl LocalQwen3Lane {
             self.layout.page_size,
             self.total_blocks,
             self.max_prefill_tokens,
-            prefix_cache,
-            draft_state_budget_bytes,
-            draft_request_state_bytes_per_token,
         )?;
         meta.supports_prefix_cache = true;
         self.dflash = Some(lane);
@@ -3837,8 +3735,7 @@ impl LocalQwen3Lane {
     }
 
     fn bind(&self) -> Result<CublasThreadGuard> {
-        bind_model_thread(&self.model)?;
-        let guard = CublasThreadGuard;
+        let guard = self.model.device_ctx().bind_thread()?;
         tune_decode_gemm_algos(&self.model, self.max_prefill_tokens, true)?;
         Ok(guard)
     }
@@ -3855,7 +3752,9 @@ impl LocalQwen3Lane {
         // Sample prefill tokens
         let params: Vec<&SamplingParams> =
             state.prefill_requests.iter().map(|r| &r.params).collect();
-        let tokens = self.select_step_tokens(&state.prefill_logits, &params, state.sample_seed)?;
+        let steps = std::iter::repeat_n(0, params.len());
+        let tokens =
+            self.select_step_tokens(&state.prefill_logits, &params, steps, state.sample_seed)?;
 
         // Build prefill result
         let results = build_prefill_request_results(
@@ -3889,16 +3788,18 @@ impl LocalQwen3Lane {
     }
 
     /// Pick one token per logits column (batched argmax for greedy rows,
-    /// one batched sampler call for non-greedy rows).
+    /// one batched sampler call for non-greedy rows). `steps` yields each
+    /// column's request-local decode step.
     fn select_step_tokens(
         &mut self,
         logits: &HiddenStates,
         params: &[&SamplingParams],
+        steps: impl Iterator<Item = u64>,
         sample_seed: u64,
     ) -> Result<Vec<u32>> {
         self.ensure_sample_scratch_rows(params.len())?;
         self.steps_buf.clear();
-        self.steps_buf.resize(params.len(), 0);
+        self.steps_buf.extend(steps);
         pegainfer_sample::select_batch(
             self.model.device_ctx(),
             logits,
@@ -4068,6 +3969,7 @@ impl LocalQwen3Lane {
                         ids.clone(),
                         req.params,
                         req.stop_policy.clone(),
+                        req.first_step,
                     ));
                     views.push(KvView::new(pages, v.seq_len(), page_size));
                     hedge_spans.push((idx, replaced));
@@ -4092,7 +3994,9 @@ impl LocalQwen3Lane {
             .iter()
             .flat_map(|req| std::iter::repeat_n(&req.params, req.as_slice().len()))
             .collect();
-        let target_tokens = self.select_step_tokens(bufs.all_logits(), &params, sample_seed)?;
+        let steps = expanded.iter().flat_map(VerifyStepItem::sample_steps);
+        let target_tokens =
+            self.select_step_tokens(bufs.all_logits(), &params, steps, sample_seed)?;
         let mut all_results = build_verify_results(&expanded, &target_tokens)?;
         let trace = std::env::var_os("PEGAINFER_TEST_LOG").is_some();
         let raw_lengths: Vec<usize> = if trace {
@@ -4362,8 +4266,9 @@ impl LocalQwen3Lane {
                         .iter()
                         .flat_map(|req| std::iter::repeat_n(&req.params, req.as_slice().len()))
                         .collect();
+                    let steps = requests.iter().flat_map(VerifyStepItem::sample_steps);
                     let target_tokens =
-                        self.select_step_tokens(bufs.all_logits(), &params, sample_seed)?;
+                        self.select_step_tokens(bufs.all_logits(), &params, steps, sample_seed)?;
                     build_verify_results(requests, &target_tokens)?
                 };
             // Apply the request policy before recording target hidden states;
@@ -4565,13 +4470,6 @@ enum WorkerCommand {
     /// thread because it reads the co-located target model).
     LoadDflash {
         draft_path: String,
-        /// Allocate the paged draft K/V pool. False with `--no-prefix-cache`
-        /// (the request mirror is still materialized for the draft forward).
-        prefix_cache: bool,
-        /// Bytes reserved for request-owned draft state (see
-        /// `Qwen3Executor::draft_state_budget_bytes`).
-        draft_state_budget_bytes: usize,
-        draft_request_state_bytes_per_token: usize,
         resp: channel::Sender<Result<DraftMeta>>,
     },
     /// Load the EAGLE-3 draft model into the primary lane, for the same reason.
@@ -4596,26 +4494,6 @@ enum WorkerCommand {
         resp: channel::Sender<Result<CudaGraphDumpSummary>>,
     },
     Shutdown,
-}
-
-/// One controller-barriered phase of the TP decode-graph pre-capture sweep.
-///
-/// Capture and launch are separate phases because a captured collective's first
-/// launch blocks on its peers: overlapping that with a peer still in capture/
-/// instantiate/upload (which contend driver locks and allocate device memory)
-/// deadlocks the driver. So every rank finishes capturing a bucket before any
-/// rank launches it.
-#[derive(Clone, Copy, Debug)]
-enum PrecapturePhase {
-    /// One eager all-reduce per bucket message size, so the size-selected NCCL
-    /// algorithm connects before any `cuStreamBeginCapture` records it.
-    Warmup,
-    /// Record + instantiate + upload one bucket; no launch, no cross-rank dependency.
-    Capture { bucket_idx: usize },
-    /// Launch one bucket (pure enqueue after `Capture`) + sync; collectives pair across ranks.
-    Launch { bucket_idx: usize },
-    /// Verify every graph captured, mark the lane serve-ready.
-    Finalize,
 }
 
 enum WorkerStepOutcome {
@@ -4722,19 +4600,8 @@ impl RankWorker {
                                     let result = lane.resolve_inflight_prefill();
                                     let _ = resp.send(result);
                                 }
-                                WorkerCommand::LoadDflash {
-                                    draft_path,
-                                    prefix_cache,
-                                    draft_state_budget_bytes,
-                                    draft_request_state_bytes_per_token,
-                                    resp,
-                                } => {
-                                    let result = lane.load_dflash(
-                                        &draft_path,
-                                        prefix_cache,
-                                        draft_state_budget_bytes,
-                                        draft_request_state_bytes_per_token,
-                                    );
+                                WorkerCommand::LoadDflash { draft_path, resp } => {
+                                    let result = lane.load_dflash(&draft_path);
                                     let _ = resp.send(result);
                                 }
                                 WorkerCommand::LoadEagle3 { draft_path, resp } => {
@@ -4831,20 +4698,11 @@ impl RankWorker {
 
     /// Load the DFlash draft model into this worker's lane and return its
     /// metadata. Blocks until the worker finishes loading.
-    fn load_dflash(
-        &self,
-        draft_path: String,
-        prefix_cache: bool,
-        draft_state_budget_bytes: usize,
-        draft_request_state_bytes_per_token: usize,
-    ) -> Result<DraftMeta> {
+    fn load_dflash(&self, draft_path: String) -> Result<DraftMeta> {
         let (resp_tx, resp_rx) = channel::bounded(1);
         self.tx
             .send(WorkerCommand::LoadDflash {
                 draft_path,
-                prefix_cache,
-                draft_state_budget_bytes,
-                draft_request_state_bytes_per_token,
                 resp: resp_tx,
             })
             .map_err(|_| anyhow::anyhow!("worker channel closed on load_dflash"))?;

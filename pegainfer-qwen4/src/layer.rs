@@ -555,7 +555,7 @@ fn gdn_prefill(
         ctx,
         &qkv,
         &w.conv_weight,
-        &mut state.conv,
+        &mut state.conv.data,
         &mut qkv_conv,
         g.conv_kernel,
     );

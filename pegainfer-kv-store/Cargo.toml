@@ -25,6 +25,7 @@ pegainfer-frontend = { workspace = true }
 pegaflow-core = { git = "https://github.com/novitalabs/pegaflow.git", rev = "14112403bc1d0ed5b44717c0a93743fb0de66fee", default-features = false, features = [
   "rdma",
 ] }
+serde = { workspace = true }
 tokio = { workspace = true, features = ["sync", "time", "rt", "rt-multi-thread", "net"] }
 # net: wraps the P2P gRPC listener into the stream `serve_with_incoming` takes.
 tokio-stream = { workspace = true, features = ["net"] }

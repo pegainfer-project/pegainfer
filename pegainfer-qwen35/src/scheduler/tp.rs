@@ -31,7 +31,10 @@ pub(super) fn tp_prefill_items(chunk: &ScheduledChunk) -> Result<Vec<TpPrefillCh
         .collect())
 }
 
-pub(super) fn tp_decode_items(active: &[ActiveRequest35]) -> Result<Vec<TpDecodeStepItem>> {
+pub(super) fn tp_decode_items(
+    active: &[ActiveRequest35],
+    ledger: &RequestLedger,
+) -> Result<Vec<TpDecodeStepItem>> {
     active
         .iter()
         .enumerate()
@@ -52,6 +55,7 @@ pub(super) fn tp_decode_items(active: &[ActiveRequest35]) -> Result<Vec<TpDecode
                 req.last_token,
                 req.logprobs,
                 req.params,
+                ledger.completion_tokens(req.id) as u64,
                 *slot_idx,
             ))
         })

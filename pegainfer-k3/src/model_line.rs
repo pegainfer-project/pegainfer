@@ -12,6 +12,7 @@ use clap::Args as ClapArgs;
 use clap::FromArgMatches;
 use log::info;
 use log::warn;
+use pegainfer_core::weight_loader::RANK_FILL_THREADS;
 use pegainfer_frontend::engine::LaunchedEngine;
 use pegainfer_frontend::model_line::CliError;
 use pegainfer_frontend::model_line::LaunchContext;
@@ -34,7 +35,6 @@ use crate::scheduler::K3SchedulerConfig;
 use crate::scheduler::K3WhaleHub;
 use crate::scheduler::K3WhaleServing;
 use crate::scheduler::whale_hub::TcpWhaleHub;
-use crate::weights::K3_WEIGHT_FILL_THREADS;
 
 pub static MODEL_LINE: K3Line = K3Line;
 
@@ -429,7 +429,7 @@ fn whale_serving(
 fn warn_if_loader_cpu_starved(local_ranks: usize, weight_staging: bool) {
     let loader_threads = if weight_staging { local_ranks } else { 1 };
     let fill_threads = if weight_staging {
-        K3_WEIGHT_FILL_THREADS * loader_threads
+        RANK_FILL_THREADS * loader_threads
     } else {
         0
     };

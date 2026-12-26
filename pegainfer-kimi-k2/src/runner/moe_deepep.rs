@@ -74,16 +74,26 @@ pub(super) const DEEPEP_MARLIN_BLOCK: usize = 8;
 /// per-request prompt cap; decode dispatches only batch-many tokens.
 pub(super) const DEEPEP_MAX_DISPATCH_TOKENS: usize = 2048;
 
-/// Recv and expanded row capacities of one prefill dispatch. Every rank can
-/// send one dummy token plus this rank's prompt suffix, and every recv'd token
-/// expands to at most `TOPK` slots with one alignment tail per local expert.
-/// The bring-up VRAM reserve computes its transient peak from this same pair.
-pub(crate) fn deepep_prefill_expanded_capacity(ep_max_seq_len: usize) -> Result<(usize, usize)> {
+/// Fleet-wide aggregate token ceiling for one collective DeepEP prefill step:
+/// one full `DEEPEP_MAX_DISPATCH_TOKENS` prompt plus one dummy token on each
+/// of the remaining `KIMI_K2_EP_WORLD - 1` ranks. Bounding multi-rank prefill
+/// steps to this total keeps worst-case transient prefill VRAM identical to
+/// the single-rank bring-up reserve.
+pub(crate) const DEEPEP_PREFILL_MAX_RECV_TOKENS: usize =
+    DEEPEP_MAX_DISPATCH_TOKENS + (KIMI_K2_EP_WORLD - 1);
+
+/// Recv and expanded row capacities of one collective DeepEP prefill step.
+/// `ep_recv_tokens` is the sum of every DP rank's input length in the step
+/// (counting `1` per dummy padding rank), so no routing skew can deliver more
+/// than `ep_recv_tokens` tokens to a rank, and each recv'd token expands to at
+/// most `TOPK` slots with one alignment tail per local expert. The bring-up
+/// VRAM reserve computes its transient peak from this same pair.
+pub(crate) fn deepep_prefill_expanded_capacity(ep_recv_tokens: usize) -> Result<(usize, usize)> {
     ensure!(
-        ep_max_seq_len > 0 && ep_max_seq_len <= DEEPEP_MAX_DISPATCH_TOKENS,
-        "Kimi DeepEP prefill seq_len {ep_max_seq_len} out of 1..={DEEPEP_MAX_DISPATCH_TOKENS}"
+        ep_recv_tokens > 0 && ep_recv_tokens <= DEEPEP_PREFILL_MAX_RECV_TOKENS,
+        "Kimi DeepEP prefill recv tokens {ep_recv_tokens} out of 1..={DEEPEP_PREFILL_MAX_RECV_TOKENS}"
     );
-    let recv_capacity = ep_max_seq_len + (KIMI_K2_EP_WORLD - 1);
+    let recv_capacity = ep_recv_tokens;
     let expanded_capacity = (recv_capacity * KIMI_K2_TOPK
         + KIMI_K2_LOCAL_EXPERTS * (DEEPEP_MARLIN_BLOCK - 1))
         .next_multiple_of(DEEPEP_MARLIN_BLOCK);
@@ -177,10 +187,10 @@ impl KimiMoeDeepEpState {
     }
 }
 
-/// Per-prompt prefill buffers, bounded by the prompt suffix length: only the
-/// owning rank dispatches real tokens, the other DP ranks send one dummy
-/// token each, so this rank can receive at most
-/// `ep_max_seq_len + (KIMI_K2_EP_WORLD - 1)` tokens per layer.
+/// Per-step prefill buffers, bounded by the step's aggregate fleet token count
+/// (`ep_recv_tokens`): across all DP ranks, this rank can receive at most
+/// `ep_recv_tokens` tokens per layer, and combines back only its own `seq_len`
+/// rows.
 pub(crate) struct KimiMoeDeepEpPrefill {
     scratch: DeepEpDispatchScratch,
     recv_capacity: usize,
@@ -197,8 +207,12 @@ pub(crate) struct KimiMoeDeepEpPrefill {
 }
 
 impl KimiMoeDeepEpPrefill {
-    pub(crate) fn new(ctx: &DeviceContext, ep_max_seq_len: usize) -> Result<Self> {
-        let (recv_capacity, expanded_capacity) = deepep_prefill_expanded_capacity(ep_max_seq_len)?;
+    pub(crate) fn new(ctx: &DeviceContext, seq_len: usize, ep_recv_tokens: usize) -> Result<Self> {
+        let (recv_capacity, expanded_capacity) = deepep_prefill_expanded_capacity(ep_recv_tokens)?;
+        ensure!(
+            seq_len > 0 && seq_len <= DEEPEP_MAX_DISPATCH_TOKENS && seq_len <= recv_capacity,
+            "Kimi DeepEP prefill local seq_len {seq_len} out of 1..=min({DEEPEP_MAX_DISPATCH_TOKENS}, {recv_capacity})"
+        );
 
         let route_workspace = KimiMarlinRouteWorkspace::new_pre_expanded(
             ctx,
@@ -221,7 +235,7 @@ impl KimiMoeDeepEpPrefill {
             w13_out: GpuTensor::zeros(ctx, expanded_capacity)?,
             activated: GpuTensor::zeros(ctx, expanded_capacity)?,
             expert_output: GpuTensor::zeros(ctx, expanded_capacity)?,
-            combined: GpuTensor::zeros(ctx, ep_max_seq_len)?,
+            combined: GpuTensor::zeros(ctx, seq_len)?,
             route_workspace,
             marlin_workspace,
         })

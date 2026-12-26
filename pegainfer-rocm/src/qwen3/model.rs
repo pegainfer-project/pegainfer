@@ -6,6 +6,8 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 use half::bf16;
+use pegainfer_frontend::slot_scheduler::ModelOptions;
+use pegainfer_frontend::slot_scheduler::TokenInput;
 
 use super::config::Config;
 use crate::device::Buffer;
@@ -28,19 +30,6 @@ struct Layer {
     down: Weight,
     keys: Buffer<bf16>,
     values: Buffer<bf16>,
-}
-#[derive(Clone, Copy, Debug)]
-pub struct ModelOptions {
-    pub device: usize,
-    pub max_context: usize,
-    pub slots: usize,
-    pub chunk_size: usize,
-}
-#[derive(Clone, Copy, Debug)]
-pub struct TokenInput {
-    pub token: u32,
-    pub slot: usize,
-    pub position: usize,
 }
 struct Scratch {
     ids: Buffer<u32>,
@@ -94,11 +83,7 @@ impl Model {
         let raw: serde_json::Value =
             serde_json::from_slice(&std::fs::read(path.join("config.json"))?)?;
         super::config::probe_config_json(&raw)?;
-        ensure!(
-            raw.get("quantization_config")
-                .is_none_or(serde_json::Value::is_null),
-            "ROCm first release requires unquantized BF16 weights"
-        );
+        super::config::refuse_unsupported_variants(&raw)?;
         ensure!(
             !raw.get("attention_bias")
                 .and_then(serde_json::Value::as_bool)
@@ -116,11 +101,6 @@ impl Model {
                 || x.as_array()
                     .is_some_and(|a| a.iter().all(|v| v.as_str() == Some("full_attention")))),
             "only full_attention layers are supported"
-        );
-        ensure!(
-            raw.get("rope_scaling")
-                .is_none_or(serde_json::Value::is_null),
-            "scaled RoPE is not supported"
         );
         ensure!(
             raw.get("hidden_act")

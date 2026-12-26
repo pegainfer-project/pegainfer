@@ -15,6 +15,7 @@ use super::config::LocalGeometry;
 /// production Triton path below still requires value-head-expanded Q/K, while
 /// the FlashInfer candidate consumes native Hq/Hk tensors directly.
 pub(crate) struct GdnPrepareScratch35 {
+    max_seq_len: usize,
     /// Normalized native Q, bf16 token-major `[T,Hq,D]`.
     pub(crate) q: HiddenStates,
     /// Normalized native K, bf16 token-major `[T,Hk,D]`.
@@ -34,6 +35,7 @@ impl GdnPrepareScratch35 {
         let geometry = pegainfer_kernels::ops::Qwen35GdnGeometry::PRODUCTION;
 
         Ok(Self {
+            max_seq_len: seq_len,
             q: HiddenStates::zeros(ctx, geometry.h_q * geometry.head_dim, seq_len)?,
             k: HiddenStates::zeros(ctx, geometry.h_k * geometry.head_dim, seq_len)?,
             v: HiddenStates::zeros(ctx, geometry.h_v * geometry.head_dim, seq_len)?,
@@ -46,6 +48,18 @@ impl GdnPrepareScratch35 {
                 .alloc_zeros(seq_len * geometry.h_v)
                 .map_err(|e| anyhow::anyhow!("Alloc native GDN beta failed: {e}"))?,
         })
+    }
+
+    pub(crate) fn set_seq_len(&mut self, seq_len: usize) -> Result<()> {
+        anyhow::ensure!(
+            seq_len > 0 && seq_len <= self.max_seq_len,
+            "native GDN prepare seq_len {seq_len} out of range 1..={}",
+            self.max_seq_len
+        );
+        self.q.seq_len = seq_len;
+        self.k.seq_len = seq_len;
+        self.v.seq_len = seq_len;
+        Ok(())
     }
 }
 
@@ -71,6 +85,7 @@ pub(crate) fn gdr_chunkwise_scratch(
 /// 1. GDR chunkwise scratch (persists across all linear attention layers)
 /// 2. The pass-wide buffer set (`PrefillPassBuffers`): one buffer per role,
 ///    every one of them alive for the whole chunk across all layers
+/// 3. The reusable token-id upload buffer (`seq_len` `u32` elements)
 pub(crate) fn prefill_scratch_bytes(
     config: &Config35,
     geometry: LocalGeometry,
@@ -102,8 +117,10 @@ pub(crate) fn prefill_scratch_bytes(
         f32_elems * 4 + bf16_elems * 2
     };
 
-    // 2. Pass-wide buffers: the full-attention, linear-attention, MLP and
-    //    hidden-state roles are all allocated before the first layer and
-    //    released after the last, so they coexist for the whole chunk.
-    gdr_bytes + super::prefill::PrefillPassBuffers::estimate_bytes(config, geometry, seq)
+    // 2. Pass-wide buffers and reusable token-id upload buffer: the full-attention,
+    //    linear-attention, MLP, and hidden-state roles coexist for the workspace's
+    //    full capacity.
+    gdr_bytes
+        + super::prefill::PrefillPassBuffers::estimate_bytes(config, geometry, seq)
+        + seq * std::mem::size_of::<u32>()
 }

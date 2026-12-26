@@ -35,8 +35,8 @@ fn pairs<'a>(
     srcs.iter().zip(dsts.iter_mut()).collect()
 }
 
-/// Scatter every buffer into a permutation of the slots, then gather them back
-/// in the reverse order. `hidden` selects the 16-byte path when it is a
+/// Scatter every buffer into a permutation of the slots, then gather it back
+/// through the same permutation. `hidden` selects the 16-byte path when it is a
 /// multiple of eight and the element path otherwise.
 ///
 /// Compare the copied values exactly against the bf16 source rows.
@@ -99,36 +99,26 @@ fn roundtrip(
         }
     }
 
-    // Gather back through a reversed permutation so a kernel that copies row i
-    // to row i instead of through `locs` cannot pass.
-    let gather_locs_host: Vec<i32> = (0..rows).map(|j| locs_host[rows - 1 - j]).collect();
-    let gather_locs: CudaSlice<i32> = ctx
-        .stream
-        .clone_htod(&gather_locs_host)
-        .expect("gather locs H2D");
+    // One row more than the gather names, so a launch that walks past `rows`
+    // becomes visible in the tail.
     let mut mirrors: Vec<HiddenStates> = (0..buffers)
-        .map(|_| HiddenStates::zeros(ctx, hidden, rows).expect("mirror alloc"))
+        .map(|_| HiddenStates::zeros(ctx, hidden, rows + 1).expect("mirror alloc"))
         .collect();
-
-    draft_kv_gather_into(ctx, &mut pairs(&pools, &mut mirrors), &gather_locs, rows)
+    draft_kv_gather_into(ctx, &mut pairs(&pools, &mut mirrors), &locs, rows)
         .expect("gather launch");
 
     for (buffer, mirror) in mirrors.iter().enumerate() {
         let mirror_host = mirror.to_host(ctx).expect("mirror D2H");
-        for j in 0..rows {
-            let source_row = source_row_offset + rows - 1 - j;
-            for col in 0..hidden {
-                let expected = src_hosts[buffer][source_row * hidden + col].to_f32();
-                let got = mirror_host[j * hidden + col];
-                assert_eq!(
-                    got, expected,
-                    "gather hidden={hidden} rows={rows} buffers={buffers}: \
-                     buffer {buffer} row {j} col {col} (slot {}) got {got}, \
-                     expected {expected}",
-                    gather_locs_host[j]
-                );
-            }
-        }
+        let start = source_row_offset * hidden;
+        let mut expected: Vec<f32> = src_hosts[buffer][start..start + rows * hidden]
+            .iter()
+            .map(|value| value.to_f32())
+            .collect();
+        expected.resize((rows + 1) * hidden, 0.0);
+        assert_eq!(
+            mirror_host, expected,
+            "gather hidden={hidden} rows={rows} buffers={buffers}: buffer {buffer}"
+        );
     }
 }
 

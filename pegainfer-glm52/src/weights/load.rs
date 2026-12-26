@@ -14,6 +14,7 @@ use log::debug;
 use log::error;
 use log::info;
 use memmap2::Mmap;
+use pegainfer_core::weight_loader::ByteWeightStager;
 
 use super::Glm52ExpertRegionKind;
 use super::Glm52RankGpuContext;
@@ -21,7 +22,6 @@ use super::Glm52RankLoadBundle;
 use super::expected_tensor_contract;
 use super::expert_placement;
 use super::mmap_file;
-use super::staging::Glm52WeightStager;
 
 // One mmap per event keeps source lifetimes explicit without the large-tail
 // regression observed when many shard mappings stay live together.
@@ -29,13 +29,14 @@ const MMAP_EVENT_GROUP: usize = 1;
 const LIVE_MMAP_GROUPS: usize = 16;
 enum WeightUploader {
     Pageable,
-    Staged(Glm52WeightStager),
+    Staged(ByteWeightStager),
 }
 
 impl WeightUploader {
     fn new(ctx: &Glm52RankGpuContext, rank: usize, weight_staging: bool) -> Result<Self> {
         if weight_staging {
-            Ok(Self::Staged(Glm52WeightStager::new(ctx, rank)?))
+            let stager = ByteWeightStager::for_rank(&ctx.device_context()?, rank)?;
+            Ok(Self::Staged(stager))
         } else {
             Ok(Self::Pageable)
         }
@@ -71,7 +72,7 @@ impl WeightUploader {
                     .context("GLM5.2 pageable H2D copy")?;
                 Ok(1)
             }
-            Self::Staged(stager) => stager.upload(src, dst, dst_offset),
+            Self::Staged(stager) => stager.upload_at(src, dst, dst_offset),
         }
     }
 }

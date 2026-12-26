@@ -105,6 +105,7 @@ use dynamo_tokens::SaltHash;
 use dynamo_tokens::Token;
 
 use crate::KvbmSequenceHashProvider;
+use crate::blocks::BlockDuplicationPolicy;
 use crate::blocks::BlockMetadata;
 use crate::blocks::ImmutableBlock;
 use crate::manager::BlockManager;
@@ -184,14 +185,11 @@ impl<T: BlockMetadata> RequestSequence<T> {
     // Individual block operations
     // =====================================================================
 
-    /// Search for prefix cache hits and add matched blocks in one step.
+    /// Search for prefix cache hits and add up to `max_blocks` matched blocks
+    /// in one step.
     ///
-    /// This is the standard entry point for prefix matching on a fresh
-    /// sequence. Combines [`match_prefix`](Self::match_prefix) and
-    /// [`add_matched_blocks`](Self::add_matched_blocks).
-    ///
-    /// At most `max_blocks` matched blocks are added; the rest are dropped
-    /// (their `ImmutableBlock` handles return to the pools via RAII).
+    /// Queries at most `max_blocks` leading hashes so trailing blocks beyond
+    /// `max_blocks` are never transiently promoted from the inactive pool.
     /// Callers that drive a prefill protocol use this to keep at least one
     /// input token uncached so the final prefill chunk can emit a token.
     ///
@@ -204,25 +202,32 @@ impl<T: BlockMetadata> RequestSequence<T> {
         manager: &BlockManager<T>,
         max_blocks: usize,
     ) -> Result<usize, LogicalBlockAssignmentError<T>> {
+        self.match_and_add_prefix_with_inactive_budget(manager, max_blocks, usize::MAX)
+    }
+
+    /// Like [`match_and_add_prefix`](Self::match_and_add_prefix), but caps how
+    /// many **inactive** blocks may be promoted while preserving all zero-cost
+    /// active prefix hits.
+    pub fn match_and_add_prefix_with_inactive_budget(
+        &mut self,
+        manager: &BlockManager<T>,
+        max_blocks: usize,
+        max_inactive_promotions: usize,
+    ) -> Result<usize, LogicalBlockAssignmentError<T>> {
         assert!(
             self.assignments.is_empty(),
             "match_and_add_prefix called on sequence with existing assignments"
         );
-        let mut matched = self.match_prefix(manager);
-        matched.truncate(max_blocks);
+        if max_blocks == 0 {
+            return Ok(0);
+        }
+        let mut hashes = self.sequence.all_sequence_hashes();
+        hashes.truncate(max_blocks);
+        let matched = manager.match_blocks_with_inactive_budget(&hashes, max_inactive_promotions);
         if matched.is_empty() {
             return Ok(0);
         }
         self.add_matched_blocks(matched)
-    }
-
-    /// Search for prefix cache hits against the manager's pools.
-    ///
-    /// Returns matched [`ImmutableBlock`]s in sequence order. Pass the result
-    /// to [`add_matched_blocks`](Self::add_matched_blocks).
-    fn match_prefix(&self, manager: &BlockManager<T>) -> Vec<ImmutableBlock<T>> {
-        let hashes = self.sequence.all_sequence_hashes();
-        manager.match_blocks(&hashes)
     }
 
     /// Add prefix-matched immutable blocks as assigned.
@@ -285,8 +290,16 @@ impl<T: BlockMetadata> RequestSequence<T> {
     /// [`register_staged`](Self::register_staged) after the GPU has computed
     /// their KV data.
     pub fn stage_pending(&mut self) {
+        self.stage_pending_up_to(usize::MAX);
+    }
+
+    /// Stage unassigned blocks whose tokens are complete in the sequence, up to
+    /// `max_blocks` total assigned+staged blocks. Used by chunked prefill so a
+    /// partially-computed trailing block stays private until every token in it
+    /// has been computed.
+    pub fn stage_pending_up_to(&mut self, max_blocks: usize) {
         let start = self.assignments.assigned_count() + self.assignments.staged_count();
-        let completed = self.sequence.blocks().len();
+        let completed = self.sequence.blocks().len().min(max_blocks);
         if start < completed {
             let blocks_slice = &self.sequence.blocks()[start..completed];
             self.assignments
@@ -318,6 +331,31 @@ impl<T: BlockMetadata> RequestSequence<T> {
     pub fn complete_and_register_pending(&mut self, manager: &BlockManager<T>) {
         self.stage_pending();
         self.register_staged(manager);
+    }
+
+    /// Stage and register pending completed blocks up to `max_blocks` total
+    /// assigned blocks, keeping any block whose KV is only partially computed
+    /// unassigned and invisible to prefix matching.
+    pub fn complete_and_register_pending_up_to(
+        &mut self,
+        max_blocks: usize,
+        manager: &BlockManager<T>,
+    ) {
+        self.stage_pending_up_to(max_blocks);
+        self.register_staged(manager);
+    }
+
+    /// Stage and register pending completed blocks under an explicit
+    /// duplication policy. Used by padded handoff naming so a partial tail
+    /// block never replaces an already-cached complete primary sharing the
+    /// same hash.
+    pub(crate) fn complete_and_register_pending_with_policy(
+        &mut self,
+        manager: &BlockManager<T>,
+        policy: BlockDuplicationPolicy,
+    ) {
+        self.stage_pending();
+        self.assignments.register_with_policy(manager, Some(policy));
     }
 
     // =====================================================================

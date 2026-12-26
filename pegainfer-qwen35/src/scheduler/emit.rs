@@ -1,19 +1,23 @@
 //! Request-emission concerns: pruning closed requests and delivering
 //! admission rejections to callers.
 
+use std::borrow::Borrow;
+
 use super::*;
 
-pub(super) fn prune_closed_requests<B>(
+pub(super) fn prune_closed_requests<B, P>(
     backend: &mut B,
-    active: &mut Vec<ActiveRequest35>,
+    active_cohorts: &mut [Vec<ActiveRequest35>; 2],
     prefilling: &mut Vec<PrefillingRequest35>,
-    pending: &mut Vec<QueuedRequest>,
+    pending: &mut Vec<P>,
     ledger: &mut RequestLedger,
 ) -> Result<()>
 where
     B: DecodeDispatchBackend + PrefillPromoteBackend,
+    P: Borrow<QueuedRequest>,
 {
-    pending.retain(|req| {
+    pending.retain(|item| {
+        let req = item.borrow();
         if ledger.is_aborted(req.id) {
             ledger.retire(req.id);
             false
@@ -21,16 +25,18 @@ where
             true
         }
     });
-    for idx in (0..active.len()).rev() {
-        if ledger.is_aborted(active[idx].id) {
-            debug!(
-                "request pruned before scheduling: request_id={:?} phase=decode tokens_generated={}",
-                active[idx].client_label,
-                ledger.completion_tokens(active[idx].id)
-            );
-            let removed = backend.take_active_request(active, idx);
-            backend.drop_active_state(&removed.backend_state)?;
-            ledger.retire(removed.id);
+    for active in active_cohorts.iter_mut() {
+        for idx in (0..active.len()).rev() {
+            if ledger.is_aborted(active[idx].id) {
+                debug!(
+                    "request pruned before scheduling: request_id={:?} phase=decode tokens_generated={}",
+                    active[idx].client_label,
+                    ledger.completion_tokens(active[idx].id)
+                );
+                let removed = backend.take_active_request(active, idx);
+                backend.drop_active_state(removed.backend_state)?;
+                ledger.retire(removed.id);
+            }
         }
     }
     for idx in (0..prefilling.len()).rev() {
@@ -42,7 +48,7 @@ where
             );
             // Admission creates rank-local recurrent state, even on a cold miss.
             let expectation = DropExpectation::MustExist;
-            backend.drop_prefill_state(&removed.backend_state, expectation)?;
+            backend.drop_prefill_state(removed.backend_state, expectation)?;
             ledger.retire(removed.req.id);
         }
     }

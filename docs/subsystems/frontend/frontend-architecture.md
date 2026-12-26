@@ -1,8 +1,8 @@
 # Frontend architecture: pegainfer-frontend and the engine boundary
 
-**TL;DR:** `pegainfer-frontend` owns everything north of the model schedulers: the engine contract, the vLLM protocol stack, the `ModelLine` dispatch trait, and the HTTP liveness/admission boundary. The contract now has two generations living side by side: the **step contract** (`StepOutputs` wire + `RequestLedger` lifecycle + a contract-owned polling driver — Qwen3, Qwen3.5, Gemma 4 and `pegainfer-sim` are migrated) and the **legacy handle contract** (`EngineHandle` + `TokenEvent` per-request events — glm52/kimi-k2/deepseek-v2-lite still launch through it). The vLLM Rust dependency revision is recorded in `Cargo.toml` and `Cargo.lock`. **Next step: migrate glm52, then delete the legacy contract.**
+**TL;DR:** `pegainfer-frontend` owns everything north of the model schedulers: the engine contract, the vLLM protocol stack, the `ModelLine` dispatch trait, and the HTTP liveness/admission boundary. The contract now has two generations living side by side: the **step contract** (`StepOutputs` wire + `RequestLedger` lifecycle + a contract-owned polling driver — Qwen3, Qwen3.5, Gemma 4, K3, Kimi-K2, DeepSeek-V2-Lite and `pegainfer-sim` are migrated) and the **legacy handle contract** (`EngineHandle` + `TokenEvent` per-request events — glm52 still launches through it). The vLLM Rust dependency revision is recorded in `Cargo.toml` and `Cargo.lock`. **Next step: migrate glm52, then delete the legacy contract.**
 
-Last touched: 2026-11
+Last touched: 2026-12
 
 ## The boundary, in one sentence
 
@@ -39,7 +39,7 @@ Design decisions worth knowing before touching it:
 - **Polling driver, scheduler-owned park.** `spawn_scheduler` owns the serve loop: drain submissions, `Scheduler::step`, publish metrics, commit. An idle iteration ends in a `spin_loop` hint. Gemma 4 has one deliberate park inside this policy: while async prefill is the only remaining work, its scheduler drains the lane and joins it rather than hot-polling the completion (a drain failure is engine-fatal); when decode or queued work exists it keeps polling the lane without blocking. Qwen3.5 likewise polls its in-flight prefill while decode is active, but waits on the prefill event inside the step when no decoder remains.
 - **Abort is a flag, not channel teardown.** `SchedulerHandle::submit` returns a `RequestControl`; the frontend flips its boolean abort flag and the scheduler retires the request silently on its next touch (no terminal — the frontend already dropped its state for that id).
 - **Channels:** the submit channel is crossbeam (sync consumer on the scheduler thread), steps are tokio mpsc (async consumer in the bridge); load is a shared cell read via `SchedulerHandle::metrics()`. Metric changes without request updates send an empty step, so cancellation can reset HTTP gauges; unchanged polling iterations send nothing. Internal channels stay unbounded on purpose — capacity control is the scheduler's job, expressed as `Rejected`. The HTTP boundary separately caps live concurrency at 256 active and 256 waiting requests, so a slow or disconnected client cannot grow the internal queues without bound.
-- **Liveness is frontend-owned.** The polling driver marks `EngineHealth` ready, refreshes its heartbeat every iteration, and records the first fatal `step` error. A frontend watchdog turns a 30s heartbeat stall into `/health` 503 and a deliberate process exit; `/ready` is 200 only while the engine accepts work (legacy handle paths fall back to transport health). SIGINT/SIGTERM stop admission, mark draining, wait up to 22s for active requests, then let the vLLM 5s force stop finish the exit inside 30s; a 4s independent deadline after the server cancel guarantees a process exit even when the engine thread is wedged. `/pegainfer/metrics` exposes phase, heartbeat age, queue depth, active requests and admission rejections.
+- **Liveness is frontend-owned.** The polling driver marks `EngineHealth` ready, refreshes its heartbeat every iteration, and records the first fatal `step` error. A frontend watchdog turns a 30s heartbeat stall into `/health` 503 and a deliberate process exit; `/ready` is 200 only while the engine accepts work (legacy handle paths fall back to transport health). SIGINT/SIGTERM stop admission, mark draining, wait up to 22s for active requests, then let the vLLM 5s force stop finish the exit inside 30s; a 4s independent deadline after the server cancel guarantees a process exit even when the engine thread is wedged. `/pegainfer/metrics` exposes aggregate phase, heartbeat age, queue depth, active requests, admission rejections, and a per-replica `engines` array carrying each partition's phase, heartbeat age, failure, running/waiting counts, KV block occupancy/ratio, and prefix-cache counters when enabled.
 - **Control plane lives outside the contract.** `Scheduler` has no control method and the contract carries no control channel. A capability like LoRA is a private channel the model crate mints *before* `spawn_scheduler` — the scheduler closes over the receiver, the `LoraClient` sender surfaces as `Engine.lora: Option<LoraClient>`, and the `Option` *is* the capability (no `bool` flag, no registry until a second capability exists). The vocabulary (`LoraControl`, `LoraClient`) is still defined in the frontend crate because the frontend must speak it without holding model structs; only the wiring is the model's business.
 - **A scheduler that exits stops the server.** Once the driver returns or its thread unwinds, `SchedulerHandle::exited` resolves and the stepped bridge fails after forwarding what is already on the step stream. A failing stepped bridge gives its output sender up to a second to flush, ending with the `ENGINE_CORE_DEAD` sentinel, which makes the engine core client fail every request it still tracks, including ones no bridge has read. The server then shuts down so it can be restarted, and every other bridge aborts its requests and flushes its output before the scheduler threads are joined.
 
@@ -57,7 +57,7 @@ The contract's own invariants are tested in `ledger.rs`/`driver.rs` tests; the q
 
 ## The legacy handle contract (migration pending)
 
-`request.rs`/`event.rs`/`sink.rs`/`kv.rs`/`handle.rs` still carry the previous generation: `launch -> EngineHandle`, per-request `TokenSink` events (`Scheduled … Token* … terminal` by convention), send-failure-as-cancellation. glm52, kimi-k2 and deepseek-v2-lite launch through it (`LaunchedEngine::Handle`), and the vllm stack keeps both bridge paths (`bridge.rs` for handles, `bridge/stepped.rs` for step engines). KV-prefix resolution (`KvPrefix`, `submit_resolved`) currently exists only on the legacy path; both bridge paths enforce each line's declared `RequestFeatures` (`request_stop_ids`, `sampling`, `kv_transfer`, `logprobs`, `prompt_logprobs`) before submitting requests to the scheduler.
+`request.rs`/`event.rs`/`sink.rs`/`kv.rs`/`handle.rs` still carry the previous generation: `launch -> EngineHandle`, per-request `TokenSink` events (`Scheduled … Token* … terminal` by convention), send-failure-as-cancellation. glm52 launches through it (`LaunchedEngine::Handle`), and the vllm stack keeps both bridge paths (`bridge.rs` for handles, `bridge/stepped.rs` for step engines). KV-prefix resolution (`KvPrefix`, `submit_resolved`) currently exists only on the legacy path; both bridge paths enforce each line's declared `RequestFeatures` (`request_stop_ids`, `sampling`, `kv_transfer`, `logprobs`, `prompt_logprobs`) before submitting requests to the scheduler.
 
 ## Crate layout
 
@@ -114,34 +114,14 @@ All six lines are onboarded. Adding a model line = write `model_line.rs` in the 
 
 ## Next step
 
-Migrate glm52 onto the step contract (the multi-scheduler pilot; brings P/D and EP requirements), then kimi-k2/deepseek-v2-lite, then delete the legacy contract modules and `LaunchedEngine::Handle`.
+Migrate glm52 onto the step contract (the multi-scheduler pilot; brings P/D and EP requirements), then delete the legacy contract modules and `LaunchedEngine::Handle`.
 
 ## Upstream vLLM dependency pin
 
-All five direct vLLM Rust dependencies and their transitive workspace crates are
-pinned to `15ed1262e70873a65582d82f7973784a0f11e5a2` (upstream main observed on
-2026-09-23). Keeping one revision across these crates preserves the frontend's
-shared protocol and type contract.
+All five direct vLLM Rust dependencies and their transitive workspace crates are pinned to `15ed1262e70873a65582d82f7973784a0f11e5a2` (upstream main observed on 2026-09-23). Keeping one revision across these crates preserves the frontend's shared protocol and type contract.
 
-The `89dbb264..15ed1262` refresh spans 40 Rust-side commits. The ones that touch
-our boundary add fields to structs we build literally, so each bump surfaces as
-compile errors in `vllm/mod.rs` / `vllm/bridge.rs`. Every new knob is pinned to
-its upstream default so serving behavior stays unchanged: `revision: None`
-(local model paths only), empty `hf_overrides`, `ToolStrictLevel::Auto`,
-`enable_scale_out: false` (previously the default-off
-`VLLM_ENABLE_SCALE_OUT_ENDPOINTS`). `effective_attention_block_size` reports the
-KV block size when the engine exposes capacity. `ResolvedModelFiles::new` now
-takes a revision (`None` in Qwen test helpers). Picked up for free: the DeepSeek
-V3.2/V4/V4.1 `add_generation_prompt` and DSML `string=` fixes, Kimi K3 media
-placeholder alignment, and NaN-tolerant logprob decoding.
+The `89dbb264..15ed1262` refresh spans 40 Rust-side commits. The ones that touch our boundary add fields to structs we build literally, so each bump surfaces as compile errors in `vllm/mod.rs` / `vllm/bridge.rs`. Every new knob is pinned to its upstream default so serving behavior stays unchanged: `revision: None` (local model paths only), empty `hf_overrides`, `ToolStrictLevel::Auto`, `enable_scale_out: false` (previously the default-off `VLLM_ENABLE_SCALE_OUT_ENDPOINTS`). `effective_attention_block_size` reports the KV block size when the engine exposes capacity. `ResolvedModelFiles::new` now takes a revision (`None` in Qwen test helpers). Picked up for free: the DeepSeek V3.2/V4/V4.1 `add_generation_prompt` and DSML `string=` fixes, Kimi K3 media placeholder alignment, and NaN-tolerant logprob decoding.
 
-Auto parser selection matches concrete family names (`qwen3`, `qwen3.5`,
-`qwen2.5`, ...) against the model path, so there is no bare `qwen` fallback.
-`pegainfer-sim --test tool_call_roundtrip` is not in CI and had rotted on this.
-Run it by hand on every bump.
+Auto parser selection matches concrete family names (`qwen3`, `qwen3.5`, `qwen2.5`, ...) against the model path, so there is no bare `qwen` fallback. `pegainfer-sim --test tool_call_roundtrip` is not in CI and had rotted on this. Run it by hand on every bump.
 
-Validation: release frontend/simulator library tests (80 + 18), simulated HTTP
-E2E (22), tool-call round trip (3), formatting, locked Cargo metadata,
-frontend/simulator Clippy with warnings denied, and `cargo check --all-targets`
-for qwen3, qwen35 and deepseek-v2-lite. The simulated HTTP gate covers frontend
-integration, not GPU execution or model accuracy.
+Validation: release frontend/simulator library tests (80 + 18), simulated HTTP E2E (22), tool-call round trip (3), formatting, locked Cargo metadata, frontend/simulator Clippy with warnings denied, and `cargo check --all-targets` for qwen3, qwen35 and deepseek-v2-lite. The simulated HTTP gate covers frontend integration, not GPU execution or model accuracy.

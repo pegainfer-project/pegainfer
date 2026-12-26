@@ -12,7 +12,7 @@ shape convergence (span primitive, steady/whale step forms, kernel list)
 remains in `mix-engine-design.md`. Multi-node EP and spec decode are landed;
 everything below is ordered by what gates the real 896-expert model.
 
-Last touched: 2026-08
+Last touched: 2026-12
 
 ## Where bring-up stands (2026-08-18)
 
@@ -94,7 +94,8 @@ and CUDA-graph capture.
   single-tray EP4. topk = 16 is unchanged by the pruning, so per-token
   routed FLOPs match the real model; this is the honest perf proxy until
   EP16 exists.
-- **Real sampling** — `SamplingParams` is still ignored (argmax only).
+- **Real sampling** — every lane is argmax only, so admission refuses a
+  request that would sample. Clients must send `temperature: 0` or `top_k: 1`.
 - CUDA graphs over the EP4 fused path / launch-ahead — **evaluate before
   building**: the EP4 decode profile (`benchmarks/k3-ep4-decode-profile.md`)
   found the step is *not* launch-bound, so measure what capture would

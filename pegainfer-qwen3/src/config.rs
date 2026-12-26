@@ -300,10 +300,50 @@ fn default_max_position_embeddings() -> usize {
     40960
 }
 
+/// Checkpoint variants this line has no kernels for; `Config` does not read these keys.
+#[derive(Deserialize)]
+struct Variants {
+    rope_scaling: Option<RopeVariant>,
+    rope_parameters: Option<RopeVariant>,
+    quantization_config: Option<Value>,
+}
+
+/// Older configs name the variant `type`, and some carry both keys.
+#[derive(Deserialize)]
+struct RopeVariant {
+    rope_type: Option<String>,
+    #[serde(rename = "type")]
+    legacy_type: Option<String>,
+}
+
+fn refuse_unsupported_variants(content: &str) -> Result<()> {
+    let variants: Variants = serde_json::from_str(content)?;
+    for (key, rope) in [
+        ("rope_scaling", variants.rope_scaling),
+        ("rope_parameters", variants.rope_parameters),
+    ] {
+        let kind = rope.and_then(|rope| rope.rope_type.or(rope.legacy_type));
+        let kind = kind.as_deref().unwrap_or("default");
+        ensure!(
+            kind == "default",
+            "Qwen3 {key}.rope_type {kind} is not supported: only default RoPE is implemented"
+        );
+    }
+    if let Some(quant) = variants.quantization_config {
+        let method = quant.get("quant_method").and_then(Value::as_str);
+        bail!(
+            "Qwen3 quantized checkpoints are not supported (quant_method {})",
+            method.unwrap_or("unknown")
+        );
+    }
+    Ok(())
+}
+
 impl Config {
     pub(crate) fn from_file(model_path: &str) -> Result<Self> {
         let config_path = format!("{}/config.json", model_path);
         let content = fs::read_to_string(&config_path)?;
+        refuse_unsupported_variants(&content)?;
         let mut config: Config = serde_json::from_str(&content)?;
         config.decodable_vocab = config.vocab_size;
         config.logits_rows = config.vocab_size;
@@ -752,6 +792,25 @@ impl DFlashConfig {
             "DFlash block_size must be >= 2, got {}",
             self.block_size
         );
+        // A sliding-window drafter trims the paged attention's KV start to
+        // `anchor - W`; FlashInfer derives that start per Q tile, so the draft
+        // is exact only while one request fits one tile.
+        if self.sliding_window.is_some() {
+            anyhow::ensure!(
+                self.num_key_value_heads > 0
+                    && self
+                        .num_attention_heads
+                        .is_multiple_of(self.num_key_value_heads),
+                "sliding-window draft needs a whole GQA group size ({} Q / {} KV heads)",
+                self.num_attention_heads,
+                self.num_key_value_heads
+            );
+            let packed = self.block_size * (self.num_attention_heads / self.num_key_value_heads);
+            anyhow::ensure!(
+                packed <= 128,
+                "sliding-window draft packs {packed} Q rows per request, above the largest Q tile"
+            );
+        }
         anyhow::ensure!(
             self.mask_token_id < target.vocab_size as u32,
             "DFlash mask_token_id {} is outside target vocab_size {}",
@@ -913,6 +972,27 @@ pub(crate) fn probe_config_json(json: &Value) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn refuses_scaled_rope_and_quantized_checkpoints() {
+        for json in [
+            r#"{"rope_scaling": null, "quantization_config": null}"#,
+            r#"{"rope_parameters": {"rope_type": "default", "rope_theta": 1000000}}"#,
+        ] {
+            refuse_unsupported_variants(json).unwrap_or_else(|e| panic!("{json}: {e}"));
+        }
+        for json in [
+            r#"{"rope_scaling": {"rope_type": "yarn", "factor": 4.0}}"#,
+            r#"{"rope_scaling": {"type": "yarn", "factor": 4.0}}"#,
+            r#"{"rope_parameters": {"rope_type": "yarn", "rope_theta": 1000000}}"#,
+            r#"{"quantization_config": {"quant_method": "fp8"}}"#,
+        ] {
+            assert!(
+                refuse_unsupported_variants(json).is_err(),
+                "{json} must be refused"
+            );
+        }
+    }
 
     #[test]
     fn dflash_selector_fields_parse_from_flat_and_nested_configs() -> Result<()> {

@@ -5,11 +5,10 @@
 
 namespace {
 
-// The drafter's dense K/V mirrors and the paged pool are `2 * layers` tensors
-// with the same row count, so one launch copies every buffer a call names. The
-// restore gathers all of them at once; materialize scatters each layer's K and
-// V together after projecting them into the dense mirror. The pair table
-// travels in the launch parameters, so no device-side staging is needed.
+// Materialize projects K and V into staging rows and scatters them into the
+// paged draft pool; a layer's K/V pair travels together in one launch, and the
+// pair table fits in the launch parameters so no device-side staging is needed.
+// A prefix hit gathers the rows back into a drafter's dense K/V.
 constexpr int kDraftKvMaxPairs = 32;
 
 struct DraftKvPair {
@@ -41,8 +40,8 @@ __global__ void draft_kv_rows_kernel(
   const int64_t row_off = static_cast<int64_t>(row) * hidden;
   const int64_t slot_off = static_cast<int64_t>(locs[row]) * hidden;
   const DraftKvPair pair = table.pairs[pair_index];
-  const __nv_bfloat16* src_row = Gather ? pair.src + slot_off : pair.src + row_off;
-  __nv_bfloat16* dst_row = Gather ? pair.dst + row_off : pair.dst + slot_off;
+  const __nv_bfloat16* src_row = pair.src + (Gather ? slot_off : row_off);
+  __nv_bfloat16* dst_row = pair.dst + (Gather ? row_off : slot_off);
 
   const int chunks = hidden / VEC;
   if constexpr (VEC == 8) {

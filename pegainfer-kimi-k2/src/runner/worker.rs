@@ -87,7 +87,11 @@ use crate::weights::load_rank_sliced_weights_to_gpu;
 
 const KIMI_MARLIN_MAX_BLOCK_SIZE: usize = 64;
 const KIMI_DECODE_MAX_BATCH: usize = 64;
-const KIMI_DECODE_BATCH_BUCKETS: [usize; 7] = [1, 2, 4, 8, 16, 32, KIMI_DECODE_MAX_BATCH];
+/// Exact buckets for `1..=8` (the full TP1/DP8 per-rank range, so every DP8
+/// occupancy replays a CUDA graph with zero dummy MoE tokens), then power-of-two
+/// buckets above 8 for TP8/DP1.
+const KIMI_DECODE_BATCH_BUCKETS: [usize; 11] =
+    [1, 2, 3, 4, 5, 6, 7, 8, 16, 32, KIMI_DECODE_MAX_BATCH];
 /// Split-KV decode geometry: a bucket keeps `KIMI_DECODE_KV_TILE_ROWS` CTA
 /// rows, so one request gets `rows / batch_size` tiles, and no tile reads fewer
 /// than `KIMI_DECODE_MIN_KV_TILE_TOKENS` tokens.
@@ -190,6 +194,9 @@ pub(super) struct KimiRankWeightLoadReport {
 pub(crate) struct KimiRowOptions {
     pub(crate) logprobs: Option<usize>,
     pub(crate) sampling: pegainfer_frontend::sampler::SamplingParams,
+    /// Tokens the request has already generated: the position a seeded row
+    /// draws at in its own random stream.
+    pub(crate) step: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -208,7 +215,7 @@ pub(super) struct KimiOneTokenForwardReport {
     pub moe_layers_executed: usize,
     /// Exact log-softmax of the picked token plus the top-K, computed on the
     /// host from the full-vocab logits row. `Some` only when the request
-    /// asked for logprobs (`GenerateRequest::logprobs` is `Some`); the serving
+    /// asked for logprobs (`Request::logprobs` is `Some`); the serving
     /// path never pays for it.
     pub logprob: Option<TokenLogprob>,
 }
@@ -232,9 +239,9 @@ enum KimiRankCommand {
         decode_batch_size: usize,
         input_ids: Vec<u32>,
         cached_tokens: usize,
-        ep_max_seq_len: usize,
+        ep_recv_tokens: usize,
         kv_pages: KimiKvStepPages,
-        row: KimiRowOptions,
+        row: Option<KimiRowOptions>,
         seed: u64,
         resp: Sender<Result<KimiOneTokenForwardReport>>,
     },
@@ -409,9 +416,9 @@ impl KimiRankWorker {
         slot: usize,
         decode_batch_size: usize,
         cached_tokens: usize,
-        ep_max_seq_len: usize,
+        ep_recv_tokens: usize,
         kv_pages: KimiKvStepPages,
-        row: KimiRowOptions,
+        row: Option<KimiRowOptions>,
         seed: u64,
     ) -> Result<Receiver<Result<KimiOneTokenForwardReport>>> {
         let (resp_tx, resp_rx) = bounded(1);
@@ -421,7 +428,7 @@ impl KimiRankWorker {
                 decode_batch_size,
                 input_ids,
                 cached_tokens,
-                ep_max_seq_len,
+                ep_recv_tokens,
                 kv_pages,
                 row,
                 seed,
@@ -814,7 +821,7 @@ fn rank_worker_loop(rx: Receiver<KimiRankCommand>, mut state: KimiRankThreadStat
                 decode_batch_size,
                 input_ids,
                 cached_tokens,
-                ep_max_seq_len,
+                ep_recv_tokens,
                 kv_pages,
                 row,
                 seed,
@@ -825,7 +832,7 @@ fn rank_worker_loop(rx: Receiver<KimiRankCommand>, mut state: KimiRankThreadStat
                     decode_batch_size,
                     &input_ids,
                     cached_tokens,
-                    ep_max_seq_len,
+                    ep_recv_tokens,
                     &kv_pages,
                     row,
                     seed,
@@ -937,16 +944,20 @@ mod tests {
     use super::decode_batch_bucket;
 
     #[test]
-    fn decode_batch_bucket_rounds_up_to_power_of_two_buckets() {
+    fn decode_batch_bucket_matches_exact_small_and_power_of_two_large_buckets() {
         let cases = [
             (1, (0, 1)),
             (2, (1, 2)),
-            (3, (2, 4)),
-            (4, (2, 4)),
-            (5, (3, 8)),
-            (17, (5, 32)),
-            (33, (6, 64)),
-            (64, (6, 64)),
+            (3, (2, 3)),
+            (4, (3, 4)),
+            (5, (4, 5)),
+            (6, (5, 6)),
+            (7, (6, 7)),
+            (8, (7, 8)),
+            (9, (8, 16)),
+            (17, (9, 32)),
+            (33, (10, 64)),
+            (64, (10, 64)),
         ];
         for (requested, expected) in cases {
             assert_eq!(decode_batch_bucket(requested).unwrap(), expected);
@@ -1014,10 +1025,50 @@ mod tests {
     }
 
     #[test]
-    fn decode_kv_tiles_keeps_every_bucket_at_64_rows() {
-        // The tile count only trades rows for tiles; the row capacity a bucket
-        // launches stays 64, so CUDA graph shapes do not depend on the batch.
-        for (batch, tiles) in [(1, 64), (2, 32), (4, 16), (8, 8), (16, 4), (32, 2), (64, 1)] {
+    fn decode_page_table_capacity_covers_shared_long_prefixes() {
+        // Three active rows sharing 447 prefix pages plus unique suffix pages
+        // produce 1349 CSR entries, exceeding a 1239-page physical pool while
+        // fitting comfortably inside the per-row worst-case CSR capacity.
+        let batch_size = 3;
+        let capacity =
+            super::cache::decode_page_table_capacity(batch_size, super::KIMI_KV_PAGE_SIZE).unwrap();
+        let shared: Vec<i32> = (1..=447).collect();
+        let mut row0 = shared.clone();
+        row0.extend([448, 449, 450]);
+        let mut row1 = shared.clone();
+        row1.extend([451, 452, 453]);
+        let mut row2 = shared;
+        row2.extend([454, 455]);
+        let kv_pages = KimiKvStepPages::new(vec![row0, row1, row2], 0);
+        let (page_indices, _, _) = build_page_table(
+            batch_size,
+            super::KIMI_KV_PAGE_SIZE,
+            &kv_pages,
+            |row| row,
+            &[450 * 16, 450 * 16, 449 * 16],
+        )
+        .unwrap();
+        assert_eq!(page_indices.len(), 1349);
+        assert!(page_indices.len() <= capacity);
+        assert_eq!(capacity, batch_size * 512);
+    }
+
+    #[test]
+    fn decode_kv_tiles_bounds_every_bucket_within_64_rows() {
+        // Each bucket trades rows for tiles while keeping `batch * tiles <= 64`.
+        for (batch, tiles) in [
+            (1, 64),
+            (2, 32),
+            (3, 21),
+            (4, 16),
+            (5, 12),
+            (6, 10),
+            (7, 9),
+            (8, 8),
+            (16, 4),
+            (32, 2),
+            (64, 1),
+        ] {
             assert_eq!(decode_kv_tiles(batch), tiles, "bucket {batch}");
         }
     }

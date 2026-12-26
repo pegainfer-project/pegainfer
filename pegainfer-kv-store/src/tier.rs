@@ -2,15 +2,17 @@
 //! below it, expressed as a dyn-compatible trait, plus the sole backend
 //! behind the seam — the pegaflow one ([`crate::PegaflowHost`]).
 //!
-//! Types cross the seam concretely (`QueryLeaseId`, `KvBlockGuard`): with
-//! one crate-private implementation, type erasure would be defending against
-//! an alternative backend that does not exist. The seam's value is
+//! Types cross the seam concretely (`QueryLeaseId`), while save pins cross
+//! type-erased (`Box<dyn Any + Send>`) so [`crate::KvStore`]
+//! (`Vec<KvBlockGuard>`) and [`crate::BoundedStore`] (`SlotGuard`) share one
+//! [`PegaflowTier`] without duplicating engine bridging. The seam's value is
 //! organizational — orchestration above (`store.rs`), engine bridging
 //! below — and one engine protocol deliberately passes through:
 //! [`TierQuery::Loading`], "a deeper tier is fetching; ask again later". The
 //! store owns that re-query loop for now; having the engine signal readiness
 //! instead of being polled is on the table (design doc, open questions).
 
+use std::any::Any;
 use std::future::Future;
 use std::pin::Pin;
 
@@ -65,16 +67,15 @@ pub(crate) trait HostTier: Send + Sync {
     /// instead of waiting out the lease TTL.
     fn release(&self, hit: LeasedBlocks);
 
-    /// Submit an async GPU→host save of sealed blocks. The returned future
-    /// observes an already-submitted operation (same contract as the
-    /// siblings); the source blocks' `guards` are dropped only once the D2H
-    /// lands (the reuse contract — before that the blocks must not be
-    /// overwritten).
+    /// Submit an async GPU→host save of sealed blocks or bounded slots. The
+    /// returned future observes an already-submitted operation (same contract
+    /// as the siblings); `guards` is dropped only once the D2H lands (the reuse
+    /// contract — before that the source device memory must not be overwritten).
     fn save(
         &self,
         block_ids: Vec<i32>,
         block_hashes: Vec<Vec<u8>>,
-        guards: Vec<KvBlockGuard>,
+        guards: Box<dyn Any + Send>,
     ) -> TierFuture<anyhow::Result<()>>;
 
     /// Write-pipeline visibility barrier: once the returned future resolves,
@@ -102,7 +103,6 @@ use tokio::task::JoinHandle;
 use crate::builder::ArenaSpec;
 use crate::builder::OffloadRankSpec;
 use crate::host::PegaflowHost;
-use crate::pool::KvBlockGuard;
 
 /// Single-executor topology: each store rank registers its arenas as its own
 /// pegaflow instance (a model executor that shards one GPU's KV registers one
@@ -115,8 +115,8 @@ const TP_SIZE: usize = 1;
 
 /// The concrete pegaflow-backed [`HostTier`]: one pegaflow *instance* (the
 /// registration of [`OffloadRankSpec`]'s arenas) over a shared
-/// [`PegaflowHost`]. Constructed by
-/// [`crate::KvStoreBuilder::rank_with_offload`].
+/// [`PegaflowHost`]. Constructed by [`crate::KvStoreBuilder::rank_with_offload`]
+/// or [`crate::BoundedStoreBuilder::rank_with_offload`].
 pub(crate) struct PegaflowTier {
     host: Arc<PegaflowHost>,
     instance_id: String,
@@ -443,7 +443,7 @@ impl HostTier for PegaflowTier {
         &self,
         block_ids: Vec<i32>,
         block_hashes: Vec<Vec<u8>>,
-        guards: Vec<KvBlockGuard>,
+        guards: Box<dyn Any + Send>,
     ) -> TierFuture<anyhow::Result<()>> {
         debug_assert_eq!(block_ids.len(), block_hashes.len());
         if block_ids.is_empty() {
@@ -470,6 +470,12 @@ impl HostTier for PegaflowTier {
             let result = engine
                 .batch_save_kv_blocks_from_ipc(&instance_id, TP_RANK, PP_RANK, device_id, saves)
                 .await;
+            // Source-block pins release only now the D2H has landed (the
+            // REUSE contract — before this point the blocks must not be
+            // overwritten by a new request). Drop before notifying observers
+            // so callers waking from `save.await` / `wait()` observe the
+            // freed blocks/slot immediately.
+            drop(guards);
             // A dropped observer is the fire-and-forget path: the failure is
             // ours to log, nobody else will see it.
             if let Err(unobserved) = tx.send(result)
@@ -477,10 +483,6 @@ impl HostTier for PegaflowTier {
             {
                 log::warn!("pegaflow save failed (best-effort): {e}");
             }
-            // Source-block pins release only now the D2H has landed (the
-            // REUSE contract — before this point the blocks must not be
-            // overwritten by a new request).
-            drop(guards);
         });
         let mut pending = self.pending_saves.lock().expect("pending_saves poisoned");
         pending.retain(|h| !h.is_finished());

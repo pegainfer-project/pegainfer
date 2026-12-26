@@ -3556,6 +3556,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "pegainfer-ascend"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "half",
+ "log",
+ "memmap2",
+ "pegainfer-frontend",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "pegainfer-bench"
 version = "0.1.0"
 dependencies = [
@@ -3622,7 +3638,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "tempfile",
- "tokio",
  "vllm-text",
 ]
 
@@ -3700,7 +3715,6 @@ dependencies = [
  "pegainfer-kernels",
  "pegainfer-kv-store",
  "pegainfer-sample",
- "rayon",
  "safetensors",
  "serde",
  "serde_json",
@@ -3721,7 +3735,6 @@ dependencies = [
  "pegainfer-core",
  "pegainfer-frontend",
  "pegainfer-kernels",
- "rayon",
  "safetensors",
  "serde_json",
 ]
@@ -3779,6 +3792,7 @@ dependencies = [
  "half",
  "kvbm-logical",
  "pegainfer-kernels",
+ "serde",
 ]
 
 [[package]]
@@ -3807,6 +3821,7 @@ dependencies = [
  "log",
  "pegaflow-core",
  "pegainfer-frontend",
+ "serde",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -3860,6 +3875,7 @@ dependencies = [
  "pegainfer-frontend",
  "pegainfer-kernels",
  "pegainfer-kv-cache",
+ "pegainfer-kv-store",
  "pegainfer-sample",
  "rand 0.10.1",
  "reqwest 0.12.28",
@@ -3908,7 +3924,6 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
- "tokio",
 ]
 
 [[package]]
@@ -3929,7 +3944,9 @@ version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
+ "libc",
  "log",
+ "pegainfer-ascend",
  "pegainfer-deepseek-v2-lite",
  "pegainfer-frontend",
  "pegainfer-gemma4",

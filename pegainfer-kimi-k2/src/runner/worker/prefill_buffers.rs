@@ -183,7 +183,7 @@ impl KimiPrefillMoeBuffers {
         ctx: &DeviceContext,
         aux_ctx: &DeviceContext,
         seq_len: usize,
-        ep_max_seq_len: usize,
+        ep_recv_tokens: usize,
         moe: &KimiMoeForwardCache,
     ) -> Result<&'a mut KimiPrefillDeepEpMoeBuffers> {
         if slot.is_none() {
@@ -191,7 +191,7 @@ impl KimiPrefillMoeBuffers {
                 ctx,
                 aux_ctx,
                 seq_len,
-                ep_max_seq_len,
+                ep_recv_tokens,
                 moe,
             )?)));
         }
@@ -270,7 +270,7 @@ impl KimiPrefillDeepEpMoeBuffers {
         ctx: &DeviceContext,
         aux_ctx: &DeviceContext,
         seq_len: usize,
-        ep_max_seq_len: usize,
+        ep_recv_tokens: usize,
         moe: &KimiMoeForwardCache,
     ) -> Result<Self> {
         Ok(Self {
@@ -283,7 +283,7 @@ impl KimiPrefillDeepEpMoeBuffers {
                 .alloc_zeros(seq_len * KIMI_K2_ROUTED_EXPERTS)?,
             router_topk_weight: aux_ctx.stream.alloc_zeros(seq_len * KIMI_K2_TOPK)?,
             router_topk_idx: aux_ctx.stream.alloc_zeros(seq_len * KIMI_K2_TOPK)?,
-            deepep: KimiMoeDeepEpPrefill::new(ctx, ep_max_seq_len)?,
+            deepep: KimiMoeDeepEpPrefill::new(ctx, seq_len, ep_recv_tokens)?,
         })
     }
 }

@@ -64,7 +64,8 @@ impl LocalQwen3Lane {
         let mut results = if sampled.len() < requests.len() {
             let greedy = SamplingParams::default();
             let params = vec![&greedy; offset];
-            let tokens = self.select_step_tokens(logits, &params, 0)?;
+            let steps = std::iter::repeat_n(0, offset);
+            let tokens = self.select_step_tokens(logits, &params, steps, 0)?;
             build_verify_results(requests, &tokens)?
         } else {
             requests

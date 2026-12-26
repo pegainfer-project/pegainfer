@@ -388,19 +388,29 @@ fn probe_request(
 /// Wrap a router so every chat request carries its generation prompt's token
 /// count and its earlier turns' boundaries into `vllm_xargs`; a server whose
 /// backends did not load serves the router as is.
-pub(crate) fn mark_history(router: Router, boundary: Option<Arc<Boundary>>) -> Router {
+pub(crate) fn mark_history(
+    router: Router,
+    boundary: Option<Arc<Boundary>>,
+    prefill_thinking: bool,
+) -> Router {
     match boundary {
-        Some(boundary) => router.layer(middleware::from_fn_with_state(boundary, mark_request)),
+        Some(boundary) => router.layer(middleware::from_fn_with_state(
+            (boundary, prefill_thinking),
+            mark_request,
+        )),
         None => router,
     }
 }
 
 async fn mark_request(
-    State(boundary): State<Arc<Boundary>>,
+    State((boundary, prefill_thinking)): State<(Arc<Boundary>, bool)>,
     request: Request,
     next: Next,
 ) -> Response {
-    if request.method() != Method::POST || request.uri().path() != CHAT_COMPLETIONS_PATH {
+    let path = request.uri().path();
+    let chat = path == CHAT_COMPLETIONS_PATH;
+    let tokenize = prefill_thinking && path == "/tokenize";
+    if request.method() != Method::POST || !(chat || tokenize) {
         return next.run(request).await;
     }
 
@@ -412,14 +422,13 @@ async fn mark_request(
 
     // Rendering and tokenizing up to MARKS prefixes of a long conversation
     // takes seconds at 1M tokens: off the async workers.
-    let (bytes, tokens) = tokio::task::spawn_blocking(move || {
-        let tokens = mark_generation_prompt(&mut bytes, &boundary);
-        (bytes, tokens)
+    let (bytes, changed) = tokio::task::spawn_blocking(move || {
+        let changed = shape_request(&mut bytes, chat.then_some(&boundary), prefill_thinking);
+        (bytes, changed)
     })
     .await
     .expect("the history measure does not panic");
-    if let Some(tokens) = tokens {
-        debug!("generation prompt is {tokens} tokens");
+    if changed {
         parts
             .headers
             .insert(CONTENT_LENGTH, HeaderValue::from(bytes.len() as u64));
@@ -429,14 +438,28 @@ async fn mark_request(
         .await
 }
 
+fn shape_request(body: &mut Bytes, boundary: Option<&Boundary>, prefill_thinking: bool) -> bool {
+    let Ok(mut value) = serde_json::from_slice(body) else {
+        return false;
+    };
+    let prefilled = prefill_thinking && super::qwen3_thinking::set_prefill_kwarg(&mut value);
+    let tokens = boundary.and_then(|boundary| mark_generation_prompt(&mut value, boundary));
+    if let Some(tokens) = tokens {
+        debug!("generation prompt is {tokens} tokens");
+    } else if !prefilled {
+        return false;
+    }
+    *body = Bytes::from(serde_json::to_vec(&value).expect("a serde_json::Value serializes"));
+    true
+}
+
 /// Write the measured count and the earlier turns' boundaries into the body's
 /// `vllm_xargs`, returning the count when the body changed. A caller's own
 /// value for either key is replaced: they are this server's measure of its
 /// own template, not request parameters.
-fn mark_generation_prompt(body: &mut Bytes, boundary: &Boundary) -> Option<usize> {
-    let mut value: Value = serde_json::from_slice(body).ok()?;
-    let tokens = boundary.generation_prompt_tokens(&value)?;
-    let marks = boundary.history_marks(&value);
+fn mark_generation_prompt(value: &mut Value, boundary: &Boundary) -> Option<usize> {
+    let tokens = boundary.generation_prompt_tokens(value)?;
+    let marks = boundary.history_marks(value);
     let xargs = value
         .as_object_mut()?
         .entry("vllm_xargs")
@@ -444,9 +467,6 @@ fn mark_generation_prompt(body: &mut Bytes, boundary: &Boundary) -> Option<usize
         .as_object_mut()?;
     xargs.insert(GENERATION_PROMPT_TOKENS.to_string(), json!(tokens));
     xargs.insert(HISTORY_MARKS.to_string(), json!(marks));
-    // Serializing a `Value` into a `Vec` cannot fail: every key is already a
-    // string, and a non-finite number degrades to `null`.
-    *body = Bytes::from(serde_json::to_vec(&value).expect("a serde_json::Value serializes"));
     Some(tokens)
 }
 
@@ -534,9 +554,8 @@ mod tests {
     }
 
     fn mark(json: &str) -> (Option<usize>, Value) {
-        let mut body = Bytes::from(json.to_string());
-        let changed = mark_generation_prompt(&mut body, &boundary());
-        let value = serde_json::from_slice(&body).expect("body stays valid JSON");
+        let mut value = serde_json::from_str(json).unwrap();
+        let changed = mark_generation_prompt(&mut value, &boundary());
         (changed, value)
     }
 
@@ -629,7 +648,7 @@ mod tests {
             );
         }
         let mut body = Bytes::from_static(b"not json at all");
-        assert_eq!(mark_generation_prompt(&mut body, &boundary()), None);
+        assert!(!shape_request(&mut body, Some(&boundary()), false));
         assert_eq!(&body[..], b"not json at all");
     }
 }

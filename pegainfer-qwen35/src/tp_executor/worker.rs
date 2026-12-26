@@ -2,6 +2,7 @@
 //! gating, the NCCL startup watchdog, and the per-rank command loop.
 
 use super::*;
+use crate::prefill::PrefillWorkspace;
 
 const TP_NCCL_STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const TP_WORKER_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -102,6 +103,7 @@ impl TpWorker {
         max_prefill_tokens: usize,
         graph_enabled: bool,
         padding_block_id: i32,
+        host_slot_count: usize,
         nccl_id: cudarc::nccl::safe::Id,
         startup_gate: Arc<TpStartupGate>,
         effective_max_batch: Arc<AtomicUsize>,
@@ -128,6 +130,7 @@ impl TpWorker {
                         max_prefill_tokens,
                         graph_enabled,
                         padding_block_id,
+                        host_slot_count,
                     );
                     let prepared = match prepared {
                         Ok((prepared, rank_max_batch)) => {
@@ -214,6 +217,7 @@ pub(super) struct TpWorkerState {
     /// Empty in eager mode.
     slot_map: Vec<Option<RequestId>>,
     decode_buffers: BatchDecodeBuffers35,
+    prefill_workspace: PrefillWorkspace,
     /// Eager decode GDR pointer tables: allocated once at capacity, refilled
     /// with the live rows every step.
     decode_pointer_tables: LinearStatePointerTables,
@@ -230,6 +234,7 @@ struct TpWorkerPrepared {
     model: Qwen35Model,
     padding_block_id: i32,
     decode_buffers: BatchDecodeBuffers35,
+    prefill_workspace: PrefillWorkspace,
     sample_scratch: pegainfer_sample::SampleScratch,
     cublas_guard: CublasThreadGuard,
 }
@@ -266,13 +271,15 @@ impl TpWorkerPrepared {
         max_prefill_tokens: usize,
         graph_enabled: bool,
         padding_block_id: i32,
+        host_slot_count: usize,
     ) -> Result<(Self, usize)> {
-        let cublas_guard = bind_worker_thread(&model)?;
-        let snapshots = RecurrentStateStore::new(
+        let cublas_guard = model.device_ctx().bind_thread()?;
+        let snapshots = RecurrentStateStore::new_with_host(
             model.device_ctx(),
             model.config(),
             model.geometry,
             model.prefix_snapshot_slots(),
+            host_slot_count,
         )?;
         let (free_bytes, total_bytes) = model
             .device_ctx()
@@ -341,6 +348,7 @@ impl TpWorkerPrepared {
         );
         let decode_buffers =
             model.create_batch_decode_buffers_with_capacity(max_batch, padding_block_id)?;
+        let prefill_workspace = model.create_prefill_workspace(prefill_scratch_tokens)?;
         let sample_scratch = pegainfer_sample::SampleScratch::with_selection_width(
             model.device_ctx(),
             model.config().selection_vocab,
@@ -356,6 +364,7 @@ impl TpWorkerPrepared {
                 model,
                 padding_block_id,
                 decode_buffers,
+                prefill_workspace,
                 sample_scratch,
                 cublas_guard,
             },
@@ -378,6 +387,7 @@ impl TpWorkerPrepared {
             mut model,
             padding_block_id,
             decode_buffers,
+            prefill_workspace,
             sample_scratch,
             cublas_guard,
         } = self;
@@ -421,6 +431,7 @@ impl TpWorkerPrepared {
             requests: Vec::new(),
             slot_map,
             decode_buffers,
+            prefill_workspace,
             decode_pointer_tables,
             sample_scratch,
             _cublas_guard: cublas_guard,
@@ -455,7 +466,7 @@ impl TpWorkerState {
     fn restore_request(
         &mut self,
         request_id: RequestId,
-        snapshot_slot: Option<usize>,
+        snapshot: Option<(SnapshotTier, usize)>,
         boundary: usize,
     ) -> Result<TpWorkerReply> {
         anyhow::ensure!(
@@ -473,9 +484,21 @@ impl TpWorkerState {
             self.model.config(),
             self.model.geometry,
         )?;
-        if let Some(slot) = snapshot_slot {
-            self.snapshots
-                .restore(self.model.device_ctx(), slot, &mut recurrent)?;
+        if let Some((tier, slot)) = snapshot {
+            match tier {
+                SnapshotTier::Gpu => {
+                    self.snapshots
+                        .restore(self.model.device_ctx(), slot, &mut recurrent)?;
+                }
+                SnapshotTier::Host => {
+                    self.snapshots.restore_from_host(
+                        self.model.device_ctx(),
+                        slot,
+                        &mut recurrent,
+                    )?;
+                    recurrent.seq_len = boundary;
+                }
+            }
         }
         anyhow::ensure!(
             recurrent.seq_len == boundary,
@@ -509,13 +532,19 @@ impl TpWorkerState {
         Ok(TpWorkerReply::Position(recurrent.seq_len))
     }
 
+    fn spill_snapshot(&mut self, gpu_slot: usize, host_slot: usize) -> Result<TpWorkerReply> {
+        self.snapshots
+            .spill_to_host(self.model.device_ctx(), gpu_slot, host_slot)?;
+        Ok(TpWorkerReply::Ack)
+    }
+
     #[allow(clippy::needless_pass_by_value)]
     fn run(&mut self, rx: mpsc::Receiver<TpWorkerCommand>) {
         while let Ok(command) = rx.recv() {
             let fatal = match command {
                 TpWorkerCommand::RestoreRequest {
                     request_id,
-                    snapshot_slot,
+                    snapshot,
                     boundary,
                     start,
                     resp,
@@ -523,8 +552,21 @@ impl TpWorkerState {
                     if start.wait() == TpCommandDecision::Cancel {
                         false
                     } else {
-                        let result = self.restore_request(request_id, snapshot_slot, boundary);
+                        let result = self.restore_request(request_id, snapshot, boundary);
                         self.respond(resp, "restore request", result)
+                    }
+                }
+                TpWorkerCommand::SpillSnapshot {
+                    gpu_slot,
+                    host_slot,
+                    start,
+                    resp,
+                } => {
+                    if start.wait() == TpCommandDecision::Cancel {
+                        false
+                    } else {
+                        let result = self.spill_snapshot(gpu_slot, host_slot);
+                        self.respond(resp, "spill snapshot", result)
                     }
                 }
                 TpWorkerCommand::SaveSnapshot {
@@ -726,6 +768,7 @@ impl TpWorkerState {
                 std::slice::from_ref(&kv_views[row_idx]),
                 &mut recurrent_refs,
                 self.model.kv_buffer(),
+                &mut self.prefill_workspace,
             )?;
 
             if chunk.finish_prefill {
@@ -897,9 +940,11 @@ impl TpWorkerState {
         // KV views arrive in row (slot) order; page tables stay per-step H2D via
         // sync_paged_views inside batch_decode_graph.
         let token_ids: Vec<u32> = requests.iter().map(|request| request.token_id).collect();
+        let slot_indices: Vec<usize> = (0..token_ids.len()).collect();
         self.model.batch_decode_graph(
             &token_ids,
             kv_views,
+            &slot_indices,
             self.model.kv_buffer(),
             graph_state,
             DecodeGraphUse::Replay,
@@ -1071,6 +1116,7 @@ impl TpWorkerState {
         self.model.batch_decode_graph_padded(
             &[0u32],
             &[synthetic_view],
+            &[0],
             self.model.kv_buffer(),
             graph_state,
             graph_use,

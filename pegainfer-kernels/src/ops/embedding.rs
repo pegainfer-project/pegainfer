@@ -51,6 +51,13 @@ pub fn embedding_batch(
     token_ids_gpu: &CudaSlice<u32>,
     out: &mut HiddenStates,
 ) -> Result<()> {
+    anyhow::ensure!(
+        token_ids_gpu.len() >= out.seq_len,
+        "embedding_batch token_ids len {} < seq_len {}",
+        token_ids_gpu.len(),
+        out.seq_len
+    );
+    out.checked_extent("embedding_batch out")?;
     let (e_ptr, _ge) = embed.data.device_ptr(&ctx.stream);
     let (t_ptr, _gt) = token_ids_gpu.device_ptr(&ctx.stream);
     let (o_ptr, _go) = out.data.device_ptr_mut(&ctx.stream);

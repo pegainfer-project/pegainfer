@@ -2852,8 +2852,15 @@ mod audit_counter_tests {
             std::thread::yield_now();
         }
 
-        // Now the slot is `Primary { weak: dead }`. A lookup should
-        // drive the eager transition and resurrect under one lock.
+        // Now the slot is `Primary { weak: dead }`. Residency must still
+        // report it: lookup can eagerly move it to inactive and resurrect.
+        assert_eq!(
+            store.resident_prefix_len(&[hash]),
+            1,
+            "dead-weak Primary must count as resident"
+        );
+
+        // A lookup should drive the eager transition and resurrect under one lock.
         let matched = manager.match_blocks(&[hash]);
         assert_eq!(matched.len(), 1, "lookup must resurrect");
         let snap_mid = manager.metrics().snapshot();

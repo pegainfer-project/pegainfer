@@ -2,8 +2,8 @@
 //!
 //! This is the first serving-semantics gate for the model. It keeps one
 //! `DecodeCache` per active request, admits only shapes the current runtime can
-//! honor exactly, and retires each request independently when validation,
-//! disconnect, EOS, length, or request-local decode errors occur.
+//! honour exactly, and retires each request independently when validation, an
+//! abort, a stop token, length, or its own decode error ends it.
 
 use std::collections::VecDeque;
 use std::mem;
@@ -19,13 +19,15 @@ use grouping::restore_surviving_rows;
 use grouping::take_decode_position_groups;
 use log::info;
 use pegainfer_frontend::engine::FinishReason;
-use pegainfer_frontend::engine::GenerateRequest;
-use pegainfer_frontend::engine::SubmittedRequest;
-use pegainfer_frontend::engine::TokenEvent;
-use pegainfer_frontend::engine::TokenSink;
+use pegainfer_frontend::engine::QueuedRequest;
+use pegainfer_frontend::engine::RejectReason;
+use pegainfer_frontend::engine::Request;
+use pegainfer_frontend::engine::RequestId;
+use pegainfer_frontend::engine::RequestLedger;
+use pegainfer_frontend::engine::Scheduler;
+use pegainfer_frontend::engine::SchedulerMetrics;
+use pegainfer_frontend::engine::StopPolicy;
 use pegainfer_frontend::engine::unix_now_s;
-use pegainfer_frontend::sampler::SamplingParams;
-use tokio::sync::mpsc;
 use trace::RequestTrace;
 use trace::ScheduledTrace;
 use trace::http_trace_payload;
@@ -38,27 +40,43 @@ use crate::runtime::GenerationStats;
 
 pub(crate) const DEFAULT_MAX_ACTIVE_REQUESTS: usize = 8;
 
+/// Prompt attention pairs one step prefills. Prefill attention runs on the
+/// host, one query against each position up to its own, so its cost grows
+/// with these pairs. Bounding them keeps every step well inside the
+/// frontend's heartbeat timeout: a short prompt prefills whole, a long one a
+/// chunk per step that shrinks as it goes deeper, and running requests decode
+/// between its chunks.
+pub(crate) const PREFILL_PAIRS_PER_STEP: usize = 1 << 16;
+
 pub(crate) struct MixedRequestScheduler {
     generator: DeepSeekV2LiteEp2Generator,
-    submit_rx: mpsc::UnboundedReceiver<SubmittedRequest>,
     pending: VecDeque<PendingRequest>,
+    prefilling: Option<PrefillingRequest>,
     active: Vec<ActiveRequestState>,
     max_active_requests: usize,
 }
 
+/// An admitted request whose prompt has more chunks to prefill.
+struct PrefillingRequest {
+    pending: PendingRequest,
+    scheduled: ScheduledTrace,
+    started: Instant,
+    cache: DecodeCache,
+    stats: GenerationStats,
+    prefilled: usize,
+}
+
 struct PendingRequest {
-    request_id: Option<String>,
-    queued_at_unix_s: Option<f64>,
-    prompt_tokens: Vec<u32>,
-    params: SamplingParams,
-    max_tokens: usize,
-    lora_adapter: Option<String>,
-    token_tx: TokenSink,
+    id: RequestId,
+    /// When the scheduler took the request; the HTTP trace measures queue
+    /// wait from here.
+    queued_at_unix_s: f64,
+    request: Request,
 }
 
 struct ActiveRequestState {
-    request_id: Option<String>,
-    token_tx: TokenSink,
+    id: RequestId,
+    label: String,
     prompt_len: usize,
     max_tokens: usize,
     generated: usize,
@@ -71,127 +89,121 @@ struct ActiveRequestState {
 
 struct FinishPolicy {
     eos_token_ids: Vec<u32>,
-    ignore_eos: bool,
+    stop: StopPolicy,
 }
 
 struct AdmissionBatch {
     admitted: Vec<PendingRequest>,
-    rejected: Vec<(PendingRequest, String)>,
+    rejected: Vec<(PendingRequest, RejectReason)>,
     finished: Vec<PendingRequest>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum AdmissionDecision {
     Admit,
-    Reject(String),
+    Reject(RejectReason),
     Finish(FinishReason),
 }
 
+impl Scheduler for MixedRequestScheduler {
+    fn submit(&mut self, request: QueuedRequest) {
+        self.pending.push_back(PendingRequest {
+            id: request.id,
+            queued_at_unix_s: unix_now_s(),
+            request: request.request,
+        });
+    }
+
+    fn step(&mut self, ledger: &mut RequestLedger) -> Result<()> {
+        retire_aborted(
+            ledger,
+            &mut self.pending,
+            &mut self.prefilling,
+            &mut self.active,
+        );
+        let budget = match self.prefilling.take() {
+            Some(prefilling) => {
+                let pairs = self.prefill_chunk(prefilling, ledger);
+                // A request aborted while the chunk ran retires before admission
+                // can reject or finish it.
+                retire_aborted(
+                    ledger,
+                    &mut self.pending,
+                    &mut self.prefilling,
+                    &mut self.active,
+                );
+                PREFILL_PAIRS_PER_STEP.saturating_sub(pairs)
+            }
+            None => PREFILL_PAIRS_PER_STEP,
+        };
+        self.admit_ready_requests(ledger, budget);
+        if !self.active.is_empty() {
+            self.decode_round(ledger);
+        }
+        Ok(())
+    }
+
+    fn metrics(&self) -> SchedulerMetrics {
+        SchedulerMetrics {
+            num_running_reqs: (self.active.len() + usize::from(self.prefilling.is_some())) as u64,
+            num_waiting_reqs: self.pending.len() as u64,
+            ..SchedulerMetrics::default()
+        }
+    }
+
+    // One process drives both EP ranks, so no peer waits on an idle step.
+    fn may_park_when_idle(&self) -> bool {
+        true
+    }
+}
+
 impl MixedRequestScheduler {
-    pub(crate) fn new(
-        generator: DeepSeekV2LiteEp2Generator,
-        submit_rx: mpsc::UnboundedReceiver<SubmittedRequest>,
-    ) -> Self {
+    pub(crate) fn new(generator: DeepSeekV2LiteEp2Generator) -> Self {
         Self {
             generator,
-            submit_rx,
             pending: VecDeque::new(),
+            prefilling: None,
             active: Vec::new(),
             max_active_requests: DEFAULT_MAX_ACTIVE_REQUESTS,
         }
     }
 
-    pub(crate) fn run(mut self) {
-        while self.block_until_work() {
-            self.drain_pending_submissions();
-            self.admit_ready_requests();
-            if !self.active.is_empty() {
-                self.decode_round();
-            }
-        }
-    }
-
-    fn block_until_work(&mut self) -> bool {
-        if !self.pending.is_empty() || !self.active.is_empty() {
-            return true;
-        }
-
-        match self.submit_rx.blocking_recv() {
-            Some((req, _kv_prefix)) => {
-                self.pending.push_back(PendingRequest::from(req));
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn drain_pending_submissions(&mut self) {
-        while let Ok((req, _kv_prefix)) = self.submit_rx.try_recv() {
-            self.pending.push_back(PendingRequest::from(req));
-        }
-    }
-
-    fn admit_ready_requests(&mut self) {
+    fn admit_ready_requests(&mut self, ledger: &mut RequestLedger, budget: usize) {
         let supported_context = self.generator.config().supported_plain_rope_context();
         let batch = take_admission_batch(
             &mut self.pending,
-            self.active.len(),
+            self.active.len() + usize::from(self.prefilling.is_some()),
             self.max_active_requests,
             supported_context,
+            budget,
+            PREFILL_PAIRS_PER_STEP,
         );
 
-        for (pending, message) in batch.rejected {
-            match send_scheduled(&pending) {
-                Ok(scheduled) => {
-                    log_pending_terminal_trace(
-                        &pending,
-                        &scheduled,
-                        FinishReason::Error,
-                        0,
-                        Some(&message),
-                        self.active.len(),
-                        self.pending.len(),
-                    );
-                    let _ = pending.token_tx.send(TokenEvent::Rejected {
-                        message,
-                        prompt_tokens: pending.prompt_tokens.len(),
-                        completion_tokens: 0,
-                    });
-                }
-                Err(scheduled) => log_schedule_disconnect_trace(
-                    &pending,
-                    &scheduled,
-                    self.active.len(),
-                    self.pending.len(),
-                ),
-            }
+        for (pending, reason) in batch.rejected {
+            log_pending_terminal_trace(
+                &pending,
+                &scheduled_trace(&pending),
+                FinishReason::Error,
+                0,
+                Some(&reason.to_string()),
+                self.active.len(),
+                self.pending.len(),
+            );
+            ledger.reject(pending.id, reason);
         }
 
         for pending in batch.finished {
-            match send_scheduled(&pending) {
-                Ok(scheduled) => {
-                    log_pending_terminal_trace(
-                        &pending,
-                        &scheduled,
-                        FinishReason::Length,
-                        0,
-                        None,
-                        self.active.len(),
-                        self.pending.len(),
-                    );
-                    let _ = pending.token_tx.send(TokenEvent::Finished {
-                        finish_reason: FinishReason::Length,
-                        prompt_tokens: pending.prompt_tokens.len(),
-                        completion_tokens: 0,
-                    });
-                }
-                Err(scheduled) => log_schedule_disconnect_trace(
-                    &pending,
-                    &scheduled,
-                    self.active.len(),
-                    self.pending.len(),
-                ),
-            }
+            ledger.admit(pending.id);
+            log_pending_terminal_trace(
+                &pending,
+                &scheduled_trace(&pending),
+                FinishReason::Length,
+                0,
+                None,
+                self.active.len(),
+                self.pending.len(),
+            );
+            ledger.finish(pending.id, FinishReason::Length);
         }
 
         for pending in batch.admitted {
@@ -199,76 +211,103 @@ impl MixedRequestScheduler {
                 self.pending.push_front(pending);
                 break;
             }
-            if let Some(active) = self.prefill_request(pending) {
-                self.active.push(active);
-            }
-        }
-    }
-
-    fn prefill_request(&mut self, pending: PendingRequest) -> Option<ActiveRequestState> {
-        let prompt_len = pending.prompt_tokens.len();
-        let scheduled = match send_scheduled(&pending) {
-            Ok(scheduled) => scheduled,
-            Err(scheduled) => {
+            // The frontend may abort a request while an earlier one prefills.
+            if ledger.is_aborted(pending.id) {
                 log_schedule_disconnect_trace(
                     &pending,
-                    &scheduled,
+                    &scheduled_trace(&pending),
                     self.active.len(),
                     self.pending.len(),
                 );
-                return None;
+                ledger.retire(pending.id);
+                continue;
             }
-        };
+            let scheduled = scheduled_trace(&pending);
+            ledger.admit(pending.id);
+            let prefilling = PrefillingRequest {
+                cache: DecodeCache::new(self.generator.config()),
+                stats: self
+                    .generator
+                    .new_generation_stats(pending.request.prompt_tokens.len()),
+                started: Instant::now(),
+                prefilled: 0,
+                scheduled,
+                pending,
+            };
+            self.prefill_chunk(prefilling, ledger);
+        }
+    }
 
-        let prefill_start = Instant::now();
-        let mut cache = DecodeCache::new(self.generator.config());
-        let mut stats = self.generator.new_generation_stats(prompt_len);
+    /// Prefill the request's next chunk and return its attention pairs. A request
+    /// whose prompt ends here ships its first token and joins the active set;
+    /// one with more prompt left waits for the next step.
+    fn prefill_chunk(
+        &mut self,
+        mut prefilling: PrefillingRequest,
+        ledger: &mut RequestLedger,
+    ) -> usize {
+        let prompt = &prefilling.pending.request.prompt_tokens;
+        let start = prefilling.prefilled;
+        let end = start + prefill_chunk_len(start, prompt.len() - start, PREFILL_PAIRS_PER_STEP);
         let mut attribution = DecodeAttributionProfile::disabled();
-        let next = match self
+        let next = self
             .generator
             .prefill_next_token(
-                &pending.prompt_tokens,
-                &mut cache,
-                &mut stats,
+                &prompt[start..end],
+                start,
+                &mut prefilling.cache,
+                &mut prefilling.stats,
                 &mut attribution,
             )
             .and_then(|token| {
-                self.generator.attach_device_kv(&mut cache)?;
+                if end == prompt.len() {
+                    self.generator.attach_device_kv(&mut prefilling.cache)?;
+                }
                 Ok(token)
-            }) {
+            });
+        let next = match next {
+            Ok(_) if end < prompt.len() => {
+                prefilling.prefilled = end;
+                self.prefilling = Some(prefilling);
+                return prefill_pairs(start, end - start);
+            }
             Ok(token) => token,
             Err(err) => {
                 let message = err.to_string();
                 log_prefill_error_trace(
-                    &pending,
-                    &scheduled,
-                    prompt_len,
-                    prefill_start.elapsed().as_secs_f64() * 1000.0,
+                    &prefilling.pending,
+                    &prefilling.scheduled,
+                    prompt.len(),
+                    prefilling.started.elapsed().as_secs_f64() * 1000.0,
                     &message,
                     self.active.len(),
                     self.pending.len(),
                 );
-                let _ = pending.token_tx.send(TokenEvent::Error {
-                    message,
-                    prompt_tokens: prompt_len,
-                    completion_tokens: 0,
-                });
-                return None;
+                ledger.fail(prefilling.pending.id, message);
+                return prefill_pairs(start, end - start);
             }
         };
         let prefill_done_unix_s = unix_now_s();
-        let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+        let prefill_ms = prefilling.started.elapsed().as_secs_f64() * 1000.0;
+        let PrefillingRequest {
+            pending,
+            scheduled,
+            cache,
+            stats,
+            ..
+        } = prefilling;
+        let prompt_len = pending.request.prompt_tokens.len();
 
         let mut active = ActiveRequestState {
-            request_id: pending.request_id,
-            token_tx: pending.token_tx,
+            id: pending.id,
+            label: trace_request_id(&pending),
             prompt_len,
-            max_tokens: pending.max_tokens,
+            max_tokens: pending.request.max_tokens,
             generated: 0,
             last_token: next,
             finish_policy: FinishPolicy {
                 eos_token_ids: self.generator.config().eos_token_ids.clone(),
-                ignore_eos: pending.params.ignore_eos,
+                stop: pending.request.stop_policy,
             },
             cache,
             stats,
@@ -283,14 +322,14 @@ impl MixedRequestScheduler {
             .trace
             .note_scheduler_state(self.active.len() + 1, self.pending.len());
 
-        if active.emit_token_or_finish(next, self.active.len(), self.pending.len()) {
-            return None;
+        if !active.emit_token_or_finish(ledger, next, self.active.len(), self.pending.len()) {
+            self.active.push(active);
         }
-        Some(active)
+        prefill_pairs(start, end - start)
     }
 
-    fn decode_round(&mut self) {
-        self.retire_bad_cache_positions();
+    fn decode_round(&mut self, ledger: &mut RequestLedger) {
+        self.retire_bad_cache_positions(ledger);
         let active_set_size = self.active.len();
         if active_set_size == 0 {
             return;
@@ -303,7 +342,8 @@ impl MixedRequestScheduler {
         if active_set_size == 1 {
             let row = self.active.pop().expect("single active row present");
             let mut active_remaining = active_set_size;
-            if let Some(survivor) = self.decode_single_row((0, row), &mut active_remaining) {
+            if let Some(survivor) = self.decode_single_row(ledger, (0, row), &mut active_remaining)
+            {
                 self.active.push(survivor.1);
             }
             return;
@@ -315,8 +355,11 @@ impl MixedRequestScheduler {
         {
             let rows: Vec<_> = self.active.drain(..).enumerate().collect();
             let mut active_remaining = active_set_size;
-            self.active =
-                restore_surviving_rows(self.decode_batch_group(rows, &mut active_remaining));
+            self.active = restore_surviving_rows(self.decode_batch_group(
+                ledger,
+                rows,
+                &mut active_remaining,
+            ));
             return;
         }
 
@@ -325,11 +368,17 @@ impl MixedRequestScheduler {
         let mut active_remaining = active_set_size;
         for group in groups {
             if group.rows.len() > 1 {
-                survivors.extend(self.decode_batch_group(group.rows, &mut active_remaining));
+                survivors.extend(self.decode_batch_group(
+                    ledger,
+                    group.rows,
+                    &mut active_remaining,
+                ));
             } else {
                 let mut rows = group.rows;
                 if let Some(row) = rows.pop() {
-                    if let Some(survivor) = self.decode_single_row(row, &mut active_remaining) {
+                    if let Some(survivor) =
+                        self.decode_single_row(ledger, row, &mut active_remaining)
+                    {
                         survivors.push(survivor);
                     }
                 }
@@ -338,7 +387,7 @@ impl MixedRequestScheduler {
         self.active = restore_surviving_rows(survivors);
     }
 
-    fn retire_bad_cache_positions(&mut self) {
+    fn retire_bad_cache_positions(&mut self, ledger: &mut RequestLedger) {
         let config = self.generator.config();
         let active_set_size = self.active.len();
         let pending_queue_size = self.pending.len();
@@ -351,6 +400,7 @@ impl MixedRequestScheduler {
                     active_set_size_after_terminal =
                         active_set_size_after_terminal.saturating_sub(1);
                     state.emit_error(
+                        ledger,
                         message.to_string(),
                         active_set_size_after_terminal,
                         pending_queue_size,
@@ -363,6 +413,7 @@ impl MixedRequestScheduler {
 
     fn decode_batch_group(
         &mut self,
+        ledger: &mut RequestLedger,
         rows: Vec<(usize, ActiveRequestState)>,
         active_remaining: &mut usize,
     ) -> Vec<(usize, ActiveRequestState)> {
@@ -404,6 +455,7 @@ impl MixedRequestScheduler {
                     state.trace.note_decode_step(group_size, decode_ms);
                 }
                 apply_decoded_tokens_to_rows(
+                    ledger,
                     indices,
                     states,
                     next_tokens,
@@ -416,6 +468,7 @@ impl MixedRequestScheduler {
             // failure is therefore a shared runtime error for the active rows.
             Ok(next_tokens) => {
                 retire_rows_with_error(
+                    ledger,
                     states,
                     &format!(
                         "DeepSeek-V2-Lite batched decode returned {} rows for {} active requests",
@@ -429,6 +482,7 @@ impl MixedRequestScheduler {
             }
             Err(err) => {
                 retire_rows_with_error(
+                    ledger,
                     states,
                     &format!(
                         "DeepSeek-V2-Lite batched decode failed for {} active requests: {err}",
@@ -444,6 +498,7 @@ impl MixedRequestScheduler {
 
     fn decode_single_row(
         &mut self,
+        ledger: &mut RequestLedger,
         (idx, mut state): (usize, ActiveRequestState),
         active_remaining: &mut usize,
     ) -> Option<(usize, ActiveRequestState)> {
@@ -464,7 +519,12 @@ impl MixedRequestScheduler {
             Ok(next) => {
                 state.trace.note_decode_step(1, decode_ms);
                 let terminal_active_set_size = active_remaining.saturating_sub(1);
-                if state.emit_token_or_finish(next, terminal_active_set_size, self.pending.len()) {
+                if state.emit_token_or_finish(
+                    ledger,
+                    next,
+                    terminal_active_set_size,
+                    self.pending.len(),
+                ) {
                     *active_remaining = terminal_active_set_size;
                     None
                 } else {
@@ -473,14 +533,70 @@ impl MixedRequestScheduler {
             }
             Err(err) => {
                 *active_remaining = active_remaining.saturating_sub(1);
-                state.emit_error(err.to_string(), *active_remaining, self.pending.len());
+                state.emit_error(
+                    ledger,
+                    err.to_string(),
+                    *active_remaining,
+                    self.pending.len(),
+                );
                 None
             }
         }
     }
 }
 
+/// Drop every request the frontend aborted, queued or running, before the
+/// step spends work on it.
+fn retire_aborted(
+    ledger: &mut RequestLedger,
+    pending: &mut VecDeque<PendingRequest>,
+    prefilling: &mut Option<PrefillingRequest>,
+    active: &mut Vec<ActiveRequestState>,
+) {
+    let mut queued = pending.len();
+    pending.retain(|req| {
+        if !ledger.is_aborted(req.id) {
+            return true;
+        }
+        queued -= 1;
+        log_schedule_disconnect_trace(req, &scheduled_trace(req), active.len(), queued);
+        ledger.retire(req.id);
+        false
+    });
+
+    if let Some(req) = prefilling.take_if(|req| ledger.is_aborted(req.pending.id)) {
+        log_pending_terminal_trace(
+            &req.pending,
+            &req.scheduled,
+            FinishReason::Error,
+            0,
+            Some(&abort_message(0, "the end of its prefill")),
+            active.len(),
+            pending.len(),
+        );
+        ledger.retire(req.pending.id);
+    }
+
+    let mut active_remaining = active.len();
+    active.retain_mut(|state| {
+        if !ledger.is_aborted(state.id) {
+            return true;
+        }
+        active_remaining -= 1;
+        let message = abort_message(state.generated, "token emit");
+        state.log_http_trace(
+            FinishReason::Error,
+            Some(&message),
+            active_remaining,
+            pending.len(),
+        );
+        ledger.retire(state.id);
+        false
+    });
+}
+
 fn apply_decoded_tokens_to_rows(
+    ledger: &mut RequestLedger,
     indices: Vec<usize>,
     states: Vec<ActiveRequestState>,
     next_tokens: Vec<u32>,
@@ -492,7 +608,12 @@ fn apply_decoded_tokens_to_rows(
         .zip(states.into_iter().zip(next_tokens))
         .filter_map(|(idx, (mut state, token))| {
             let terminal_active_set_size = active_remaining.saturating_sub(1);
-            if state.emit_token_or_finish(token, terminal_active_set_size, pending_queue_size) {
+            if state.emit_token_or_finish(
+                ledger,
+                token,
+                terminal_active_set_size,
+                pending_queue_size,
+            ) {
                 *active_remaining = terminal_active_set_size;
                 None
             } else {
@@ -503,6 +624,7 @@ fn apply_decoded_tokens_to_rows(
 }
 
 fn retire_rows_with_error(
+    ledger: &mut RequestLedger,
     states: Vec<ActiveRequestState>,
     message: &str,
     active_remaining: &mut usize,
@@ -510,21 +632,12 @@ fn retire_rows_with_error(
 ) {
     for state in states {
         *active_remaining = active_remaining.saturating_sub(1);
-        state.emit_error(message.to_string(), *active_remaining, pending_queue_size);
-    }
-}
-
-impl From<GenerateRequest> for PendingRequest {
-    fn from(req: GenerateRequest) -> Self {
-        Self {
-            request_id: req.request_id,
-            queued_at_unix_s: req.queued_at_unix_s,
-            prompt_tokens: req.prompt_tokens,
-            params: req.params,
-            max_tokens: req.max_tokens,
-            lora_adapter: req.lora_adapter,
-            token_tx: req.token_tx,
-        }
+        state.emit_error(
+            ledger,
+            message.to_string(),
+            *active_remaining,
+            pending_queue_size,
+        );
     }
 }
 
@@ -538,81 +651,64 @@ impl ActiveRequestState {
         let actual = self.cache.position(config)?;
         ensure!(
             actual == expected,
-            "DeepSeek-V2-Lite request {:?} cache position mismatch: cache_len={}, expected={expected}",
-            self.request_id,
+            "DeepSeek-V2-Lite request {} cache position mismatch: cache_len={}, expected={expected}",
+            self.label,
             actual
         );
         Ok(())
     }
 
+    /// Ship `token` and report whether it ended the request. A stop token
+    /// ships too: the frontend decides what of it reaches the client.
     fn emit_token_or_finish(
         &mut self,
+        ledger: &mut RequestLedger,
         token: u32,
         active_set_size_at_terminal: usize,
         pending_queue_size_at_terminal: usize,
     ) -> bool {
-        self.last_token = token;
-        if !self.finish_policy.ignore_eos && self.finish_policy.eos_token_ids.contains(&token) {
-            self.log_http_trace(
-                FinishReason::Stop,
-                None,
-                active_set_size_at_terminal,
-                pending_queue_size_at_terminal,
-            );
-            let _ = self.token_tx.send(TokenEvent::Finished {
-                finish_reason: FinishReason::Stop,
-                prompt_tokens: self.prompt_len,
-                completion_tokens: self.generated,
-            });
-            return true;
-        }
-
-        let first_emit_at = self
-            .trace
-            .first_token_emit_unix_s
-            .is_none()
-            .then(unix_now_s);
-        if self
-            .token_tx
-            .send(TokenEvent::Token {
-                id: token,
-                logprob: None,
-            })
-            .is_err()
-        {
-            let terminal_message = terminal_send_failure_message(&self.token_tx, "token emit");
+        // An abort that lands during this step's prefill or decode retires the
+        // request before anything ships, as one that lands between steps does.
+        if ledger.is_aborted(self.id) {
+            let message = abort_message(self.generated, "token emit");
             self.log_http_trace(
                 FinishReason::Error,
-                Some(&terminal_message),
+                Some(&message),
                 active_set_size_at_terminal,
                 pending_queue_size_at_terminal,
             );
+            ledger.retire(self.id);
             return true;
         }
-        if let Some(first_emit_at) = first_emit_at {
-            self.trace.first_token_emit_unix_s = Some(first_emit_at);
-        }
+        self.last_token = token;
+        ledger.push_tokens(self.id, &[token], &[]);
+        self.trace
+            .first_token_emit_unix_s
+            .get_or_insert_with(unix_now_s);
         self.generated += 1;
 
-        if self.generated == self.max_tokens {
-            self.log_http_trace(
-                FinishReason::Length,
-                None,
-                active_set_size_at_terminal,
-                pending_queue_size_at_terminal,
-            );
-            let _ = self.token_tx.send(TokenEvent::Finished {
-                finish_reason: FinishReason::Length,
-                prompt_tokens: self.prompt_len,
-                completion_tokens: self.generated,
-            });
-            return true;
-        }
-        false
+        let policy = &self.finish_policy;
+        let (reason, cause) = match policy
+            .stop
+            .classify(token, |id| policy.eos_token_ids.contains(&id))
+        {
+            Some(cause) => (FinishReason::Stop, Some(cause)),
+            None if self.generated == self.max_tokens => (FinishReason::Length, None),
+            None => return false,
+        };
+        self.log_http_trace(
+            reason,
+            None,
+            active_set_size_at_terminal,
+            pending_queue_size_at_terminal,
+        );
+        ledger.finish_with_cause(self.id, reason, cause);
+        true
     }
 
     fn emit_error(
         mut self,
+        ledger: &mut RequestLedger,
         message: String,
         active_set_size_at_terminal: usize,
         pending_queue_size_at_terminal: usize,
@@ -623,11 +719,7 @@ impl ActiveRequestState {
             active_set_size_at_terminal,
             pending_queue_size_at_terminal,
         );
-        let _ = self.token_tx.send(TokenEvent::Error {
-            message,
-            prompt_tokens: self.prompt_len,
-            completion_tokens: self.generated,
-        });
+        ledger.fail(self.id, message);
     }
 
     fn log_http_trace(
@@ -640,7 +732,7 @@ impl ActiveRequestState {
         self.trace
             .note_terminal_state(active_set_size_at_terminal, pending_queue_size_at_terminal);
         log_http_trace(
-            trace_request_id(self.request_id.as_deref(), &self.token_tx),
+            &self.label,
             &self.trace,
             self.prompt_len,
             self.generated,
@@ -650,41 +742,29 @@ impl ActiveRequestState {
     }
 }
 
-fn send_scheduled(pending: &PendingRequest) -> std::result::Result<ScheduledTrace, ScheduledTrace> {
-    let now = unix_now_s();
-    let queued_at_unix_s = pending.queued_at_unix_s.unwrap_or(now);
-    let scheduled = ScheduledTrace {
-        queued_at_unix_s,
-        scheduled_at_unix_s: now,
-    };
-    if pending
-        .token_tx
-        .send(TokenEvent::Scheduled {
-            queued_at_unix_s,
-            scheduled_at_unix_s: now,
-            prompt_tokens: pending.prompt_tokens.len(),
-            cached_tokens: 0,
-        })
-        .is_ok()
-    {
-        Ok(scheduled)
-    } else {
-        Err(scheduled)
+fn scheduled_trace(pending: &PendingRequest) -> ScheduledTrace {
+    ScheduledTrace {
+        queued_at_unix_s: pending.queued_at_unix_s,
+        scheduled_at_unix_s: unix_now_s(),
     }
 }
 
-fn terminal_send_failure_message(token_tx: &TokenSink, stage: &str) -> String {
-    if token_tx.is_disconnected() {
+/// An abort before any token shipped reads as a disconnect, after one as a
+/// cancel, the split the trace's terminal reasons report.
+fn abort_message(completion_tokens: usize, stage: &str) -> String {
+    if completion_tokens == 0 {
         format!("client disconnected before {stage}")
-    } else if token_tx.is_cancelled() {
+    } else {
         format!("client cancelled before {stage}")
-    } else {
-        format!("client disconnected before {stage}")
     }
 }
 
-fn trace_request_id<'a>(request_id: Option<&'a str>, token_tx: &'a TokenSink) -> &'a str {
-    request_id.unwrap_or_else(|| token_tx.tag().as_ref())
+fn trace_request_id(pending: &PendingRequest) -> String {
+    pending
+        .request
+        .client_label
+        .as_deref()
+        .map_or_else(|| pending.id.to_string(), str::to_string)
 }
 
 fn log_pending_terminal_trace(
@@ -700,9 +780,9 @@ fn log_pending_terminal_trace(
         RequestTrace::terminal(scheduled.queued_at_unix_s, scheduled.scheduled_at_unix_s);
     trace.note_terminal_state(active_set_size_at_terminal, pending_queue_size_at_terminal);
     log_http_trace(
-        trace_request_id(pending.request_id.as_deref(), &pending.token_tx),
+        &trace_request_id(pending),
         &trace,
-        pending.prompt_tokens.len(),
+        pending.request.prompt_tokens.len(),
         completion_tokens,
         finish_reason,
         error,
@@ -720,10 +800,7 @@ fn log_schedule_disconnect_trace(
         scheduled,
         FinishReason::Error,
         0,
-        Some(&terminal_send_failure_message(
-            &pending.token_tx,
-            "scheduled event",
-        )),
+        Some(&abort_message(0, "scheduled event")),
         active_set_size_at_terminal,
         pending_queue_size_at_terminal,
     );
@@ -744,7 +821,7 @@ fn log_prefill_error_trace(
     trace.prefill_ms = Some(prefill_ms);
     trace.note_terminal_state(active_set_size_at_terminal, pending_queue_size_at_terminal);
     log_http_trace(
-        trace_request_id(pending.request_id.as_deref(), &pending.token_tx),
+        &trace_request_id(pending),
         &trace,
         prompt_tokens,
         0,
@@ -772,11 +849,32 @@ fn log_http_trace(
     info!("pegainfer_http_trace {payload}");
 }
 
+/// Attention pairs of prefilling `len` prompt tokens from position `start`.
+fn prefill_pairs(start: usize, len: usize) -> usize {
+    len * start + len * (len + 1) / 2
+}
+
+/// Prompt tokens from position `start`, at least one and at most `remaining`,
+/// whose prefill fits `pairs`.
+fn prefill_chunk_len(start: usize, remaining: usize, pairs: usize) -> usize {
+    let mut len = 1;
+    while len < remaining && prefill_pairs(start, len + 1) <= pairs {
+        len += 1;
+    }
+    len
+}
+
+/// Take the queue's head in order while slots and the step's prefill
+/// `budget` of attention pairs last. A prompt that fits `per_step` prefills
+/// whole in this step. A longer one starts only on an untouched budget, so its
+/// chunks fall on the same boundaries however the steps around it run.
 fn take_admission_batch(
     pending: &mut VecDeque<PendingRequest>,
     active_len: usize,
     max_active_requests: usize,
     supported_context: usize,
+    mut budget: usize,
+    per_step: usize,
 ) -> AdmissionBatch {
     let mut batch = AdmissionBatch {
         admitted: Vec::new(),
@@ -785,19 +883,30 @@ fn take_admission_batch(
     };
 
     while let Some(pending_req) = pending.pop_front() {
-        let can_admit = active_len + batch.admitted.len() < max_active_requests;
+        let pairs = prefill_pairs(0, pending_req.request.prompt_tokens.len());
+        let fits = if pairs <= per_step {
+            pairs <= budget
+        } else {
+            budget == per_step
+        };
+        let can_admit = active_len + batch.admitted.len() < max_active_requests && fits;
         match admission_decision(&pending_req, supported_context) {
-            AdmissionDecision::Admit if can_admit => batch.admitted.push(pending_req),
+            AdmissionDecision::Admit if can_admit => {
+                budget = budget.saturating_sub(pairs);
+                batch.admitted.push(pending_req);
+            }
             AdmissionDecision::Admit => {
                 pending.push_front(pending_req);
                 break;
             }
-            AdmissionDecision::Reject(message) => batch.rejected.push((pending_req, message)),
+            AdmissionDecision::Reject(reason) => batch.rejected.push((pending_req, reason)),
             AdmissionDecision::Finish(FinishReason::Length) => batch.finished.push(pending_req),
             AdmissionDecision::Finish(reason) => {
                 batch.rejected.push((
                     pending_req,
-                    format!("DeepSeek-V2-Lite unsupported admission finish reason: {reason:?}"),
+                    RejectReason::Unsupported {
+                        feature: format!("an admission finish reason of {reason:?}"),
+                    },
                 ));
             }
         }
@@ -807,32 +916,27 @@ fn take_admission_batch(
 }
 
 fn admission_decision(req: &PendingRequest, supported_context: usize) -> AdmissionDecision {
-    let prompt_tokens = req.prompt_tokens.len();
-    if req.lora_adapter.is_some() {
-        return AdmissionDecision::Reject(
-            "DeepSeek-V2-Lite EP=2 mixed serving gate does not support LoRA adapters".to_string(),
-        );
+    let request = &req.request;
+    let unsupported =
+        |feature: String| AdmissionDecision::Reject(RejectReason::Unsupported { feature });
+    if request.lora_adapter.is_some() {
+        return unsupported("LoRA adapters".to_string());
     }
-    if req.prompt_tokens.is_empty() {
-        return AdmissionDecision::Reject(
-            "DeepSeek-V2-Lite EP=2 mixed serving gate requires a non-empty prompt".to_string(),
-        );
+    if request.prompt_tokens.is_empty() {
+        return unsupported("an empty prompt".to_string());
     }
-    if req.max_tokens == 0 {
+    if request.max_tokens == 0 {
         return AdmissionDecision::Finish(FinishReason::Length);
     }
 
-    let Some(requested_context) = prompt_tokens.checked_add(req.max_tokens) else {
-        return AdmissionDecision::Reject(format!(
-            "DeepSeek-V2-Lite EP=2 mixed serving gate context length overflow: prompt_tokens={prompt_tokens} max_new_tokens={}",
-            req.max_tokens
-        ));
-    };
-    if requested_context > supported_context {
-        return AdmissionDecision::Reject(format!(
-            "DeepSeek-V2-Lite EP=2 mixed serving gate supports plain RoPE context <= {supported_context} tokens; requested prompt_tokens={prompt_tokens} max_new_tokens={} total={requested_context}. YaRN rope_scaling long context is not implemented yet.",
-            req.max_tokens
-        ));
+    let prompt_tokens = request.prompt_tokens.len();
+    let requested_context = prompt_tokens.checked_add(request.max_tokens);
+    if requested_context.is_none_or(|total| total > supported_context) {
+        return AdmissionDecision::Reject(RejectReason::ContextLength {
+            prompt_tokens,
+            max_tokens: request.max_tokens,
+            limit: supported_context,
+        });
     }
 
     AdmissionDecision::Admit

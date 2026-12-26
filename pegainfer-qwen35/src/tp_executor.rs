@@ -17,13 +17,15 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::thread::{self};
-use std::time::Instant;
 
 use anyhow::Result;
+use pegainfer_core::cuda_graph::PrecapturePhase;
+use pegainfer_core::cuda_graph::precapture_sweep;
+use pegainfer_core::tensor::CublasThreadGuard;
+use pegainfer_frontend::engine::PrefixCacheCounters;
 use pegainfer_frontend::sampler::SamplingParams;
-use pegainfer_kv_cache::KvCacheManager;
 use pegainfer_kv_cache::KvView;
-use pegainfer_kv_cache::RequestKv;
+use pegainfer_kv_store::RequestKv;
 
 use crate::batch_decode::DecodeGraphUse;
 use crate::batch_decode_graph::BATCH_BUCKETS;
@@ -47,6 +49,7 @@ use crate::prefill_buffers::prefill_scratch_bytes;
 use crate::prefix_cache::Qwen35PrefixCache;
 use crate::prefix_cache::RecurrentStateStore;
 use crate::prefix_cache::SnapshotGuard;
+use crate::prefix_cache::SnapshotTier;
 use crate::recurrent_state::LinearStatePointerTables;
 use crate::recurrent_state::RecurrentState;
 use crate::weights::ModelRuntimeConfig;
@@ -58,9 +61,6 @@ mod worker;
 use responses::*;
 use worker::*;
 
-/// The pre-capture sweep records every decode bucket per rank; the 60 s NCCL
-/// startup budget is far too small for that.
-const TP_PRECAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 pub(crate) const TRITON_AOT_DEVICE_TABLE_LEN: usize = 16;
 
 #[derive(Debug)]
@@ -75,26 +75,6 @@ impl TpBeginRequestError {
             Self::Recoverable(error) | Self::Fatal(error) => error,
         }
     }
-}
-
-/// One controller-barriered phase of the TP decode-graph pre-capture sweep.
-///
-/// Capture and launch are separate phases because a captured collective's
-/// first launch blocks on its peers: overlapping that with a peer still in
-/// capture/instantiate/upload (which contend driver locks and allocate device
-/// memory) deadlocks the driver. So every rank finishes capturing a bucket
-/// before any rank launches it.
-#[derive(Clone, Copy, Debug)]
-enum PrecapturePhase {
-    /// One eager all-reduce per bucket message size, so the size-selected NCCL
-    /// algorithm connects before any `cuStreamBeginCapture` records it.
-    Warmup,
-    /// Record + instantiate + upload one bucket; no launch, no cross-rank dependency.
-    Capture { bucket_idx: usize },
-    /// Launch one bucket (pure enqueue after `Capture`) + sync; collectives pair across ranks.
-    Launch { bucket_idx: usize },
-    /// Verify every reachable bucket captured.
-    Finalize,
 }
 
 /// Scheduler-owned slot move for TP graph decode: when the request at slot
@@ -112,8 +92,14 @@ pub(crate) struct TpSlotCompaction {
 enum TpWorkerCommand {
     RestoreRequest {
         request_id: RequestId,
-        snapshot_slot: Option<usize>,
+        snapshot: Option<(SnapshotTier, usize)>,
         boundary: usize,
+        start: Arc<TpCommandStartGate>,
+        resp: mpsc::Sender<TpWorkerResponse>,
+    },
+    SpillSnapshot {
+        gpu_slot: usize,
+        host_slot: usize,
         start: Arc<TpCommandStartGate>,
         resp: mpsc::Sender<TpWorkerResponse>,
     },
@@ -330,6 +316,9 @@ pub(crate) struct TpDecodeStepItem {
     token_id: u32,
     logprobs: Option<usize>,
     sampling_params: SamplingParams,
+    /// Request-local step a seeded row samples at: the number of tokens the
+    /// request has already generated.
+    sample_step: u64,
     /// Scheduler-assigned decode slot under CUDA Graph TP. Rows must arrive in
     /// dense slot order (`slot_idx == row`); on the request's first decode row
     /// the worker D2D-copies its prefill recurrent state into the slot and
@@ -349,6 +338,7 @@ impl TpDecodeStepItem {
             token_id,
             logprobs,
             sampling_params,
+            sample_step: 0,
             slot_idx: None,
         }
     }
@@ -358,9 +348,11 @@ impl TpDecodeStepItem {
         token_id: u32,
         logprobs: Option<usize>,
         sampling_params: SamplingParams,
+        sample_step: u64,
         slot_idx: usize,
     ) -> Self {
         Self {
+            sample_step,
             slot_idx: Some(slot_idx),
             ..Self::new(request_id, token_id, logprobs, sampling_params)
         }
@@ -470,13 +462,23 @@ impl Qwen35TpExecutor {
             };
             let kv = self.request_kvs.get_mut(&chunk.request_id).unwrap();
             let boundary = self.kv_cache.apply_prefill(kv, first_token)?;
-            if let Some(reservation) = self.kv_cache.reserve_snapshot(kv, boundary)? {
+            if let Some(plan) = self.kv_cache.plan_reserve_snapshot(kv, boundary)? {
+                if let Some(spill) = plan.spill() {
+                    if let Err(error) =
+                        self.broadcast_spill_snapshot(spill.gpu_slot, spill.host_slot)
+                    {
+                        self.kv_cache.abort_reserve_snapshot(&plan);
+                        return Err(error);
+                    }
+                }
+                let reservation = plan.reservation();
+                self.kv_cache.commit_reserve_snapshot(&plan);
                 match self.broadcast_save_snapshot(chunk.request_id, reservation.recurrent_slot()) {
                     Ok(positions) if positions.iter().all(|&p| p == boundary) => {
                         self.kv_cache.publish_snapshot(reservation);
                     }
                     result => {
-                        self.kv_cache.abort_snapshot(reservation);
+                        self.kv_cache.abort_snapshot(&reservation);
                         let positions = result?;
                         anyhow::bail!(
                             "TP snapshot boundary mismatch: {positions:?}, expected {boundary}"
@@ -538,8 +540,10 @@ impl Qwen35TpExecutor {
             )
             .map_err(TpBeginRequestError::Recoverable)?;
         let boundary = restore.as_ref().map_or(0, SnapshotGuard::boundary);
-        let snapshot_slot = restore.as_ref().map(SnapshotGuard::recurrent_slot);
-        let positions = match self.broadcast_restore_request(request_id, snapshot_slot, boundary) {
+        let snapshot = restore
+            .as_ref()
+            .map(|guard| (guard.tier(), guard.recurrent_slot()));
+        let positions = match self.broadcast_restore_request(request_id, snapshot, boundary) {
             Ok(positions) => positions,
             Err(error) => {
                 let _ = self.kv_cache.release_request(&mut kv);
@@ -592,32 +596,41 @@ impl Qwen35TpExecutor {
         self.kv_cache.enabled()
     }
 
+    pub(crate) fn prefix_cache_counters(&self) -> Option<PrefixCacheCounters> {
+        self.kv_cache.prefix_cache_counters()
+    }
+
     pub(crate) fn log_prefix_cache_stats(&self) {
         let stats = self.kv_cache.stats();
         log::info!(
-            "prefix cache summary: ranks={}, joint_hits={}, hit_tokens={}, kv_only_fallbacks={}, snapshot_misses={}, inserts={}, evictions={}, occupancy={}/{}",
+            "prefix cache summary: ranks={}, joint_hits={}, hit_tokens={}, host_hits={}, kv_only_fallbacks={}, snapshot_misses={}, inserts={}, spills={}, evictions={}, host_evictions={}, occupancy={}/{} host={}/{}",
             self.world_size,
             stats.joint_hits,
             stats.joint_hit_tokens,
+            stats.host_hits,
             stats.kv_only_fallbacks,
             stats.snapshot_misses,
             stats.inserts,
+            stats.spills,
             stats.evictions,
+            stats.host_evictions,
             self.kv_cache.snapshot_occupancy(),
             self.kv_cache.snapshot_slots(),
+            self.kv_cache.snapshot_host_occupancy(),
+            self.kv_cache.snapshot_host_slots(),
         );
     }
 
     fn broadcast_restore_request(
         &self,
         request_id: RequestId,
-        snapshot_slot: Option<usize>,
+        snapshot: Option<(SnapshotTier, usize)>,
         boundary: usize,
     ) -> Result<Vec<usize>> {
         let resp_rx = self.dispatch_mutating("RestoreRequest", |start, resp| {
             TpWorkerCommand::RestoreRequest {
                 request_id,
-                snapshot_slot,
+                snapshot,
                 boundary,
                 start,
                 resp,
@@ -630,6 +643,25 @@ impl Qwen35TpExecutor {
             "RestoreRequest",
             &self.poison,
         )
+    }
+
+    fn broadcast_spill_snapshot(&self, gpu_slot: usize, host_slot: usize) -> Result<()> {
+        let resp_rx = self.dispatch_mutating("SpillSnapshot", |start, resp| {
+            TpWorkerCommand::SpillSnapshot {
+                gpu_slot,
+                host_slot,
+                start,
+                resp,
+            }
+        })?;
+        let responses =
+            recv_runtime_responses(&resp_rx, self.world_size, "SpillSnapshot", &self.poison)?;
+        validate_dispatched_responses(
+            validate_ack_responses(responses, self.world_size, "spill snapshot"),
+            "SpillSnapshot",
+            &self.poison,
+        )?;
+        Ok(())
     }
 
     fn broadcast_save_snapshot(
@@ -681,7 +713,9 @@ impl Qwen35TpExecutor {
             enable_cuda_graph,
             device_ordinals,
             max_batch,
+            None,
             max_prefill_tokens,
+            0,
             0,
         )
     }
@@ -691,8 +725,10 @@ impl Qwen35TpExecutor {
         enable_cuda_graph: bool,
         device_ordinals: &[usize],
         max_batch: usize,
+        max_model_len: Option<usize>,
         max_prefill_tokens: usize,
         prefix_snapshot_bytes: usize,
+        host_snapshot_bytes: usize,
     ) -> Result<Self> {
         validate_cuda_ordinals(device_ordinals)?;
         anyhow::ensure!(
@@ -706,6 +742,7 @@ impl Qwen35TpExecutor {
         );
 
         let world_size = device_ordinals.len();
+        crate::capacity::ServingCapacity::validate_request(max_batch, max_batch, world_size)?;
         let mut models = Vec::with_capacity(world_size);
         for (rank, &device_ordinal) in device_ordinals.iter().enumerate() {
             models.push(Qwen35Model::from_safetensors_with_runtime_and_capacity(
@@ -716,8 +753,11 @@ impl Qwen35TpExecutor {
                     device_ordinal,
                     gdn_backend: crate::Qwen35GdnBackend::Triton,
                     prefix_snapshot_bytes,
+                    offload_staging_slots: 0,
                 },
                 max_batch,
+                max_batch,
+                max_model_len,
             )?);
         }
         let first = models
@@ -751,19 +791,27 @@ impl Qwen35TpExecutor {
             min_capacity_pages = min_capacity_pages.min(model.kv_buffer().num_blocks());
         }
         let snapshot_slots = first.prefix_snapshot_slots();
+        let snapshot_bytes_per_slot =
+            crate::recurrent_state::bytes_per_request(first.config(), geometry);
+        let host_slot_count = crate::recurrent_state::host_snapshot_slots(
+            host_snapshot_bytes,
+            snapshot_bytes_per_slot,
+        )?;
         anyhow::ensure!(
             models
                 .iter()
                 .all(|m| m.prefix_snapshot_slots() == snapshot_slots),
             "TP snapshot slot counts differ"
         );
-        let kv_cache = Qwen35PrefixCache::new(
-            KvCacheManager::from_buffer(first.kv_buffer().clone(), min_capacity_pages)?,
+        let kv_cache = Qwen35PrefixCache::new_with_host(
+            first.kv_buffer().clone(),
+            min_capacity_pages,
             snapshot_slots,
+            host_slot_count,
         )?;
         let padding_block_id = kv_cache.pool().padding_block_id();
         let capacity_pages_for_requests = min_capacity_pages.saturating_sub(1);
-        let max_position_embeddings = first.config().max_position_embeddings;
+        let max_position_embeddings = first.capacity().max_model_len;
         let eos_token_ids = first.config().eos_token_ids.clone();
 
         let nccl_id = cudarc::nccl::safe::Id::new()
@@ -783,6 +831,7 @@ impl Qwen35TpExecutor {
                 max_prefill_tokens,
                 graph_enabled,
                 padding_block_id,
+                host_slot_count,
                 nccl_id,
                 Arc::clone(&startup_gate),
                 Arc::clone(&effective_max_batch),
@@ -817,16 +866,17 @@ impl Qwen35TpExecutor {
                 }
             }
         }
-        anyhow::ensure!(
-            min_rank_max_batch > 0,
-            "Qwen3.5 TP has no memory capacity for one recurrent request state"
-        );
-        effective_max_batch.store(min_rank_max_batch, Ordering::Release);
         if min_rank_max_batch < max_batch {
-            log::warn!(
-                "Qwen3.5 TP max_batch reduced from {max_batch} to {min_rank_max_batch} by rank-local recurrent-state memory capacity"
+            startup_gate.cancel();
+            anyhow::bail!(
+                "Qwen3.5 TP rank-local memory fits at most max_resident={min_rank_max_batch}, \
+                 below requested max_resident={max_batch}; refusing to silently downgrade"
             );
         }
+        effective_max_batch.store(min_rank_max_batch, Ordering::Release);
+        log::info!(
+            "Qwen3.5 TP{world_size} capacity ready: single cohort, decode_width={max_batch}, max_resident={min_rank_max_batch}"
+        );
         let (watchdog_done, watchdog) = match spawn_nccl_startup_watchdog() {
             Ok(watchdog) => watchdog,
             Err(err) => {
@@ -913,60 +963,16 @@ impl Qwen35TpExecutor {
         self.eos_token_ids.contains(&token_id)
     }
 
-    /// Pre-capture every reachable decode bucket on every rank, phase-by-phase
-    /// and barriered by the controller so a captured collective's first launch
-    /// never overlaps a peer's capture (qwen3 sweep precedent).
+    /// Pre-capture every decode bucket up to `max_batch` on every rank.
     fn run_decode_graph_precapture_sweep(&self) -> Result<()> {
-        // NCCL has no device timeout, so a desynced sweep wedges forever; this
-        // watchdog aborts on the deadline. abort() not exit() — exit's cudart
-        // atexit teardown takes the same wedged driver lock — and it disarms
-        // only on the explicit success send (drop-on-error stays armed).
-        let (sweep_done_tx, sweep_done_rx) = mpsc::sync_channel::<()>(1);
-        let deadline = Instant::now() + TP_PRECAPTURE_TIMEOUT;
-        let watchdog = thread::Builder::new()
-            .name("qwen35-tp-precapture-watchdog".into())
-            .spawn(move || {
-                if sweep_done_rx.recv_timeout(TP_PRECAPTURE_TIMEOUT).is_ok() {
-                    return;
-                }
-                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-                eprintln!(
-                    "Qwen3.5 TP decode graph pre-capture did not complete within {}s — NCCL wedge suspected, aborting",
-                    TP_PRECAPTURE_TIMEOUT.as_secs()
-                );
-                log::error!(
-                    "Qwen3.5 TP decode graph pre-capture did not complete within {}s — NCCL wedge suspected, aborting",
-                    TP_PRECAPTURE_TIMEOUT.as_secs()
-                );
-                std::process::abort();
-            })
-            .map_err(|e| anyhow::anyhow!("failed to spawn Qwen3.5 TP pre-capture watchdog: {e}"))?;
-
-        let started = Instant::now();
         let max_bucket = bucket_for(self.max_batch);
-        let sweep = (|| {
-            self.run_precapture_phase(PrecapturePhase::Warmup)?;
-            for (bucket_idx, &bucket) in BATCH_BUCKETS.iter().enumerate() {
-                if bucket > max_bucket {
-                    break;
-                }
-                self.run_precapture_phase(PrecapturePhase::Capture { bucket_idx })?;
-                self.run_precapture_phase(PrecapturePhase::Launch { bucket_idx })?;
-            }
-            self.run_precapture_phase(PrecapturePhase::Finalize)
-        })();
-        sweep?;
-        sweep_done_tx
-            .send(())
-            .map_err(|_| anyhow::anyhow!("Qwen3.5 TP pre-capture watchdog exited"))?;
-        watchdog
-            .join()
-            .map_err(|_| anyhow::anyhow!("Qwen3.5 TP pre-capture watchdog panicked"))?;
-        log::info!(
-            "Qwen3.5 TP decode graph pre-capture: buckets up to {max_bucket} captured per rank in {:.2}s",
-            started.elapsed().as_secs_f64()
-        );
-        Ok(())
+        let buckets = BATCH_BUCKETS
+            .iter()
+            .take_while(|&&bucket| bucket <= max_bucket)
+            .count();
+        precapture_sweep("Qwen3.5 TP", buckets, |phase| {
+            self.run_precapture_phase(phase)
+        })
     }
 
     fn run_precapture_phase(&self, phase: PrecapturePhase) -> Result<()> {
@@ -1138,6 +1144,7 @@ impl Qwen35TpExecutor {
                         request.token_id,
                         request.logprobs,
                         SamplingParams::default(),
+                        0,
                         slot,
                     ))
                 })
@@ -1575,7 +1582,7 @@ fn sample_decode_rows(
         .iter()
         .map(|request| &request.sampling_params)
         .collect();
-    let steps = vec![0u64; bs];
+    let steps: Vec<u64> = requests.iter().map(|request| request.sample_step).collect();
     let tokens =
         pegainfer_sample::select_batch(ctx, logits, &params_refs, &steps, sample_seed, scratch)?;
     anyhow::ensure!(
@@ -1707,37 +1714,6 @@ impl From<PrefillStepItem> for TpPrefillChunkItem {
             true,
         )
     }
-}
-
-struct CublasThreadGuard;
-
-impl Drop for CublasThreadGuard {
-    fn drop(&mut self) {
-        unsafe {
-            crate::ffi::cublas_destroy();
-        }
-    }
-}
-
-fn bind_worker_thread(model: &Qwen35Model) -> Result<CublasThreadGuard> {
-    let ctx = model.device_ctx();
-    unsafe {
-        let err = crate::ffi::cuda_set_device(ctx.device_ordinal as i32);
-        if err != 0 {
-            return Err(anyhow::anyhow!(
-                "Failed to set CUDA device {} on Qwen3.5 TP worker thread: cudaError={}",
-                ctx.device_ordinal,
-                err
-            ));
-        }
-    }
-    ctx.ctx.bind_to_thread().map_err(|e| {
-        anyhow::anyhow!("Failed to bind CUDA context to Qwen3.5 TP worker thread: {e}")
-    })?;
-    unsafe {
-        crate::ffi::cublas_init();
-    }
-    Ok(CublasThreadGuard)
 }
 
 fn validate_position_responses(

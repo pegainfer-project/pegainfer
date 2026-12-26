@@ -23,7 +23,6 @@ serde_json = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["sync"] }
 
 [build-dependencies]
 pegainfer-build = { workspace = true }

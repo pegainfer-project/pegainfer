@@ -7,5 +7,5 @@ mod model;
 pub mod model_line;
 mod scheduler;
 pub use model::Model;
-pub use model::ModelOptions;
-pub use model::TokenInput;
+pub use pegainfer_frontend::slot_scheduler::ModelOptions;
+pub use pegainfer_frontend::slot_scheduler::TokenInput;

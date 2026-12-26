@@ -444,6 +444,39 @@ impl DeviceContext {
             .synchronize()
             .map_err(|e| anyhow!("Sync failed: {}", e))
     }
+
+    /// Makes this device and its context current on the calling thread and creates the
+    /// thread's cuBLAS handles, which are thread-local.
+    pub fn bind_thread(&self) -> Result<CublasThreadGuard> {
+        let thread = std::thread::current();
+        let thread = thread.name().unwrap_or("unnamed");
+        let err = unsafe { ffi::cuda_set_device(self.device_ordinal as i32) };
+        if err != 0 {
+            return Err(anyhow!(
+                "Failed to set CUDA device {} on thread {thread}: cudaError={err}",
+                self.device_ordinal
+            ));
+        }
+        self.ctx
+            .bind_to_thread()
+            .map_err(|e| anyhow!("Failed to bind the CUDA context to thread {thread}: {e}"))?;
+        unsafe {
+            ffi::cublas_init();
+        }
+        Ok(CublasThreadGuard)
+    }
+}
+
+/// Destroys the calling thread's cuBLAS handles when dropped, so it must drop on the
+/// thread that created them, after that thread's last GEMM.
+pub struct CublasThreadGuard;
+
+impl Drop for CublasThreadGuard {
+    fn drop(&mut self) {
+        unsafe {
+            ffi::cublas_destroy();
+        }
+    }
 }
 
 /// 1D device tensor (vector) — stored as bf16.

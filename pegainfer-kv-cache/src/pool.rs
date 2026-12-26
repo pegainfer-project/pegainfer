@@ -8,6 +8,7 @@ use kvbm_logical::integrations::ScheduleError;
 use kvbm_logical::manager::BlockManager;
 use kvbm_logical::pools::BlockDuplicationPolicy;
 use kvbm_logical::registry::BlockRegistry;
+use serde::Deserialize;
 
 use crate::view::KvView;
 
@@ -84,6 +85,62 @@ impl BlockPool {
     /// subsequent request must restore it from the CPU tier.
     pub fn evict_inactive(&self) {
         self.block_manager.evict_inactive();
+    }
+
+    /// Whether a whole packed prefix is still representable by the resident
+    /// KV pages, in order. Active and inactive pages both count; nothing is
+    /// promoted or pinned.
+    pub fn has_resident_prefix(&self, hashes: &[[u8; 16]]) -> bool {
+        let mut seq_hashes = Vec::with_capacity(hashes.len());
+        for hash in hashes {
+            let Some(hash) = sequence_hash_from_bytes(*hash) else {
+                return false;
+            };
+            seq_hashes.push(hash);
+        }
+        self.block_manager.resident_prefix_len(&seq_hashes) == seq_hashes.len()
+    }
+
+    /// Precompute a prompt's cacheable block hashes once so a multi-rank router
+    /// can probe every rank's [`BlockPool`] via [`Self::resident_prefix_tokens`]
+    /// without re-hashing per rank.
+    ///
+    /// Bounded by `(prompt_tokens.len() - 1) / block_size` so the final prompt
+    /// token always remains uncached for prefill logits.
+    pub fn prompt_prefix_hashes(
+        &self,
+        prompt_tokens: &[u32],
+        lora_name: Option<&str>,
+    ) -> PromptPrefixHashes {
+        let cacheable = prompt_tokens.len().saturating_sub(1) / self.block_size;
+        if cacheable == 0 {
+            return PromptPrefixHashes {
+                block_size: self.block_size,
+                hashes: Vec::new(),
+            };
+        }
+        let request = self.new_request(prompt_tokens.to_vec(), 0, lora_name);
+        let mut hashes = request.seq.inner().sequence().all_sequence_hashes();
+        hashes.truncate(cacheable);
+        PromptPrefixHashes {
+            block_size: self.block_size,
+            hashes,
+        }
+    }
+
+    /// Contiguous cached prefix tokens resident in the active or inactive pool
+    /// for precomputed `prefix_hashes`. Nothing is promoted or pinned.
+    pub fn resident_prefix_tokens(&self, prefix_hashes: &PromptPrefixHashes) -> usize {
+        debug_assert_eq!(
+            self.block_size, prefix_hashes.block_size,
+            "PromptPrefixHashes must be probed against a pool with matching block_size"
+        );
+        if prefix_hashes.hashes.is_empty() {
+            return 0;
+        }
+        self.block_manager
+            .resident_prefix_len(&prefix_hashes.hashes)
+            * self.block_size
     }
 
     /// Return active prompt-prefix hashes without promoting inactive entries or
@@ -208,6 +265,13 @@ impl BlockPool {
             probe.held.push(self.block_manager.register_block(complete));
         }
     }
+}
+
+/// Precomputed cacheable block hashes for one prompt, reusable across
+/// multiple [`BlockPool::resident_prefix_tokens`] probes.
+pub struct PromptPrefixHashes {
+    block_size: usize,
+    hashes: Vec<SequenceHash>,
 }
 
 /// A prompt's prefix resolved against the GPU cache, ready to drive a CPU-tier
@@ -645,6 +709,12 @@ impl RequestKv {
     }
 }
 
+/// Unpack the 16-byte content key back into kvbm's lineage hash.
+fn sequence_hash_from_bytes(hash: [u8; 16]) -> Option<SequenceHash> {
+    let de = serde::de::value::SeqDeserializer::<_, serde::de::value::Error>::new(hash.into_iter());
+    SequenceHash::deserialize(de).ok()
+}
+
 /// Pack a kvbm [`SequenceHash`] (lineage hash) into the 16-byte content key the
 /// offload tier addresses blocks by. Big-endian for a stable on-wire ordering.
 fn sequence_hash_bytes(hash: &SequenceHash) -> [u8; 16] {
@@ -733,9 +803,61 @@ mod tests {
         request.schedule_prefill(32, &pool).expect("schedule");
         request.apply_prefill_chunk(&pool).expect("apply");
 
-        assert_eq!(pool.active_prefix_hashes(prompt.clone(), None).len(), 2);
+        let hashes = pool.active_prefix_hashes(prompt.clone(), None);
+        assert_eq!(hashes.len(), 2);
+        assert!(pool.has_resident_prefix(&hashes[..1]));
+        let prefix: Vec<[u8; 16]> = request
+            .assigned_block_hashes()
+            .into_iter()
+            .take(2)
+            .map(|(_, hash)| hash)
+            .collect();
+        assert!(pool.has_resident_prefix(&prefix));
+        let boundary = *prefix.last().expect("non-empty prefix");
+        let mut broken = prefix.clone();
+        broken[0] = [0xAB; 16];
+        assert!(pool.has_resident_prefix(&[boundary]));
+        assert!(
+            !pool.has_resident_prefix(&broken),
+            "a resident boundary page must not hide a missing earlier page"
+        );
         request.release().expect("release");
+        assert!(pool.has_resident_prefix(&hashes[..1]));
+        assert!(pool.has_resident_prefix(&prefix));
+        pool.evict_inactive();
+        assert!(!pool.has_resident_prefix(&hashes[..1]));
+        assert!(!pool.has_resident_prefix(&prefix));
         assert!(pool.active_prefix_hashes(prompt, None).is_empty());
+    }
+
+    #[test]
+    fn resident_prefix_tokens_counts_active_and_inactive_without_pinning() {
+        let pool = BlockPool::new(16, 8).expect("pool");
+        // Exact 2-block boundary (32 tokens): final-token rule caps cacheable prefix to 1 block (16).
+        let exact_boundary = vec![9u32; 32];
+        let mut req = pool.new_request(exact_boundary.clone(), 1, None);
+        req.schedule_prefill(32, &pool).expect("schedule");
+        req.apply_prefill(1, &pool).expect("apply");
+
+        let exact_hashes = pool.prompt_prefix_hashes(&exact_boundary, None);
+        assert_eq!(pool.resident_prefix_tokens(&exact_hashes), 16);
+
+        // One token longer (33 tokens) reuses both complete blocks (32 tokens).
+        let mut longer = exact_boundary;
+        longer.push(42);
+        let longer_hashes = pool.prompt_prefix_hashes(&longer, None);
+        assert_eq!(pool.resident_prefix_tokens(&longer_hashes), 32);
+
+        // Dropping the active request moves blocks to the inactive LRU pool;
+        // resident_prefix_tokens still sees them without pinning or promoting.
+        req.release().expect("release");
+        let avail_before = pool.available_blocks();
+        assert_eq!(pool.resident_prefix_tokens(&longer_hashes), 32);
+        assert_eq!(pool.available_blocks(), avail_before);
+
+        // Evicting the inactive pool clears the unpinned blocks.
+        pool.evict_inactive();
+        assert_eq!(pool.resident_prefix_tokens(&longer_hashes), 0);
     }
 
     #[test]

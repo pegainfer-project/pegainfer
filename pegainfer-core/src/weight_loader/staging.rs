@@ -22,6 +22,8 @@ const BF16_SIZE: usize = std::mem::size_of::<bf16>();
 const STAGE_BYTES: usize = 32 << 20;
 /// Widest fill team per rank, before the core-count cap.
 const FILL_THREADS: usize = 8;
+/// Per rank when local ranks load at once; see `docs/models/glm52/ep4-gb300.md`.
+pub const RANK_FILL_THREADS: usize = 4;
 /// Small tails do not amortize dispatching work across the fill team.
 const PARALLEL_FILL_MIN_BYTES: usize = 1 << 20;
 
@@ -52,13 +54,13 @@ struct FillPool {
 
 impl FillPool {
     fn new() -> Result<Self> {
-        Self::with_workers(fill_threads())
+        Self::with_workers(fill_threads(), "weight-fill".to_owned())
     }
 
-    fn with_workers(workers: usize) -> Result<Self> {
+    fn with_workers(workers: usize, name: String) -> Result<Self> {
         let pool = ThreadPoolBuilder::new()
             .num_threads(workers)
-            .thread_name(|worker| format!("weight-fill-{worker}"))
+            .thread_name(move |worker| format!("{name}-{worker}"))
             .build()
             .map_err(|e| anyhow::anyhow!("build weight-fill pool failed: {e}"))?;
         Ok(Self { pool, workers })
@@ -142,6 +144,15 @@ pub(crate) struct WeightStager {
 
 impl WeightStager {
     pub(crate) fn new(ctx: &DeviceContext) -> Result<Self> {
+        Self::with_fill(ctx, FillPool::new()?)
+    }
+
+    pub(crate) fn for_rank(ctx: &DeviceContext, rank: usize) -> Result<Self> {
+        let fill = FillPool::with_workers(RANK_FILL_THREADS, format!("weight-fill-{rank}"))?;
+        Self::with_fill(ctx, fill)
+    }
+
+    fn with_fill(ctx: &DeviceContext, fill: FillPool) -> Result<Self> {
         let make = || -> Result<StagingBuf> {
             // SAFETY: every byte a DMA reads is initialized by `stage_chunk`'s
             // fill callback first; buffer reuse is gated on `dma_done`.
@@ -156,23 +167,25 @@ impl WeightStager {
         Ok(Self {
             stream: ctx.stream.clone(),
             bufs: [make()?, make()?],
-            fill: FillPool::new()?,
+            fill,
             next: 0,
         })
     }
 
     /// # Safety
     /// `dst_at` must address `src.len()` writable bytes still allocated on the
-    /// stager's stream, as validated by [`prepare`].
-    pub(crate) unsafe fn upload_at(&mut self, src: &[u8], dst_at: u64) -> Result<()> {
+    /// stager's stream, as validated by [`prepare`] or [`prepare_bytes_at`].
+    pub(crate) unsafe fn upload_at(&mut self, src: &[u8], dst_at: u64) -> Result<usize> {
+        let mut copies = 0;
         for (i, chunk) in src.chunks(STAGE_BYTES).enumerate() {
             let chunk_at = dst_at + (i * STAGE_BYTES) as u64;
             let fill = |pool: &FillPool, stage: &mut [MaybeUninit<u8>]| pool.copy(chunk, stage);
             // SAFETY: the chunks partition `src`, so `chunk_at` stays inside
             // the validated destination range, with `chunk.len() <= STAGE_BYTES`.
             unsafe { self.stage_chunk(chunk.len(), chunk_at, fill) }?;
+            copies += 1;
         }
-        Ok(())
+        Ok(copies)
     }
 
     /// # Safety
@@ -347,6 +360,24 @@ pub(crate) fn prepare_bytes(
     Ok(dst_ptr)
 }
 
+pub(crate) fn prepare_bytes_at(
+    stream: &Arc<CudaStream>,
+    bytes: usize,
+    dst: &mut CudaSlice<u8>,
+    dst_offset: usize,
+) -> Result<u64> {
+    ensure_uploadable(stream, dst)?;
+    anyhow::ensure!(
+        dst_offset
+            .checked_add(bytes)
+            .is_some_and(|end| end <= dst.len()),
+        "staged byte upload out of bounds: dst_offset {dst_offset} + {bytes} source bytes > dst len {}",
+        dst.len()
+    );
+    let (dst_ptr, _dst_order) = dst.device_ptr_mut(stream);
+    Ok(dst_ptr + dst_offset as u64)
+}
+
 /// Validates a contiguous staged upload and returns the destination device
 /// address for a deferred [`WeightStager::upload_at`].
 pub(crate) fn prepare(
@@ -457,7 +488,7 @@ mod tests {
     fn fill_pool_strided_matches_scalar_gather() {
         // Fixed width: `FillPool::new()` would collapse to the serial path on a
         // single-CPU runner, so the parallel case below would not be exercised.
-        let pool = FillPool::with_workers(2).expect("build fill pool");
+        let pool = FillPool::with_workers(2, "weight-fill".to_owned()).expect("build fill pool");
         for &(rows, total_cols, col_offset, take) in &[
             (1usize, 7usize, 0usize, 7usize),
             (3, 8, 2, 5),
@@ -490,6 +521,20 @@ mod tests {
                 dst, expect,
                 "rows={rows} total_cols={total_cols} col_offset={col_offset} take={take}"
             );
+        }
+    }
+
+    #[test]
+    fn fill_pool_copy_matches_source() {
+        let pool = FillPool::with_workers(RANK_FILL_THREADS, "weight-fill-0".to_owned())
+            .expect("build fill pool");
+        for len in [0usize, 1, 3, 4095, 4096, 1 << 20, (3 << 20) + 17] {
+            let src: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let mut dst = vec![MaybeUninit::new(0xa5u8); len];
+            pool.copy(&src, &mut dst);
+            // SAFETY: every element was initialized before the copy.
+            let dst = unsafe { std::slice::from_raw_parts(dst.as_ptr().cast::<u8>(), len) };
+            assert_eq!(dst, &src[..], "fill pool copy mismatch at len={len}");
         }
     }
 

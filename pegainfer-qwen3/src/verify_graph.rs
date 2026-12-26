@@ -33,6 +33,7 @@ use pegainfer_kv_cache::KvView;
 use crate::batch_decode_buffers::BATCH_BUCKETS;
 use crate::config::PREFILL_ATTENTION_CTA_TILE_Q;
 use crate::prefill::PrefillBuffers;
+use crate::sizing;
 use crate::weights::Qwen3Model;
 
 /// All GPU scratch the verify forward needs, sized once for `max_batch * span`
@@ -76,6 +77,70 @@ pub(crate) struct VerifyGraphBuffers {
 }
 
 impl VerifyGraphBuffers {
+    /// Device bytes [`Self::new`] allocates for this geometry: the prefill
+    /// scratch, hidden/logits buffers, token ids, and the preallocated paged
+    /// attention plan. The DFlash memory reservation bills this up front
+    /// because `new` runs lazily on the first verify, after the KV pool has
+    /// already taken the budget.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn reservation_bytes(
+        hidden_dim: usize,
+        q_dim: usize,
+        kv_dim: usize,
+        inter_dim: usize,
+        logits_rows: usize,
+        num_attention_heads: usize,
+        num_key_value_heads: usize,
+        max_batch: usize,
+        span: usize,
+        capture_layers: usize,
+        max_total_pages: usize,
+    ) -> Result<usize> {
+        const BF16: usize = std::mem::size_of::<half::bf16>();
+        const I32: usize = std::mem::size_of::<i32>();
+        let rows = sizing::product(&[max_batch, span])?;
+        let group = (num_attention_heads / num_key_value_heads.max(1)).max(1);
+        let max_tiles = sizing::product(&[rows, group])?;
+
+        // PrefillBuffers: 3x hidden (hidden_out, normed, o_buf), 2x q
+        // (q_batch, attn_output), 2x kv (k_batch, v_batch), 3x inter
+        // (gate/up/act).
+        let prefill_elements = sizing::sum(&[
+            sizing::product(&[3, hidden_dim])?,
+            sizing::product(&[2, q_dim])?,
+            sizing::product(&[2, kv_dim])?,
+            sizing::product(&[3, inter_dim])?,
+        ])?;
+        let prefill = sizing::product(&[prefill_elements, rows, BF16])?;
+        let hidden = sizing::product(&[hidden_dim, rows, BF16])?;
+        let captured = sizing::product(&[hidden_dim, capture_layers.max(1), rows, BF16])?;
+        let all_logits = sizing::product(&[logits_rows, rows, BF16])?;
+        let token_ids = sizing::product(&[rows, std::mem::size_of::<u32>()])?;
+        let plan_entries = sizing::sum(&[
+            max_total_pages,
+            max_batch.saturating_add(1),
+            max_batch,
+            rows, // batch_indices
+            rows, // positions
+            max_batch.saturating_add(1),
+            max_tiles, // request_indices
+            max_tiles, // qo_tile_indices
+            max_tiles, // kv_tile_indices
+            max_batch,
+            1, // total_num_rows
+        ])?;
+        let plan = sizing::product(&[plan_entries, I32])?;
+
+        sizing::sum(&[
+            prefill, hidden,     // hidden
+            captured,   // captured_hidden
+            hidden,     // all_logits_normed
+            all_logits, // all_logits
+            token_ids,  // token_ids_d
+            plan,       // PrefillPagedPlan::new_preallocated
+        ])
+    }
+
     /// Allocate verify scratch for up to `max_batch` requests, each a fixed
     /// `span`-token block. `num_capture_layers` is the DFlash target-layer count
     /// (the captured-hidden buffer holds one `hidden_size` slice per layer).
@@ -470,5 +535,24 @@ impl Qwen3Model {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reservation_bytes_matches_the_verify_allocations() {
+        // hidden=4, q=8, kv=4, inter=8, logits=16, heads=2/1, batch=2, span=3,
+        // capture_layers=1, pages=10.
+        let bytes =
+            VerifyGraphBuffers::reservation_bytes(4, 8, 4, 8, 16, 2, 1, 2, 3, 1, 10).unwrap();
+        // rows=6, group=2, tiles=12:
+        //   prefill = (3*4 + 2*8 + 2*4 + 3*8) * 6 * 2 = 720
+        //   hidden = 4*6*2 = 48; captured = 4*1*6*2 = 48; all_logits = 16*6*2 = 192
+        //   hidden + all_logits_normed = 96; token ids = 6*4 = 24
+        //   plan = (10 + 3 + 2 + 6 + 6 + 3 + 3*12 + 2 + 1) * 4 = 276
+        assert_eq!(bytes, 720 + 96 + 48 + 192 + 24 + 276);
     }
 }

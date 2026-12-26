@@ -272,6 +272,7 @@ fn build_speculative_verify_items(
             token_ids,
             active.params,
             active.stop_policy.clone(),
+            active.generated_count as u64,
         ));
     }
     requests
@@ -288,6 +289,7 @@ fn build_gated_verify_items(active: &[ActiveRequestState]) -> Vec<VerifyStepItem
                 vec![req.last_token],
                 req.params,
                 req.stop_policy.clone(),
+                req.generated_count as u64,
             )
         })
         .collect()
@@ -330,6 +332,7 @@ fn build_decode_items(active: &[ActiveRequestState], indices: &[usize]) -> Vec<D
                 params: r.params,
                 logprobs: r.logprobs,
                 lora_adapter: r.lora_adapter.clone(),
+                sample_step: r.generated_count as u64,
             }
         })
         .collect()
@@ -459,6 +462,8 @@ mod tests {
         assert_eq!(verify[0].as_slice().len(), 8);
         assert_eq!(verify[0].as_slice(), (0..8).collect::<Vec<_>>());
         assert_eq!(verify[0].stop_policy, StopPolicy::default());
+        // Row j commits token 24 + j, the step plain decode samples it at.
+        assert_eq!(verify[0].sample_steps(), 24..32);
     }
 
     // The plan selector is the whole batch-formation policy: what the scheduler

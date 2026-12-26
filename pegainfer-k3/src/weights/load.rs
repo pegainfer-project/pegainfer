@@ -18,6 +18,7 @@ use log::debug;
 use log::error;
 use log::info;
 use memmap2::Mmap;
+use pegainfer_core::weight_loader::ByteWeightStager;
 
 use super::K3ExpertRegionKind;
 use super::K3RankGpuContext;
@@ -25,7 +26,6 @@ use super::K3RankLoadBundle;
 use super::expected_tensor_contract;
 use super::expert_placement;
 use super::mmap_file;
-use super::staging::K3WeightStager;
 use super::text_tensor_name;
 
 // One mmap per event keeps source lifetimes explicit without the large-tail
@@ -35,13 +35,14 @@ const LIVE_MMAP_GROUPS: usize = 16;
 
 enum WeightUploader {
     Pageable,
-    Staged(K3WeightStager),
+    Staged(ByteWeightStager),
 }
 
 impl WeightUploader {
     fn new(ctx: &K3RankGpuContext, rank: usize, weight_staging: bool) -> Result<Self> {
         if weight_staging {
-            Ok(Self::Staged(K3WeightStager::new(ctx, rank)?))
+            let stager = ByteWeightStager::for_rank(&ctx.device_context()?, rank)?;
+            Ok(Self::Staged(stager))
         } else {
             Ok(Self::Pageable)
         }
@@ -77,7 +78,7 @@ impl WeightUploader {
                     .context("K3 pageable H2D copy")?;
                 Ok(1)
             }
-            Self::Staged(stager) => stager.upload(src, dst, dst_offset),
+            Self::Staged(stager) => stager.upload_at(src, dst, dst_offset),
         }
     }
 }

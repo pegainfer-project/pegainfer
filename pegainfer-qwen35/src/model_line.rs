@@ -15,6 +15,8 @@ use pegainfer_frontend::vllm::ParserSelection;
 use crate::Qwen35DecodeOverlap;
 use crate::Qwen35GdnBackend;
 use crate::Qwen35LaunchOptions;
+use crate::Qwen35OffloadOptions;
+use crate::Qwen35P2pOptions;
 use crate::StepPolicy;
 
 pub static MODEL_LINE: Qwen35Line = Qwen35Line;
@@ -27,11 +29,25 @@ struct Qwen35Cli {
     /// Per-rank GPU budget in MiB for joint prefix snapshots; zero disables reuse.
     #[arg(long, default_value_t = 0)]
     qwen35_prefix_cache_mib: usize,
-    /// Decode-batch capacity, 1..=64. Qwen3.5 internally rounds allocation to
-    /// the next graph bucket but admits only this many scheduler slots; defaults
-    /// to 64.
+    /// Per-rank pinned-host budget in MiB for spilled prefix snapshots; zero
+    /// disables the host tier and requires no extra GPU memory. Cannot be
+    /// combined with --kv-offload, which keeps its own host copy.
+    #[arg(long, default_value_t = 0)]
+    qwen35_snapshot_host_mib: usize,
+    /// Per-step decode width limit (1..=64, default 64).
     #[arg(long)]
-    max_batch: Option<usize>,
+    decode_width: Option<usize>,
+    /// Max resident requests per instance (single-GPU default 128 = 2 x decode_width; TP default 64, single cohort only).
+    #[arg(long)]
+    max_resident: Option<usize>,
+
+    /// Served context ceiling in tokens (prompt + max_tokens - 1). Defaults to
+    /// the checkpoint's max_position_embeddings. A smaller ceiling lowers the
+    /// startup KV reservation and the executable context limit together, so a
+    /// short-context deployment does not reserve KV for lengths it never
+    /// serves. Values above the checkpoint ceiling are rejected.
+    #[arg(long = "qwen35-max-model-len")]
+    qwen35_max_model_len: Option<usize>,
 
     /// GDN prefill backend. The FlashInfer candidate requires a build-linked
     /// artifact and SM120/Hv32/TP1; Triton remains the default.
@@ -59,29 +75,88 @@ fn cli(ctx: &LaunchContext<'_>) -> Qwen35Cli {
     Qwen35Cli::from_arg_matches(ctx.matches).expect("Qwen35Cli parses from the merged command")
 }
 
+fn resolve_capacity_args(cli: &Qwen35Cli, tp_size: usize) -> (usize, usize) {
+    let decode_width = cli.decode_width.unwrap_or(crate::DEFAULT_DECODE_WIDTH);
+    let max_resident = cli
+        .max_resident
+        .unwrap_or_else(|| crate::ServingCapacity::default_max_resident(decode_width, tp_size));
+    (decode_width, max_resident)
+}
+
 fn resolve_dp_size(ctx: &LaunchContext<'_>) -> usize {
     ctx.shared.dp_size.unwrap_or(1)
 }
 
-fn launch_options_from_cli(ctx: &LaunchContext<'_>, cli: &Qwen35Cli) -> Qwen35LaunchOptions {
-    Qwen35LaunchOptions {
+fn offload_options_from_cli(
+    ctx: &LaunchContext<'_>,
+) -> Result<Option<Qwen35OffloadOptions>, CliError> {
+    let shared = ctx.shared;
+    if !shared.kv_offload {
+        return Ok(None);
+    }
+    if !shared.kv_offload_host_gib.is_finite() || shared.kv_offload_host_gib <= 0.0 {
+        return Err(CliError::rule(
+            "--kv-offload-host-gib must be finite and positive",
+        ));
+    }
+    let bytes_f64 = shared.kv_offload_host_gib * f64::from(1u32 << 30);
+    if !bytes_f64.is_finite() || bytes_f64 < 1.0 || bytes_f64 >= usize::MAX as f64 {
+        return Err(CliError::rule(
+            "--kv-offload-host-gib is out of valid byte range",
+        ));
+    }
+    let bytes = bytes_f64 as usize;
+    let mut offload =
+        Qwen35OffloadOptions::enabled(bytes).with_hugepages(shared.kv_offload_hugepages);
+    if let (Some(metaserver_addr), Some(advertise_addr)) = (
+        shared.kv_p2p_metaserver_addr.clone(),
+        shared.kv_p2p_advertise_addr.clone(),
+    ) {
+        offload = offload.with_p2p(Qwen35P2pOptions {
+            metaserver_addr,
+            advertise_addr,
+            rdma_nics: shared.kv_p2p_nics.clone(),
+        });
+    }
+    offload
+        .validate()
+        .map_err(|err| CliError::rule(err.to_string()))?;
+    Ok(Some(offload))
+}
+
+fn launch_options_from_cli(
+    ctx: &LaunchContext<'_>,
+    cli: &Qwen35Cli,
+    offload: Option<Qwen35OffloadOptions>,
+) -> Qwen35LaunchOptions {
+    let (decode_width, max_resident) = resolve_capacity_args(cli, ctx.shared.tp_size);
+    let mut opts = Qwen35LaunchOptions {
         device_ordinal: ctx.shared.device_ordinal,
         tp_size: ctx.shared.tp_size,
         dp_size: resolve_dp_size(ctx),
         cuda_graph: ctx.shared.cuda_graph,
         gdn_backend: cli.qwen35_gdn_backend,
         prefix_cache_mib: cli.qwen35_prefix_cache_mib,
-        max_batch: cli.max_batch.unwrap_or(crate::MAX_DECODE_BATCH),
+        snapshot_host_mib: cli.qwen35_snapshot_host_mib,
+        decode_width,
+        max_resident,
+        max_model_len: cli.qwen35_max_model_len,
         max_prefill_tokens: ctx
             .shared
             .max_prefill_tokens
             .unwrap_or(crate::DEFAULT_MAX_PREFILL_TOKENS),
         step_policy: resolve_step_policy(cli),
+        offload: None,
+    };
+    if let Some(offload) = offload {
+        opts = opts.with_offload(offload);
     }
+    opts
 }
 
 pub(crate) fn launch_options(ctx: &LaunchContext<'_>) -> Qwen35LaunchOptions {
-    launch_options_from_cli(ctx, &cli(ctx))
+    let offload = offload_options_from_cli(ctx).expect("validated offload CLI options");
+    launch_options_from_cli(ctx, &cli(ctx), offload)
 }
 
 fn resolve_decode_overlap(overlap: CliDecodeOverlap) -> Result<Qwen35DecodeOverlap, CliError> {
@@ -114,6 +189,12 @@ impl ModelLine for Qwen35Line {
             "dp_size",
             "cuda_graph",
             "no_prefix_cache",
+            "kv_offload",
+            "kv_offload_host_gib",
+            "kv_offload_hugepages",
+            "kv_p2p_metaserver_addr",
+            "kv_p2p_advertise_addr",
+            "kv_p2p_nics",
             "max_prefill_tokens",
             "decode_overlap",
             "decode_sm_pct",
@@ -132,7 +213,8 @@ impl ModelLine for Qwen35Line {
                 "--device-ordinal cannot be combined with --dp-size > 1; multi-replica launch uses devices 0..(tp_size * dp_size)",
             ));
         }
-        launch_options_from_cli(ctx, &cli)
+        let offload = offload_options_from_cli(ctx)?;
+        launch_options_from_cli(ctx, &cli, offload.clone())
             .replica_device_ordinals()
             .map_err(|error| CliError::rule(error.to_string()))?;
         let decode_overlap = resolve_decode_overlap(ctx.shared.decode_overlap)?;
@@ -146,14 +228,38 @@ impl ModelLine for Qwen35Line {
                 "--qwen35-prefix-cache-mib and --no-prefix-cache are contradictory",
             ));
         }
+        if cli.qwen35_snapshot_host_mib > 0 && cli.qwen35_prefix_cache_mib == 0 {
+            return Err(CliError::rule(
+                "--qwen35-snapshot-host-mib requires --qwen35-prefix-cache-mib > 0",
+            ));
+        }
+        let (decode_width, max_resident) = resolve_capacity_args(&cli, ctx.shared.tp_size);
+        if let Some(max_model_len) = cli.qwen35_max_model_len {
+            let checkpoint_ceiling = crate::config::probe_max_position_embeddings(ctx.config)
+                .map_err(|error| CliError::rule(error.to_string()))?;
+            if max_model_len > checkpoint_ceiling {
+                return Err(CliError::rule(format!(
+                    "Qwen3.5 --qwen35-max-model-len {max_model_len} exceeds the checkpoint's max_position_embeddings {checkpoint_ceiling}"
+                )));
+            }
+        }
+        if offload.is_some() && ctx.shared.no_prefix_cache {
+            return Err(CliError::rule(
+                "--kv-offload and --no-prefix-cache are contradictory",
+            ));
+        }
         crate::check_launch(
-            cli.max_batch.unwrap_or(crate::MAX_DECODE_BATCH),
+            decode_width,
+            max_resident,
+            cli.qwen35_max_model_len,
             ctx.shared
                 .max_prefill_tokens
                 .unwrap_or(crate::DEFAULT_MAX_PREFILL_TOKENS),
-            ctx.shared.tp_size > 1,
+            ctx.shared.tp_size,
             decode_overlap,
+            cli.qwen35_snapshot_host_mib,
             resolve_step_policy(&cli),
+            offload.as_ref(),
         )
         .map_err(|error| CliError::rule(error.to_string()))
     }
@@ -189,12 +295,18 @@ mod tests {
     use super::*;
 
     fn validate_argv(argv: &[&str]) -> Result<(), CliError> {
+        validate_argv_with_config(argv, &serde_json::json!({}))
+    }
+
+    fn validate_argv_with_config(
+        argv: &[&str],
+        config: &serde_json::Value,
+    ) -> Result<(), CliError> {
         let (shared, matches, provided) =
             parse_for_line(&MODEL_LINE, argv).map_err(|error| CliError::rule(error.to_string()))?;
-        let config = serde_json::json!({});
         let ctx = LaunchContext {
             model_path: std::path::Path::new("unused"),
-            config: &config,
+            config,
             shared: &shared,
             matches: &matches,
         };
@@ -268,6 +380,41 @@ mod tests {
     }
 
     #[test]
+    fn parses_an_explicit_serving_ceiling() {
+        assert_eq!(
+            resolved_launch_options(&["pegainfer"]).max_model_len,
+            None,
+            "the checkpoint's max_position_embeddings is the default ceiling"
+        );
+        assert_eq!(
+            resolved_launch_options(&["pegainfer", "--qwen35-max-model-len", "8192"]).max_model_len,
+            Some(8192)
+        );
+    }
+
+    #[test]
+    fn accepts_a_serving_ceiling_at_the_checkpoint_bound() {
+        let config = serde_json::json!({ "text_config": { "max_position_embeddings": 4096 } });
+        validate_argv_with_config(&["pegainfer", "--qwen35-max-model-len", "4096"], &config)
+            .expect("a ceiling equal to the checkpoint bound is legal");
+    }
+
+    #[test]
+    fn rejects_a_serving_ceiling_above_the_checkpoint_bound() {
+        let config = serde_json::json!({ "text_config": { "max_position_embeddings": 4096 } });
+        let error =
+            validate_argv_with_config(&["pegainfer", "--qwen35-max-model-len", "4097"], &config)
+                .unwrap_err()
+                .to_string();
+        assert!(
+            error.contains(
+                "Qwen3.5 --qwen35-max-model-len 4097 exceeds the checkpoint's max_position_embeddings 4096"
+            ),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn rejects_zero_prefill_stall_ms() {
         let error = validate_argv(&["pegainfer", "--qwen35-prefill-stall-ms", "0"])
             .unwrap_err()
@@ -296,7 +443,7 @@ mod tests {
             "60",
             "--decode-overlap",
             "stream",
-            "--max-batch",
+            "--decode-width",
             "32",
         ])
         .unwrap_err()
@@ -318,6 +465,51 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains("contradictory"), "{error}");
+    }
+
+    #[test]
+    fn host_snapshot_budget_requires_gpu_prefix_cache() {
+        let error = validate_argv(&["pegainfer", "--qwen35-snapshot-host-mib", "64"])
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("requires --qwen35-prefix-cache-mib"),
+            "{error}"
+        );
+
+        let error = validate_argv(&[
+            "pegainfer",
+            "--qwen35-snapshot-host-mib",
+            "64",
+            "--no-prefix-cache",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("requires --qwen35-prefix-cache-mib"),
+            "{error}"
+        );
+
+        let error = validate_argv(&[
+            "pegainfer",
+            "--qwen35-prefix-cache-mib",
+            "128",
+            "--qwen35-snapshot-host-mib",
+            "64",
+            "--no-prefix-cache",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("contradictory"), "{error}");
+
+        validate_argv(&[
+            "pegainfer",
+            "--qwen35-prefix-cache-mib",
+            "128",
+            "--qwen35-snapshot-host-mib",
+            "64",
+        ])
+        .expect("host budget should be accepted with a GPU prefix cache");
     }
 
     #[test]
@@ -346,23 +538,34 @@ mod tests {
     }
 
     #[test]
+    fn default_capacity_is_128_single_gpu_and_64_tp2() {
+        let single = resolved_launch_options(&["pegainfer"]);
+        assert_eq!(single.decode_width, 64);
+        assert_eq!(single.max_resident, 128);
+
+        let tp2 = resolved_launch_options(&["pegainfer", "--tp-size", "2", "--cuda-graph=false"]);
+        assert_eq!(tp2.decode_width, 64);
+        assert_eq!(tp2.max_resident, 64);
+    }
+
+    #[test]
     fn accepts_shared_stream_overlap() {
-        let max_batch = crate::MAX_SHARED_SM_DECODE_BATCH.to_string();
+        let width = crate::MAX_SHARED_SM_DECODE_BATCH.to_string();
         validate_argv(&[
             "pegainfer",
             "--decode-overlap",
             "stream",
-            "--max-batch",
-            &max_batch,
+            "--decode-width",
+            &width,
         ])
         .expect("Qwen3.5 should accept shared-stream overlap");
     }
 
     #[test]
-    fn rejects_stream_overlap_default_max_batch() {
+    fn rejects_stream_overlap_default_decode_width() {
         let error = validate_argv(&["pegainfer", "--decode-overlap", "stream"])
-            .expect_err("Qwen3.5 should reject stream overlap at the default max_batch");
-        assert!(error.to_string().contains("max-batch"));
+            .expect_err("Qwen3.5 should reject stream overlap at the default decode_width");
+        assert!(error.to_string().contains("decode-width"));
         assert!(
             error
                 .to_string()
@@ -378,18 +581,40 @@ mod tests {
     }
 
     #[test]
-    fn accepts_non_bucket_scheduler_max_batch() {
-        validate_argv(&["pegainfer", "--max-batch", "5"])
-            .expect("Qwen3.5 should accept scheduler max_batch between decode buckets");
+    fn accepts_non_bucket_decode_width_and_resident_override() {
+        validate_argv(&["pegainfer", "--decode-width", "5", "--max-resident", "10"])
+            .expect("Qwen3.5 should accept decode_width between buckets with 2 cohorts");
     }
 
     #[test]
-    fn rejects_zero_scheduler_max_batch() {
-        let error = validate_argv(&["pegainfer", "--max-batch", "0"])
-            .expect_err("Qwen3.5 should reject zero scheduler max_batch");
+    fn rejects_zero_decode_width_and_tp2_dual_cohort() {
+        let error = validate_argv(&["pegainfer", "--decode-width", "0"])
+            .expect_err("Qwen3.5 should reject zero decode_width");
         assert!(
-            error.to_string().contains("--max-batch must be in 1..="),
+            error.to_string().contains("decode_width must be in 1..="),
             "unexpected error: {error}"
+        );
+
+        let tp2_err = validate_argv(&[
+            "pegainfer",
+            "--tp-size",
+            "2",
+            "--cuda-graph=false",
+            "--max-resident",
+            "128",
+        ])
+        .expect_err("TP2 must reject max_resident > decode_width");
+        assert!(
+            tp2_err.to_string().contains("single cohort"),
+            "unexpected error: {tp2_err}"
+        );
+    }
+
+    #[test]
+    fn rejects_legacy_max_batch_flag() {
+        assert!(
+            validate_argv(&["pegainfer", "--max-batch", "64"]).is_err(),
+            "legacy --max-batch flag must no longer be accepted"
         );
     }
 
@@ -484,5 +709,95 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("Triton AOT device table bound"), "{err}");
+    }
+
+    #[test]
+    fn validates_and_parses_kv_offload_cli_flags() {
+        assert!(
+            validate_argv(&[
+                "pegainfer",
+                "--kv-offload",
+                "--kv-offload-host-gib",
+                "8",
+                "--dp-size",
+                "2",
+            ])
+            .is_ok()
+        );
+
+        let opts = resolved_launch_options(&[
+            "pegainfer",
+            "--kv-offload",
+            "--kv-offload-host-gib",
+            "4",
+            "--kv-offload-hugepages",
+            "--kv-p2p-metaserver-addr",
+            "http://127.0.0.1:50051",
+            "--kv-p2p-advertise-addr",
+            "10.0.0.1:9100",
+            "--kv-p2p-nics",
+            "mlx5_0,mlx5_1",
+        ]);
+        let offload = opts.offload.expect("offload enabled");
+        assert_eq!(offload.pinned_pool_bytes, 4 * (1 << 30));
+        assert!(offload.use_hugepages);
+        let p2p = offload.p2p.expect("p2p enabled");
+        assert_eq!(p2p.metaserver_addr, "http://127.0.0.1:50051");
+        assert_eq!(p2p.advertise_addr, "10.0.0.1:9100");
+        assert_eq!(p2p.rdma_nics, vec!["mlx5_0", "mlx5_1"]);
+
+        let err = validate_argv(&["pegainfer", "--kv-offload", "--tp-size", "2"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--tp-size=1"), "{err}");
+
+        let err = validate_argv(&["pegainfer", "--kv-offload", "--decode-overlap", "stream"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--decode-overlap=off"), "{err}");
+
+        let err = validate_argv(&["pegainfer", "--kv-offload", "--kv-offload-host-gib", "0"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--kv-offload-host-gib"), "{err}");
+
+        let err = validate_argv(&[
+            "pegainfer",
+            "--kv-offload",
+            "--kv-offload-host-gib",
+            "1e-12",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--kv-offload-host-gib"), "{err}");
+
+        let err = validate_argv(&["pegainfer", "--kv-offload", "--kv-offload-host-gib", "1e20"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--kv-offload-host-gib"), "{err}");
+
+        let err = validate_argv(&["pegainfer", "--kv-offload", "--no-prefix-cache"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("--no-prefix-cache"), "{err}");
+
+        validate_argv(&[
+            "pegainfer",
+            "--kv-offload",
+            "--qwen35-prefix-cache-mib",
+            "128",
+        ])
+        .expect("the offload works alongside the GPU snapshot cache");
+        let err = validate_argv(&[
+            "pegainfer",
+            "--kv-offload",
+            "--qwen35-prefix-cache-mib",
+            "128",
+            "--qwen35-snapshot-host-mib",
+            "64",
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("--qwen35-snapshot-host-mib"), "{err}");
     }
 }

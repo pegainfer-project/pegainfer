@@ -365,7 +365,7 @@ impl Glm52SlotState {
         eos_token_ids: &[u32],
     ) -> Glm52StepOutcome {
         debug_assert!(!outputs.is_empty());
-        let (committed, context_rows) = if self.mid_prefill() {
+        let (mut committed, prompt_rows) = if self.mid_prefill() {
             debug_assert!(outputs.len() <= self.remaining_prompt());
             self.fed += outputs.len();
             if self.mid_prefill() {
@@ -374,7 +374,7 @@ impl Glm52SlotState {
             // Boundary: every span row is committed prompt context, and the
             // last row's output is the first generated token.
             let output = *outputs.last().expect("span outputs are non-empty");
-            (vec![output], outputs.len())
+            (vec![output], Some(outputs.len()))
         } else {
             let drafts_fed = outputs.len() - 1;
             debug_assert!(drafts_fed <= self.drafts.len());
@@ -383,12 +383,10 @@ impl Glm52SlotState {
                 let accepted_drafts = committed.len() - 1;
                 self.spec.record(accepted_drafts);
             }
-            let context_rows = committed.len();
-            (committed, context_rows)
+            (committed, None)
         };
         self.drafts.clear();
 
-        let mut committed = committed;
         let mut emit = 0usize;
         let mut finish = None;
         for &token in &committed {
@@ -409,6 +407,9 @@ impl Glm52SlotState {
         // tokens this state accounted for.
         let consumed = emit + usize::from(matches!(finish, Some(FinishReason::Stop)));
         committed.truncate(consumed);
+        // The draft anchor advances by the consumed run, so a verify span's
+        // context rows must be counted after the EOS truncation.
+        let context_rows = prompt_rows.unwrap_or(consumed);
         Glm52StepOutcome::Commit {
             committed,
             emit,
@@ -779,9 +780,22 @@ mod tests {
         let outputs = [21, 7, 23, 24];
         assert_eq!(
             state.advance_span(&outputs, EOS),
-            commit(&[21, 7], 1, Some(FinishReason::Stop), 4)
+            commit(&[21, 7], 1, Some(FinishReason::Stop), 2)
         );
         assert_eq!(state.completion_tokens(), 3);
+        // One prompt row plus the two consumed rows: the draft lane requires
+        // the anchor to sit exactly at the end of its context.
+        assert_eq!(state.decode_anchor().map(|(_, pos)| pos), Some(1 + 2));
+    }
+
+    #[test]
+    fn eos_at_the_prompt_boundary_keeps_every_prompt_row() {
+        let mut state = state(vec![10, 11, 12], 32, false);
+        assert_eq!(
+            state.advance_span(&[99, 98, 7], EOS),
+            commit(&[7], 0, Some(FinishReason::Stop), 3)
+        );
+        assert_eq!(state.decode_anchor().map(|(_, pos)| pos), Some(3));
     }
 
     #[test]

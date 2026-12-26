@@ -43,6 +43,7 @@ mod bridge;
 mod history;
 mod http;
 mod lora;
+mod qwen3_thinking;
 mod reasoning_effort;
 mod request_contract;
 mod wire;
@@ -290,15 +291,19 @@ where
     let output_listener_fd = UnixListener::bind(namespace.join("output.sock"))?.into_raw_fd();
 
     let health_slot = http::new_health_slot();
+    let metrics_slot = http::new_metrics_slot();
     let admission = admission::Admission::for_engine_count(engine_count);
 
     // The signal token only starts the frontend drain; the server token stays
     // alive until the drain finishes so the listener keeps answering /ready
     // 503 and refuses new work while in-flight requests complete.
     let server_shutdown = CancellationToken::new();
-    // The bridge must outlive the drain: requests still travel through it.
-    // It goes away with the server once the drain has finished.
-    let bridge_shutdown = server_shutdown.child_token();
+    // Keep the bridge token independent of `server_shutdown`: disconnecting the
+    // bridge's ZMQ sockets while `vllm_server` is still finishing its own
+    // shutdown causes `vllm_server` to report a spurious engine-death error.
+    // The bridge is cancelled after `vllm_server` returns (or immediately on an
+    // engine-side failure).
+    let bridge_shutdown = CancellationToken::new();
 
     // Start resolving the engine immediately so it runs concurrently with
     // loading the checkpoint's tokenizer/template backends below.
@@ -308,9 +313,11 @@ where
     // served checkpoint's template, tokenizer, and EOS hints once here;
     // vllm-server loads its own afterwards and reports its own error if the
     // model is genuinely broken.
+    let chat_template = qwen3_thinking::chat_template(&model_id).await;
     let backends = match Box::pin(load_model_backends(
         &model_id,
         LoadModelBackendsOptions {
+            chat_template: chat_template.clone(),
             language_model_only: true,
             ..Default::default()
         },
@@ -346,11 +353,13 @@ where
     // failure it cancels the server so the error surfaces instead of hanging
     // in the registration wait.
     let engine_task = tokio::spawn({
+        let shutdown = shutdown.clone();
         let server_shutdown = server_shutdown.clone();
         let bridge_shutdown = bridge_shutdown.clone();
         let input_address = input_address.clone();
         let output_address = output_address.clone();
         let health_slot = health_slot.clone();
+        let metrics_slot = metrics_slot.clone();
         let admission = admission.clone();
         let model_eos = model_eos.clone();
         async move {
@@ -381,6 +390,16 @@ where
                     }
                     let servable_limit = handle.servable_len().map(|cap| max_model_len.min(cap));
                     let max_model_len = servable_limit.unwrap_or(max_model_len);
+                    let partition_metrics: Vec<_> = (0..engine_count)
+                        .filter_map(|engine_index| {
+                            handle
+                                .metrics_watch_for(engine_index)
+                                .map(http::PartitionMetrics::Watch)
+                        })
+                        .collect();
+                    if partition_metrics.len() == engine_count {
+                        http::publish_metrics(&metrics_slot, partition_metrics);
+                    }
                     for engine_index in 0..engine_count {
                         let bridge = LocalEngineBridge {
                             input_address: input_address.clone(),
@@ -407,6 +426,14 @@ where
                              exposes {actual_schedulers} schedulers"
                         );
                     }
+                    let readers: Vec<_> = engine
+                        .metrics_readers()
+                        .into_iter()
+                        .map(http::PartitionMetrics::Stepped)
+                        .collect();
+                    if !readers.is_empty() {
+                        http::publish_metrics(&metrics_slot, readers);
+                    }
                     let healths = engine.healths();
                     if !healths.is_empty() {
                         http::publish_health(&health_slot, healths);
@@ -423,6 +450,7 @@ where
                             kv_capacity: info.kv_capacity,
                             features: info.features,
                             model_eos: model_eos.clone(),
+                            max_num_seqs: info.max_num_seqs,
                             max_model_len,
                             engine_index: engine_index as u32,
                             data_parallel_size,
@@ -438,6 +466,17 @@ where
             while let Some(joined) = bridges.join_next().await {
                 match joined {
                     Ok((_, Ok(()))) if bridge_shutdown.is_cancelled() => {}
+                    // Once graceful shutdown has finished draining and cancelled
+                    // `server_shutdown`, `vllm_server` is tearing down its ZMQ
+                    // listeners; a transport error in that window before
+                    // `bridge_shutdown` cancels is expected teardown.
+                    Ok((engine_index, Err(error)))
+                        if shutdown.is_cancelled() && server_shutdown.is_cancelled() =>
+                    {
+                        warn!(
+                            "local vLLM engine {engine_index} bridge exited during server teardown: {error:#}"
+                        );
+                    }
                     Ok((engine_index, Ok(()))) => {
                         bridge_error = Some(anyhow::anyhow!(
                             "local vLLM engine {engine_index} bridge exited unexpectedly"
@@ -496,19 +535,21 @@ where
 
     let effort_aliases = reasoning_effort::probe_effort_aliases(&model_id, backends.as_ref());
     let boundary = backends.map(|b| Arc::new(history::Boundary::new(&b)));
+    let prefill_thinking = chat_template.is_some();
 
     // Compose the caller's router extension (e.g. LoRA) underneath the
     // health/ready/metrics routes and the admission gate. The request-shaping
     // layers stay outermost so the boundary sees the rendered template.
     let extension = {
         let health_slot = health_slot.clone();
+        let metrics_slot = metrics_slot.clone();
         let admission = admission.clone();
         move |router: Router| {
             let router = reasoning_effort::normalize_chat_requests(
-                history::mark_history(extend_router(router), boundary),
+                history::mark_history(extend_router(router), boundary, prefill_thinking),
                 effort_aliases,
             );
-            http::routes(health_slot.clone(), admission, router)
+            http::routes(health_slot.clone(), metrics_slot, admission, router)
         }
     };
     http::start_watchdog(
@@ -553,7 +594,7 @@ where
         tool_strict_level: None,
         structured_outputs_backend: StructuredOutputBackend::default(),
         renderer: RendererSelection::default(),
-        chat_template: None,
+        chat_template,
         default_chat_template_kwargs: None,
         reasoning_effort_map: HashMap::new(),
         // As in Python vLLM, a request that brings its own template is refused.
