@@ -80,7 +80,7 @@ impl Qwen3Executor {
                 .request_kvs
                 .get_mut(&req.request_id)
                 .expect("RequestKv was validated before speculative scheduling");
-            if let Err(e) = rkv.schedule_speculative(span_len, self.kv_mgr.pool()) {
+            if let Err(e) = rkv.schedule_speculative(span_len, &self.kv_pool) {
                 self.revert_speculative_schedules(&scheduled);
                 return Err(anyhow::anyhow!(
                     "schedule_speculative failed for {:?}: {e}",
@@ -92,7 +92,7 @@ impl Qwen3Executor {
 
         let kv_views = requests
             .iter()
-            .map(|req| self.request_kvs[&req.request_id].speculative_view(req.as_slice().len()))
+            .map(|req| self.step_view(req.request_id, req.as_slice().len()))
             .collect();
 
         let step = StepCommand::SpeculativeVerify {
@@ -166,7 +166,7 @@ impl Qwen3Executor {
                 .request_kvs
                 .get_mut(&req_result.request_id)
                 .expect("request must exist after speculative verify");
-            if let Err(e) = rkv.apply_speculative(&req_result.accepted_tokens, self.kv_mgr.pool()) {
+            if let Err(e) = rkv.apply_speculative(&req_result.accepted_tokens, &self.kv_pool) {
                 let unapplied = scheduled
                     .iter()
                     .copied()

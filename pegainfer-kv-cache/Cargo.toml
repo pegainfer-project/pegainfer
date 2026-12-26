@@ -7,11 +7,8 @@ version = "0.1.0"
 [dependencies]
 anyhow = { workspace = true }
 cudarc = { workspace = true }
-dynamo-kv-hashing = { workspace = true }
 half = { workspace = true }
-kvbm-logical = { workspace = true }
 pegainfer-kernels = { workspace = true }
-serde = { workspace = true }
 
 [lints]
 workspace = true

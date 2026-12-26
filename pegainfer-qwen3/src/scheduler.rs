@@ -20,6 +20,8 @@ use log::warn;
 use pegainfer_frontend::engine::Request;
 use pegainfer_frontend::engine::StopPolicy;
 use pegainfer_frontend::sampler::SamplingParams;
+use pegainfer_kv_store::Denied;
+use pegainfer_kv_store::lifetime_blocks;
 
 use crate::executor::ModelExecutor;
 use crate::executor::RequestId;
@@ -33,7 +35,6 @@ pub(crate) struct ActiveRequestState {
     pub(crate) last_token: u32,
     pub(crate) generated_count: usize,
     pub(crate) max_tokens: usize,
-    pub(crate) prompt_len: usize,
     pub(crate) params: SamplingParams,
     pub(crate) stop_policy: StopPolicy,
     /// Completion top-k count; None disables scoring, Some(0) scores only the chosen token.
@@ -147,15 +148,8 @@ pub(crate) fn reclaim_ready_prefetch<E: ModelExecutor>(
     executor: &mut E,
     deferred: &mut Vec<PendingRequest>,
     loading: &mut Vec<PendingRequest>,
-    // Free blocks already promised to admitted requests; a remote fetch that
-    // resolves during this sweep must not reserve into them.
-    reserve_floor: usize,
 ) {
-    promote_ready(
-        executor.drain_ready_prefetch(reserve_floor),
-        deferred,
-        loading,
-    );
+    promote_ready(executor.drain_ready_prefetch(), deferred, loading);
 }
 
 /// Offer each not-yet-offered `deferred` request to async CPU-tier prefetch,
@@ -173,9 +167,6 @@ pub(crate) fn offer_prefetch<E: ModelExecutor>(
     executor: &mut E,
     deferred: &mut Vec<PendingRequest>,
     loading: &mut Vec<PendingRequest>,
-    // Free blocks already promised to admitted requests; the prefetch must
-    // leave them untouched (see `ModelExecutor::begin_kv_prefetch`).
-    reserve_floor: usize,
 ) {
     let mut keep = Vec::with_capacity(deferred.len());
     for mut req in deferred.drain(..) {
@@ -185,7 +176,6 @@ pub(crate) fn offer_prefetch<E: ModelExecutor>(
                 req.request_id,
                 &req.prompt_tokens,
                 req.lora_adapter.as_deref(),
-                reserve_floor,
             ) {
                 loading.push(req);
                 continue;
@@ -203,13 +193,8 @@ pub(crate) fn block_on_loading<E: ModelExecutor>(
     executor: &mut E,
     deferred: &mut Vec<PendingRequest>,
     loading: &mut Vec<PendingRequest>,
-    reserve_floor: usize,
 ) {
-    promote_ready(
-        executor.wait_ready_prefetch(reserve_floor),
-        deferred,
-        loading,
-    );
+    promote_ready(executor.wait_ready_prefetch(), deferred, loading);
 }
 
 fn promote_ready(
@@ -224,12 +209,11 @@ fn promote_ready(
     }
 }
 
-/// Release any executor-side state a request accumulated before it was rejected
-/// at admission. A rejected request never prefills, so the only state it can
-/// hold is a settled KV prefetch — committed prefix blocks parked in the
-/// executor while the request waited in `deferred`. Without this they would
-/// leak (blocks pinned, map entry stranded) for the engine's lifetime. Idempotent
-/// and harmless for requests that were never prefetched.
+/// Release any executor-side state of a request that was rejected, or aborted
+/// before its first prefill chunk: a settled KV prefetch (committed prefix
+/// blocks parked while the request waited in `deferred`) and its lifetime
+/// claim, if admission already took one. Without this they would leak (blocks
+/// pinned, map entries stranded) for the engine's lifetime. Idempotent.
 pub(crate) fn release_rejected<E: ModelExecutor>(
     executor: &mut E,
     tracker: &mut phase_trace::PhaseTracker,
@@ -297,10 +281,6 @@ pub(crate) fn reject_unknown_lora_requests(
     LoraValidationOutcome { accepted, rejected }
 }
 
-fn blocks_needed(token_count: usize, block_size: usize) -> usize {
-    token_count.div_ceil(block_size)
-}
-
 // Prefill samples the first output token but does not write its KV. A generated
 // token's KV is written only when it is fed as the next decode input. Therefore
 // N returned completion tokens occupy at most N - 1 generated-token KV slots.
@@ -310,93 +290,8 @@ pub(crate) fn max_request_tokens(req: &PendingRequest) -> usize {
         .saturating_add(req.max_tokens.saturating_sub(1))
 }
 
-#[cfg(test)]
-fn max_active_tokens(req: &ActiveRequestState) -> usize {
-    req.prompt_len
-        .saturating_add(req.max_tokens.saturating_sub(1))
-}
-
-fn current_active_tokens(req: &ActiveRequestState) -> usize {
-    req.prompt_len
-        .saturating_add(req.generated_count.saturating_sub(1))
-}
-
-// Pool blocks a request can draw over its lifetime. One-token completions
-// finish after prefill, so schedule_decode never provisions a dangling block.
-// Multi-token requests can draw that final dangling decode block, so admission
-// reserves prompt + max_tokens for them.
-fn request_lifetime_blocks(prompt_len: usize, max_tokens: usize, block_size: usize) -> usize {
-    let lifetime_tokens = if max_tokens <= 1 {
-        prompt_len
-    } else {
-        prompt_len.saturating_add(max_tokens)
-    };
-    lifetime_tokens.div_ceil(block_size).max(1)
-}
-
-fn pending_lifetime_blocks(req: &PendingRequest, block_size: usize) -> usize {
-    request_lifetime_blocks(req.prompt_tokens.len(), req.max_tokens, block_size)
-}
-
-fn active_lifetime_blocks(req: &ActiveRequestState, block_size: usize) -> usize {
-    request_lifetime_blocks(req.prompt_len, req.max_tokens, block_size)
-}
-
-fn active_future_blocks(active: &[ActiveRequestState], block_size: usize) -> usize {
-    active
-        .iter()
-        .map(|req| {
-            active_lifetime_blocks(req, block_size)
-                .saturating_sub(blocks_needed(current_active_tokens(req), block_size))
-        })
-        .sum()
-}
-
 fn prompt_logprobs_exceeds_prefill_bound(req: &PendingRequest, max_prefill_tokens: usize) -> bool {
     req.prompt_logprobs.is_some() && req.prompt_tokens.len() > max_prefill_tokens
-}
-
-/// Free blocks already promised to admitted requests (active decode growth +
-/// remaining prefill chunks). A KV prefetch reservation must stay out of this
-/// floor or a later chunk/decode fails allocation and kills the whole step.
-pub(crate) fn admitted_future_blocks<E: ModelExecutor>(
-    executor: &E,
-    active: &[ActiveRequestState],
-    prefilling: &[PendingRequest],
-    inflight: &[PendingRequest],
-) -> usize {
-    let block_size = executor.block_size();
-    active_future_blocks(active, block_size)
-        + prefilling_future_blocks(prefilling, inflight, block_size, |id| {
-            executor.prefetched_blocks(id)
-        })
-}
-
-/// An in-flight prefill already holds its launched chunk, so its debt starts at
-/// `prefill_pos + step_chunk`; a queued one starts at `prefill_pos`.
-fn prefilling_future_blocks(
-    prefilling: &[PendingRequest],
-    inflight: &[PendingRequest],
-    block_size: usize,
-    // Blocks a request already holds via a settled prefetch (zero once its
-    // first chunk absorbs them). They are out of the free pool, so counting
-    // them as future need would double-charge the budget.
-    prefetch_credit: impl Fn(RequestId) -> usize,
-) -> usize {
-    let owed = |req: &PendingRequest, allocated_tokens: usize| {
-        pending_lifetime_blocks(req, block_size)
-            .saturating_sub(blocks_needed(allocated_tokens, block_size))
-            .saturating_sub(prefetch_credit(req.request_id))
-    };
-    let queued: usize = prefilling
-        .iter()
-        .map(|req| owed(req, req.prefill_pos))
-        .sum();
-    let launched: usize = inflight
-        .iter()
-        .map(|req| owed(req, req.prefill_pos + req.step_chunk))
-        .sum();
-    queued + launched
 }
 
 /// Default for `max_prefill_tokens`: prompt tokens forwarded in a single step
@@ -415,41 +310,23 @@ fn prefilling_future_blocks(
 /// behind arrivals and TTFT queues up.
 pub const DEFAULT_MAX_PREFILL_TOKENS: usize = 1024;
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn admit_deferred_requests(
+/// Admit what fits, in arrival order. Every admitted request holds a claim on
+/// its whole KV lifetime in the executor's pool ([`ModelExecutor::try_admit`])
+/// until it is dropped. A request waiting for blocks does not hold back a
+/// smaller one behind it.
+pub(crate) fn admit_deferred_requests<E: ModelExecutor>(
+    executor: &mut E,
     deferred: Vec<PendingRequest>,
-    active: &[ActiveRequestState],
-    // Admitted requests still mid-prefill: they hold KV for their applied
-    // chunks and will take a decode slot when they promote, so admission
-    // must reserve both or completing chunks can overshoot capacity.
-    prefilling: &[PendingRequest],
-    // Decode-overlap prefills still running on the GPU: out of `prefilling`
-    // until their result is applied, but owed the same KV tail and slot.
-    inflight: &[PendingRequest],
-    block_size: usize,
-    available_blocks: usize,
-    max_request_blocks: usize,
-    max_context_tokens: usize,
-    max_decode_batch_size: usize,
+    // Requests that hold a decode slot or will take one when their prefill
+    // completes: active, mid-prefill and in-flight prefills.
+    occupied_slots: usize,
     max_prefill_tokens: usize,
-    // Blocks a request already holds from a settled prefetch. These are already
-    // out of `available_blocks`, so they must be credited against the request's
-    // need or admission double-counts them and can wedge a near-budget CPU-hit
-    // request forever (never admitted, prefetch never released).
-    prefetch_credit: impl Fn(RequestId) -> usize,
 ) -> AdmissionOutcome {
-    let mut budget = available_blocks
-        .saturating_sub(active_future_blocks(active, block_size))
-        .saturating_sub(prefilling_future_blocks(
-            prefilling,
-            inflight,
-            block_size,
-            &prefetch_credit,
-        ));
-    let mut decode_slots = max_decode_batch_size
-        .saturating_sub(active.len())
-        .saturating_sub(prefilling.len())
-        .saturating_sub(inflight.len());
+    let max_context_tokens = executor.max_context_tokens();
+    let max_request_blocks = executor.max_request_blocks();
+    let mut decode_slots = executor
+        .max_decode_batch_size()
+        .saturating_sub(occupied_slots);
     let mut pending = Vec::new();
     let mut still_deferred = Vec::new();
     let mut rejected = Vec::new();
@@ -476,29 +353,39 @@ pub(crate) fn admit_deferred_requests(
             continue;
         }
 
-        // Full physical footprint gates the per-request cap (a request occupies
-        // all of it, prefetched or not)…
-        let footprint = pending_lifetime_blocks(&req, block_size);
-        if footprint > max_request_blocks {
+        // A request the pool can never hold is rejected even while every
+        // decode slot is taken.
+        let lifetime = lifetime_blocks(
+            req.prompt_tokens.len(),
+            req.max_tokens,
+            executor.block_size(),
+        );
+        if lifetime > max_request_blocks {
             rejected.push((req, RejectReason::KvBudget));
             continue;
         }
-
-        // …but only the blocks not already held by this request's prefetch must
-        // come from the free-pool budget.
-        let fresh_needed = footprint.saturating_sub(prefetch_credit(req.request_id));
-        if fresh_needed <= budget && decode_slots > 0 {
-            budget -= fresh_needed;
-            decode_slots -= 1;
-            debug!(
-                "request admitted: request_id={:?} prompt_len={} max_tokens={}",
-                req.request_id,
-                req.prompt_tokens.len(),
-                req.max_tokens
-            );
-            pending.push(req);
-        } else {
+        if decode_slots == 0 {
             still_deferred.push(req);
+            continue;
+        }
+        match executor.try_admit(
+            req.request_id,
+            &req.prompt_tokens,
+            req.max_tokens,
+            req.lora_adapter.as_deref(),
+        ) {
+            Ok(()) => {
+                decode_slots -= 1;
+                debug!(
+                    "request admitted: request_id={:?} prompt_len={} max_tokens={}",
+                    req.request_id,
+                    req.prompt_tokens.len(),
+                    req.max_tokens
+                );
+                pending.push(req);
+            }
+            Err(Denied::Busy) => still_deferred.push(req),
+            Err(Denied::ExceedsPool { .. }) => rejected.push((req, RejectReason::KvBudget)),
         }
     }
 

@@ -4,13 +4,13 @@
 //! anchor for #704 (a 1024-block commit is ~1.6ms after the registry PRT fix;
 //! it was 36ms before).
 
-use pegainfer_kv_cache::BlockPool;
+use pegainfer_kv_store::BlockPool;
 
 const BLOCK_SIZE: usize = 16;
 
 #[test]
 fn commit_absorbs_full_prefix() {
-    let pool = BlockPool::new(BLOCK_SIZE, 64).expect("pool");
+    let pool = BlockPool::new(BLOCK_SIZE, 64);
     // 33 full blocks + 1 forwarded token → cacheable = 33.
     let prompt: Vec<u32> = (0..=(33 * BLOCK_SIZE as u32)).map(|i| i % 97).collect();
 
@@ -30,7 +30,7 @@ fn commit_absorbs_full_prefix() {
 
 #[test]
 fn commit_extends_partial_gpu_hit() {
-    let pool = BlockPool::new(BLOCK_SIZE, 64).expect("pool");
+    let pool = BlockPool::new(BLOCK_SIZE, 64);
     let prompt: Vec<u32> = (0..=(8 * BLOCK_SIZE as u32)).map(|i| i % 89).collect();
 
     // Seed the GPU cache with the first 3 blocks via a real request.

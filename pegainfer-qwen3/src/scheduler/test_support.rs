@@ -16,8 +16,10 @@ use pegainfer_frontend::engine::Request;
 use pegainfer_frontend::engine::StopPolicy;
 use pegainfer_frontend::engine::UnloadLoraAdapterRequest;
 use pegainfer_frontend::sampler::SamplingParams;
+use pegainfer_kv_store::BlockPool;
+use pegainfer_kv_store::Denied;
+use pegainfer_kv_store::RequestKv;
 
-use super::blocks_needed;
 use crate::executor::ConnectorLookupCounters;
 use crate::executor::DecodePlan;
 use crate::executor::DecodeRequestResult;
@@ -48,15 +50,12 @@ pub(crate) struct AsyncPrefillGate {
 
 #[allow(clippy::struct_excessive_bools)] // test double: independent knobs, not a state machine
 pub(crate) struct FakeExecutor {
-    pub(crate) block_size: usize,
-    max_request_blocks: usize,
+    /// The production block pool, so admission and every draw follow the same
+    /// accounting as the real executor.
+    pub(crate) kv_pool: BlockPool,
+    request_kvs: HashMap<RequestId, RequestKv>,
     max_context_tokens: usize,
     max_decode_batch_size: usize,
-    available_blocks: usize,
-    held_tokens: HashMap<RequestId, usize>,
-    // Prompt progress of requests mid-chunked-prefill (mirrors the real
-    // executor's kv_position so multi-chunk scheduling is exercised).
-    prefill_positions: HashMap<RequestId, usize>,
     fail_decode_once: bool,
     worker_lost: bool,
     decode_delay: Duration,
@@ -90,13 +89,11 @@ pub(crate) struct FakeExecutor {
 impl FakeExecutor {
     pub(crate) fn new(max_request_blocks: usize, dropped: Arc<Mutex<Vec<u64>>>) -> Self {
         Self {
-            block_size: 16,
-            max_request_blocks,
+            // One more than usable: the pool keeps a padding block.
+            kv_pool: BlockPool::new(16, max_request_blocks + 1),
+            request_kvs: HashMap::new(),
             max_context_tokens: usize::MAX,
             max_decode_batch_size: 64,
-            available_blocks: max_request_blocks,
-            held_tokens: HashMap::new(),
-            prefill_positions: HashMap::new(),
             fail_decode_once: false,
             worker_lost: false,
             decode_delay: Duration::ZERO,
@@ -114,6 +111,11 @@ impl FakeExecutor {
             prefix_external_hit_tokens: None,
             connector_lookups: ConnectorLookupCounters::default(),
         }
+    }
+
+    pub(crate) fn with_max_context_tokens(mut self, limit: usize) -> Self {
+        self.max_context_tokens = limit;
+        self
     }
 
     pub(crate) fn with_max_decode_batch_size(mut self, slots: usize) -> Self {
@@ -199,19 +201,22 @@ impl FakeExecutor {
     /// Advance a request's prompt by one chunk, mirroring the real
     /// executor: clamp the scheduler's budget to the tokens remaining
     /// and report the new authoritative position.
-    fn fake_prefill_result(&mut self, req: &PrefillStepItem) -> PrefillRequestResult {
-        let start = self
-            .prefill_positions
-            .get(&req.request_id)
-            .copied()
-            .unwrap_or(0);
+    fn fake_prefill(&mut self, req: &PrefillStepItem) -> Result<PrefillRequestResult> {
+        let first_token = 100 + req.request_id.raw() as u32;
+        let kv = self
+            .request_kvs
+            .get_mut(&req.request_id)
+            .ok_or_else(|| anyhow::anyhow!("fake prefill of a request nobody admitted"))?;
+        let start = kv.kv_position();
         let chunk = (req.prompt_tokens.len() - start).min(req.chunk_budget);
+        kv.schedule_prefill(chunk, &self.kv_pool)
+            .map_err(|e| anyhow::anyhow!("fake prefill: {e}"))?;
         let prefill_pos = start + chunk;
         let completed = prefill_pos == req.prompt_tokens.len();
         if completed {
-            self.prefill_positions.remove(&req.request_id);
+            kv.apply_prefill(first_token, &self.kv_pool)?;
         } else {
-            self.prefill_positions.insert(req.request_id, prefill_pos);
+            kv.apply_prefill_chunk(&self.kv_pool)?;
         }
         // The external family is only reported for a request whose connector
         // was consulted; later chunks contribute nothing.
@@ -227,15 +232,14 @@ impl FakeExecutor {
                 (req.prompt_tokens.len() - hit.saturating_sub(external)) as u64;
             self.connector_lookups.hits += external as u64;
         }
-        PrefillRequestResult {
+        Ok(PrefillRequestResult {
             request_id: req.request_id,
-            first_token: 100 + req.request_id.raw() as u32,
+            first_token,
             first_token_logprob: self.emit_logprobs.then(|| {
-                let token = 100 + req.request_id.raw() as u32;
                 pegainfer_frontend::engine::TokenLogprob {
                     logprob: -0.1,
                     rank: 0,
-                    top_logprobs: vec![(token, -0.1)],
+                    top_logprobs: vec![(first_token, -0.1)],
                 }
             }),
             prompt_logprobs: None,
@@ -251,7 +255,20 @@ impl FakeExecutor {
             external_hit_tokens,
             completed,
             prefill_pos,
-        }
+        })
+    }
+
+    /// Feed one decode input and commit `token`, drawing blocks from the pool.
+    fn fake_decode(&mut self, request_id: RequestId) -> Result<u32> {
+        let token = 200 + request_id.raw() as u32;
+        let kv = self
+            .request_kvs
+            .get_mut(&request_id)
+            .ok_or_else(|| anyhow::anyhow!("missing fake request state"))?;
+        kv.schedule_decode(&self.kv_pool)
+            .map_err(|e| anyhow::anyhow!("fake decode: {e}"))?;
+        kv.apply_decode(token, &self.kv_pool)?;
+        Ok(token)
     }
 
     /// The real executor panics past its largest decode graph bucket.
@@ -263,32 +280,15 @@ impl FakeExecutor {
         );
         Ok(())
     }
-
-    pub(crate) fn ensure_request_tokens(
-        &mut self,
-        request_id: RequestId,
-        token_count: usize,
-    ) -> Result<()> {
-        let current_tokens = self.held_tokens.get(&request_id).copied().unwrap_or(0);
-        let current_blocks = blocks_needed(current_tokens, self.block_size);
-        let needed_blocks = blocks_needed(token_count, self.block_size);
-        let grow = needed_blocks.saturating_sub(current_blocks);
-        if grow > self.available_blocks {
-            anyhow::bail!("fake KV capacity exhausted");
-        }
-        self.available_blocks -= grow;
-        self.held_tokens.insert(request_id, token_count);
-        Ok(())
-    }
 }
 
 impl ModelExecutor for FakeExecutor {
     fn block_size(&self) -> usize {
-        self.block_size
+        self.kv_pool.block_size()
     }
 
     fn max_request_blocks(&self) -> usize {
-        self.max_request_blocks
+        self.kv_pool.max_request_blocks()
     }
 
     fn max_context_tokens(&self) -> usize {
@@ -300,7 +300,22 @@ impl ModelExecutor for FakeExecutor {
     }
 
     fn available_blocks(&self) -> usize {
-        self.available_blocks
+        self.kv_pool.available_blocks()
+    }
+
+    fn try_admit(
+        &mut self,
+        request_id: RequestId,
+        prompt_tokens: &[u32],
+        max_tokens: usize,
+        lora_adapter: Option<&str>,
+    ) -> std::result::Result<(), Denied> {
+        let mut kv = self
+            .kv_pool
+            .new_request(prompt_tokens.to_vec(), max_tokens, lora_adapter);
+        kv.try_admit(&self.kv_pool, 0)?;
+        self.request_kvs.insert(request_id, kv);
+        Ok(())
     }
 
     fn is_stop_token(&self, token_id: u32) -> bool {
@@ -324,10 +339,7 @@ impl ModelExecutor for FakeExecutor {
     }
 
     fn drop_request(&mut self, request_id: RequestId) -> Result<()> {
-        if let Some(tokens) = self.held_tokens.remove(&request_id) {
-            self.available_blocks += blocks_needed(tokens, self.block_size);
-        }
-        self.prefill_positions.remove(&request_id);
+        self.request_kvs.remove(&request_id);
         self.dropped.lock().unwrap().push(request_id.raw());
         Ok(())
     }
@@ -337,7 +349,6 @@ impl ModelExecutor for FakeExecutor {
         request_id: RequestId,
         _prompt_tokens: &[u32],
         _lora_adapter: Option<&str>,
-        _reserve_floor: usize,
     ) -> bool {
         self.prefetch_offers.lock().unwrap().push(request_id.raw());
         false
@@ -374,15 +385,12 @@ impl ModelExecutor for FakeExecutor {
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
-        for req in plan.requests {
-            self.ensure_request_tokens(req.request_id, req.prompt_tokens.len())?;
-        }
         Ok(PrefillResult {
             requests: plan
                 .requests
                 .iter()
-                .map(|req| self.fake_prefill_result(req))
-                .collect(),
+                .map(|req| self.fake_prefill(req))
+                .collect::<Result<_>>()?,
             draft_context_captured_requests: Vec::new(),
         })
     }
@@ -400,54 +408,45 @@ impl ModelExecutor for FakeExecutor {
         }
         self.check_decode_batch(plan.requests.len())?;
 
-        for req in plan.requests {
-            let current_tokens = self
-                .held_tokens
-                .get(&req.request_id)
-                .copied()
-                .ok_or_else(|| anyhow::anyhow!("missing fake request state"))?;
-            self.ensure_request_tokens(req.request_id, current_tokens + 1)?;
-        }
-
-        Ok(crate::executor::DecodeResult {
-            requests: plan
-                .requests
-                .iter()
-                .map(|req| DecodeRequestResult {
+        let requests = plan
+            .requests
+            .iter()
+            .map(|req| -> Result<_> {
+                let token = self.fake_decode(req.request_id)?;
+                Ok(DecodeRequestResult {
                     request_id: req.request_id,
-                    token: 200 + req.request_id.raw() as u32,
-                    logprob: self.emit_logprobs.then(|| {
-                        let token = 200 + req.request_id.raw() as u32;
-                        pegainfer_frontend::engine::TokenLogprob {
+                    token,
+                    logprob: self
+                        .emit_logprobs
+                        .then(|| pegainfer_frontend::engine::TokenLogprob {
                             logprob: -0.2,
                             rank: 0,
                             top_logprobs: vec![(token, -0.2)],
-                        }
-                    }),
+                        }),
                 })
-                .collect(),
-        })
+            })
+            .collect::<Result<_>>()?;
+        Ok(crate::executor::DecodeResult { requests })
     }
 
     fn execute_unified(&mut self, plan: UnifiedPlan<'_>) -> Result<UnifiedResult> {
         self.check_decode_batch(plan.decode_requests.len())?;
-        for req in plan.prefill_requests {
-            self.ensure_request_tokens(req.request_id, req.prompt_tokens.len())?;
-        }
-        for req in plan.decode_requests {
-            let current_tokens = self
-                .held_tokens
-                .get(&req.request_id)
-                .copied()
-                .ok_or_else(|| anyhow::anyhow!("missing fake request state"))?;
-            self.ensure_request_tokens(req.request_id, current_tokens + 1)?;
-        }
-
         let mut prefill_requests: Vec<_> = plan
             .prefill_requests
             .iter()
-            .map(|req| self.fake_prefill_result(req))
-            .collect();
+            .map(|req| self.fake_prefill(req))
+            .collect::<Result<_>>()?;
+        let decode_requests = plan
+            .decode_requests
+            .iter()
+            .map(|req| -> Result<_> {
+                Ok(DecodeRequestResult {
+                    request_id: req.request_id,
+                    token: self.fake_decode(req.request_id)?,
+                    logprob: None,
+                })
+            })
+            .collect::<Result<_>>()?;
         if let Some(gate) = &self.async_prefill {
             self.parked_prefill = Some(PrefillResult {
                 requests: std::mem::take(&mut prefill_requests),
@@ -458,15 +457,7 @@ impl ModelExecutor for FakeExecutor {
 
         Ok(UnifiedResult {
             prefill_requests,
-            decode_requests: plan
-                .decode_requests
-                .iter()
-                .map(|req| DecodeRequestResult {
-                    request_id: req.request_id,
-                    token: 200 + req.request_id.raw() as u32,
-                    logprob: None,
-                })
-                .collect(),
+            decode_requests,
         })
     }
 

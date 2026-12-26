@@ -27,15 +27,17 @@ use pegainfer_frontend::engine::UnloadLoraAdapterRequest;
 use pegainfer_frontend::engine::panic_message;
 use pegainfer_frontend::sampler::SamplingParams;
 use pegainfer_kernels::ops::NumericPolicy;
-use pegainfer_kv_cache::KvBlockGuard;
 use pegainfer_kv_cache::KvBuffer;
-use pegainfer_kv_cache::KvCacheManager;
 use pegainfer_kv_cache::KvView;
-use pegainfer_kv_cache::LoadReservation;
-use pegainfer_kv_cache::PrefixProbe;
 use pegainfer_kv_offload::LoadHandle;
 use pegainfer_kv_offload::OffloadConfig;
 use pegainfer_kv_offload::OffloadEngine;
+use pegainfer_kv_store::BlockPool;
+use pegainfer_kv_store::Denied;
+use pegainfer_kv_store::KvBlockGuard;
+use pegainfer_kv_store::LoadReservation;
+use pegainfer_kv_store::PrefixProbe;
+use pegainfer_kv_store::RequestKv;
 
 use crate::Qwen3LoraOptions;
 use crate::Qwen3OffloadOptions;
@@ -823,6 +825,17 @@ pub(crate) trait ModelExecutor: Send {
     fn max_context_tokens(&self) -> usize;
     fn max_decode_batch_size(&self) -> usize;
     fn available_blocks(&self) -> usize;
+    /// Claim every block `request_id` can draw over its lifetime, crediting
+    /// what its settled prefetch already holds. The claim lasts until
+    /// [`Self::drop_request`], so no later prefill chunk or decode step of an
+    /// admitted request can run out of blocks.
+    fn try_admit(
+        &mut self,
+        request_id: RequestId,
+        prompt_tokens: &[u32],
+        max_tokens: usize,
+        lora_adapter: Option<&str>,
+    ) -> std::result::Result<(), Denied>;
     fn is_stop_token(&self, token_id: u32) -> bool;
     fn drop_request(&mut self, request_id: RequestId) -> Result<()>;
 
@@ -894,42 +907,26 @@ pub(crate) trait ModelExecutor: Send {
     /// Returns `true` if a load is now in flight and the scheduler must park
     /// the request until [`Self::drain_ready_prefetch`] reports it ready.
     ///
-    /// `reserve_floor` is the number of free blocks already promised to
-    /// admitted requests (active decode growth + remaining prefill chunks);
-    /// the prefetch must not reserve into it, or a mid-prefill request's next
-    /// chunk fails allocation and the whole step errors out.
+    /// The prefetch never reserves blocks promised to admitted requests.
     fn begin_kv_prefetch(
         &mut self,
         _request_id: RequestId,
         _prompt_tokens: &[u32],
         _lora_adapter: Option<&str>,
-        _reserve_floor: usize,
     ) -> bool {
         false
     }
 
     /// Non-blocking sweep: request ids whose prefetch just settled (now
-    /// prefill-eligible). `reserve_floor` guards the remote-fetch re-query
-    /// path the same way it guards `begin_kv_prefetch`: a fetch that resolves
-    /// this tick must not reserve into blocks already promised to admitted
-    /// requests.
-    fn drain_ready_prefetch(&mut self, _reserve_floor: usize) -> Vec<RequestId> {
+    /// prefill-eligible).
+    fn drain_ready_prefetch(&mut self) -> Vec<RequestId> {
         Vec::new()
     }
 
     /// Block until at least one in-flight prefetch settles (idle-only), then
     /// sweep the rest.
-    fn wait_ready_prefetch(&mut self, _reserve_floor: usize) -> Vec<RequestId> {
+    fn wait_ready_prefetch(&mut self) -> Vec<RequestId> {
         Vec::new()
-    }
-
-    /// Blocks `request_id` already holds via a settled prefetch (its restored
-    /// prefix). These were taken out of the free pool for this request and
-    /// become its cached prefill prefix, so admission credits them against the
-    /// request's block need to avoid double-counting. Zero unless a prefetch
-    /// has committed for `request_id`.
-    fn prefetched_blocks(&self, _request_id: RequestId) -> usize {
-        0
     }
 
     /// Whether this executor withholds `Finished` past the step. Only the
@@ -984,8 +981,12 @@ struct Qwen3ExecutorMetadata {
 
 pub struct Qwen3Executor {
     metadata: Qwen3ExecutorMetadata,
-    kv_mgr: KvCacheManager,
-    request_kvs: HashMap<RequestId, pegainfer_kv_cache::RequestKv>,
+    kv_pool: BlockPool,
+    /// Requests the scheduler admitted whose first prefill chunk has not run.
+    /// Each holds its lifetime claim and no blocks yet; the prefix match waits
+    /// for the first chunk, so blocks registered meanwhile still count as hits.
+    admitted_kvs: HashMap<RequestId, RequestKv>,
+    request_kvs: HashMap<RequestId, RequestKv>,
     primary: RankWorker,
     workers: Vec<RankWorker>,
     loaded_lora_adapters: HashSet<String>,
@@ -1176,27 +1177,28 @@ impl Qwen3Executor {
             dflash_kv_bytes_per_token,
             memory_options,
         )?;
-        let kv_mgr = KvCacheManager::new_with_scratch_pages(
+        // The pool never hands out the scratch pages: their ids start at
+        // `num_blocks`, and the speculative hedge owns their content.
+        let kv_buffer = KvBuffer::new(
             &model.device_ctx().stream,
             budget.num_layers,
             budget.num_kv_heads,
             budget.head_dim,
             budget.block_size,
-            budget.num_blocks,
-            hedge_scratch_pages,
+            budget.num_blocks + hedge_scratch_pages,
         )?;
+        let kv_pool = new_kv_pool(&budget)?;
         let device_ordinal = model.device_ctx().device_ordinal;
         let metadata = Qwen3ExecutorMetadata {
             block_size: budget.block_size,
             stop_token_ids: model.config().stop_token_ids.clone(),
             config: model.config().clone(),
         };
-        let kv_buffer = kv_mgr.buffer().clone();
         // Build the offload engine while the model's stream is still in hand
         // (it moves into the RankWorker below). Registers the fused KV buffer.
-        let offload = build_offload(offload_opts, &kv_mgr, model.config(), model.device_ctx())?;
-        let total_blocks = kv_mgr.pool().total_blocks();
-        let padding_block_id = kv_mgr.pool().padding_block_id();
+        let offload = build_offload(offload_opts, &kv_buffer, model.config(), model.device_ctx())?;
+        let total_blocks = kv_pool.total_blocks();
+        let padding_block_id = kv_pool.padding_block_id();
         let vllm_compat = match offload_opts.vllm_compat.as_ref() {
             None => None,
             Some(c) => {
@@ -1236,7 +1238,8 @@ impl Qwen3Executor {
         };
         Ok(Self {
             metadata,
-            kv_mgr,
+            kv_pool,
+            admitted_kvs: HashMap::new(),
             request_kvs: HashMap::new(),
             primary: RankWorker::spawn(
                 0,
@@ -1520,15 +1523,8 @@ impl Qwen3Executor {
             world_size
         );
 
-        // Create the centralized KvCacheManager on rank 0's stream.
-        let kv_mgr = KvCacheManager::new(
-            &models[0].device_ctx().stream,
-            budget.num_layers,
-            budget.num_kv_heads,
-            budget.head_dim,
-            budget.block_size,
-            budget.num_blocks,
-        )?;
+        // One logical pool names the pages of every rank's buffer.
+        let kv_pool = new_kv_pool(&budget)?;
 
         let metadata = Qwen3ExecutorMetadata {
             block_size: budget.block_size,
@@ -1536,10 +1532,10 @@ impl Qwen3Executor {
             config: models[0].config().clone(),
         };
 
-        // Create extra KvBuffers for ranks 1+ on their respective streams.
-        let mut extra_kv_buffers = Vec::with_capacity(world_size - 1);
-        for model in &models[1..] {
-            extra_kv_buffers.push(KvBuffer::new(
+        // One KvBuffer per rank, on that rank's stream.
+        let mut kv_buffers = Vec::with_capacity(world_size);
+        for model in &models {
+            kv_buffers.push(KvBuffer::new(
                 &model.device_ctx().stream,
                 budget.num_layers,
                 budget.num_kv_heads,
@@ -1562,13 +1558,11 @@ impl Qwen3Executor {
             model.attach_tp_comm(comm);
         }
 
-        let total_blocks = kv_mgr.pool().total_blocks();
-        let padding_block_id = kv_mgr.pool().padding_block_id();
+        let total_blocks = kv_pool.total_blocks();
+        let padding_block_id = kv_pool.padding_block_id();
 
-        // Primary rank gets the KvBuffer from the centralized manager.
-        let primary_buffer = kv_mgr.buffer().clone();
-        let mut models_iter = models.into_iter();
-        let primary_model = models_iter.next().unwrap();
+        let mut ranks = models.into_iter().zip(kv_buffers);
+        let (primary_model, primary_buffer) = ranks.next().expect("at least one TP rank");
         let primary = RankWorker::spawn(
             0,
             LocalQwen3Lane::new(
@@ -1580,9 +1574,7 @@ impl Qwen3Executor {
             )?,
         )?;
 
-        // Worker ranks get their own extra KvBuffers.
-        let workers = models_iter
-            .zip(extra_kv_buffers)
+        let workers = ranks
             .enumerate()
             .map(|(index, (model, buffer))| {
                 let lane = LocalQwen3Lane::new(
@@ -1635,7 +1627,8 @@ impl Qwen3Executor {
 
         Ok(Self {
             metadata,
-            kv_mgr,
+            kv_pool,
+            admitted_kvs: HashMap::new(),
             request_kvs: HashMap::new(),
             primary,
             workers,
@@ -1736,7 +1729,7 @@ impl Qwen3Executor {
     /// reset when their final owners finish.
     fn finish_retention_transition(&mut self, retained_before: bool) {
         if retained_before && !self.retains_completed_kv_blocks() {
-            self.kv_mgr.pool().evict_inactive();
+            self.kv_pool.evict_inactive();
         }
     }
 
@@ -1863,7 +1856,7 @@ impl Qwen3Executor {
     /// forces a cold prefix to be restored from the host tier on its next
     /// request (rather than served from HBM).
     pub fn evict_cached_blocks(&self) {
-        self.kv_mgr.pool().evict_inactive();
+        self.kv_pool.evict_inactive();
     }
 
     /// Begin an async CPU-tier KV prefetch for `request_id`; see the
@@ -1874,21 +1867,14 @@ impl Qwen3Executor {
         request_id: RequestId,
         prompt_tokens: &[u32],
         lora_adapter: Option<&str>,
-        reserve_floor: usize,
     ) -> bool {
-        <Self as ModelExecutor>::begin_kv_prefetch(
-            self,
-            request_id,
-            prompt_tokens,
-            lora_adapter,
-            reserve_floor,
-        )
+        <Self as ModelExecutor>::begin_kv_prefetch(self, request_id, prompt_tokens, lora_adapter)
     }
 
     /// Block until at least one in-flight prefetch settles, then sweep the
     /// rest; returns the settled request ids (now prefill-eligible).
-    pub fn wait_ready_prefetch(&mut self, reserve_floor: usize) -> Vec<RequestId> {
-        <Self as ModelExecutor>::wait_ready_prefetch(self, reserve_floor)
+    pub fn wait_ready_prefetch(&mut self) -> Vec<RequestId> {
+        <Self as ModelExecutor>::wait_ready_prefetch(self)
     }
 
     // ── KV-offload SAVE ────────────────────────────────────────────────
@@ -1942,21 +1928,28 @@ impl Qwen3Executor {
 
     // ── Chunked prefill ────────────────────────────────────────────────
 
-    /// Prepare one prefill step for `req`: create its `RequestKv` on the
-    /// first chunk (matching the prefix cache), then clamp the scheduler's
+    /// Prepare one prefill step for `req`: take up its admitted `RequestKv` on
+    /// the first chunk (matching the prefix cache), then clamp the scheduler's
     /// chunk budget to the prompt tokens actually remaining and allocate KV
     /// for them. Sets `chunk_start`/`chunk_tokens` on the item.
     fn schedule_prefill_chunk(&mut self, req: &mut PrefillStepItem) -> Result<()> {
         if !self.request_kvs.contains_key(&req.request_id) {
-            let mut rkv = self.kv_mgr.pool().new_request(
-                req.prompt_tokens.clone(),
-                req.max_output_tokens,
-                req.lora_adapter.as_deref(),
-            );
+            // Tools and tests drive the executor without a scheduler. Their
+            // requests claim nothing and draw blocks step by step.
+            let mut rkv = self
+                .admitted_kvs
+                .remove(&req.request_id)
+                .unwrap_or_else(|| {
+                    self.kv_pool.new_request(
+                        req.prompt_tokens.clone(),
+                        req.max_output_tokens,
+                        req.lora_adapter.as_deref(),
+                    )
+                });
             // Prompt scoring needs logits for every prompt position; cached positions
             // are never forwarded, so prompt-logprob requests prefill from scratch.
             if self.prefix_cache_enabled() && req.prompt_logprobs.is_none() {
-                let matched = rkv.match_and_add_prefix(self.kv_mgr.pool())?;
+                let matched = rkv.match_and_add_prefix(&self.kv_pool)?;
                 req.cached_tokens = Some(matched);
                 // A matched block is restorable only when the draft pool holds
                 // its rows for this exact content. A block produced without a
@@ -2026,8 +2019,19 @@ impl Qwen3Executor {
             req.request_id,
             req.chunk_budget
         );
-        rkv.schedule_prefill(req.chunk_tokens, self.kv_mgr.pool())
+        rkv.schedule_prefill(req.chunk_tokens, &self.kv_pool)
             .map_err(|e| anyhow::anyhow!("schedule_prefill failed for {:?}: {e}", req.request_id))
+    }
+
+    /// The pages one forward step reads and writes: `new_tokens` appended to
+    /// what the request already holds.
+    fn step_view(&self, request_id: RequestId, new_tokens: usize) -> KvView {
+        let rkv = &self.request_kvs[&request_id];
+        KvView::new(
+            rkv.step_page_indices(new_tokens),
+            rkv.kv_position() + new_tokens,
+            self.metadata.block_size,
+        )
     }
 
     /// Register a finished prefill step on the request's KV: the final chunk
@@ -2039,9 +2043,9 @@ impl Qwen3Executor {
             .get_mut(&result.request_id)
             .expect("request must exist after prefill");
         if result.completed {
-            rkv.apply_prefill(result.first_token, self.kv_mgr.pool())
+            rkv.apply_prefill(result.first_token, &self.kv_pool)
         } else {
-            rkv.apply_prefill_chunk(self.kv_mgr.pool())
+            rkv.apply_prefill_chunk(&self.kv_pool)
         }?;
         self.tag_draft_blocks(result.request_id);
         Ok(())
@@ -2096,8 +2100,7 @@ impl Qwen3Executor {
             Ok(()) => {
                 let st = self.prefetch.get_mut(&id).expect("prefetch present");
                 st.phase = PrefetchPhase::Committed;
-                self.kv_mgr
-                    .pool()
+                self.kv_pool
                     .commit_loaded_blocks(&mut st.probe, reservation);
             }
             Err(e) => {
@@ -2112,7 +2115,7 @@ impl Qwen3Executor {
     /// answer either starts the H2D load (probe → Loading, still parked → and
     /// so returns `false`) or, on zero hit / reservation pressure / deadline,
     /// drops the prefetch so the request prefills from scratch.
-    fn poll_remote_fetch(&mut self, id: RequestId, reserve_floor: usize) -> bool {
+    fn poll_remote_fetch(&mut self, id: RequestId) -> bool {
         let Some(st) = self.prefetch.get(&id) else {
             return true;
         };
@@ -2151,7 +2154,7 @@ impl Qwen3Executor {
         {
             *last_query = now;
         }
-        let available_blocks = self.kv_mgr.pool().available_blocks();
+        let unpromised_blocks = self.kv_pool.unpromised_blocks();
         let mut query_errored = false;
         let action = {
             let offload = self.offload.as_ref().expect("offload present in prefetch");
@@ -2173,8 +2176,7 @@ impl Qwen3Executor {
                             );
                         })
                 },
-                available_blocks,
-                reserve_floor,
+                unpromised_blocks,
             )
         };
         match action {
@@ -2263,7 +2265,7 @@ impl Qwen3Executor {
         num_blocks: usize,
     ) -> Result<(), ()> {
         let offload = self.offload.as_ref().expect("offload present in prefetch");
-        let Some(reservation) = self.kv_mgr.pool().reserve_loaded_blocks(num_blocks) else {
+        let Some(reservation) = self.kv_pool.reserve_loaded_blocks(num_blocks) else {
             // Block pressure: release the lease so its pinned host blocks
             // aren't held for the full lease TTL, and prefill from scratch
             // rather than stall.
@@ -2414,13 +2416,22 @@ fn profile_kv_budget_on_worker(
         .map_err(|_| anyhow::anyhow!("Qwen3 memory profile worker panicked"))?
 }
 
+fn new_kv_pool(budget: &KvBudget) -> Result<BlockPool> {
+    ensure!(
+        budget.num_blocks >= 2,
+        "Qwen3 KV pool needs at least 2 blocks (1 for padding), got {}",
+        budget.num_blocks
+    );
+    Ok(BlockPool::new(budget.block_size, budget.num_blocks))
+}
+
 /// Build the KV-offload engine for the single-GPU path, or `None` when offload
 /// is disabled. Registers the fused KV buffer with pegaflow against the model's
 /// device/stream — must be called while that stream is still owned by the model
 /// (before it moves into the `RankWorker`).
 fn build_offload(
     opts: &Qwen3OffloadOptions,
-    kv_mgr: &KvCacheManager,
+    kv_buffer: &KvBuffer,
     config: &Config,
     ctx: &DeviceContext,
 ) -> Result<Option<OffloadEngine>> {
@@ -2428,7 +2439,7 @@ fn build_offload(
         return Ok(None);
     }
     let device_id = ctx.device_ordinal as i32;
-    let layout = kv_mgr.buffer().layout();
+    let layout = kv_buffer.layout();
     // Content-addressing domain: two engines may cross-hit only when the same
     // token prefix produces interchangeable KV bytes. That needs the *model*
     // to match, not just the KV geometry — Qwen3-4B and 8B share
@@ -2467,7 +2478,7 @@ fn build_offload(
             rdma_nics: p2p.rdma_nics.clone(),
         });
     }
-    let engine = OffloadEngine::new(config, kv_mgr.buffer(), &ctx.stream)
+    let engine = OffloadEngine::new(config, kv_buffer, &ctx.stream)
         .map_err(|e| anyhow::anyhow!("KV offload engine init failed: {e}"))?;
     log::info!(
         "KV offload enabled on device {device_id} ({} MiB host tier, p2p={})",
@@ -2506,7 +2517,7 @@ impl ModelExecutor for Qwen3Executor {
     }
 
     fn max_request_blocks(&self) -> usize {
-        self.kv_mgr.pool().max_request_blocks()
+        self.kv_pool.max_request_blocks()
     }
 
     fn max_context_tokens(&self) -> usize {
@@ -2526,7 +2537,36 @@ impl ModelExecutor for Qwen3Executor {
     }
 
     fn available_blocks(&self) -> usize {
-        self.kv_mgr.pool().available_blocks()
+        self.kv_pool.available_blocks()
+    }
+
+    fn try_admit(
+        &mut self,
+        request_id: RequestId,
+        prompt_tokens: &[u32],
+        max_tokens: usize,
+        lora_adapter: Option<&str>,
+    ) -> std::result::Result<(), Denied> {
+        let prefetched = self
+            .prefetch
+            .get(&request_id)
+            .map_or(0, |st| st.probe.held_blocks());
+        // A waiting request is retried every step, and building a `RequestKv`
+        // hashes the whole prompt, so turn it away on the block count first.
+        let lifetime = self
+            .kv_pool
+            .lifetime_blocks(prompt_tokens.len(), max_tokens);
+        if lifetime <= self.kv_pool.max_request_blocks()
+            && lifetime.saturating_sub(prefetched) > self.kv_pool.unpromised_blocks()
+        {
+            return Err(Denied::Busy);
+        }
+        let mut rkv = self
+            .kv_pool
+            .new_request(prompt_tokens.to_vec(), max_tokens, lora_adapter);
+        rkv.try_admit(&self.kv_pool, prefetched)?;
+        self.admitted_kvs.insert(request_id, rkv);
+        Ok(())
     }
 
     fn spec_decode_counters(&self) -> Option<SpecDecodeCounters> {
@@ -2539,12 +2579,6 @@ impl ModelExecutor for Qwen3Executor {
 
     fn is_stop_token(&self, token_id: u32) -> bool {
         self.metadata.stop_token_ids.contains(&token_id)
-    }
-
-    fn prefetched_blocks(&self, request_id: RequestId) -> usize {
-        self.prefetch
-            .get(&request_id)
-            .map_or(0, |st| st.probe.held_blocks())
     }
 
     fn withholds_finishes(&self) -> bool {
@@ -2567,6 +2601,7 @@ impl ModelExecutor for Qwen3Executor {
         // Remove and drop — RAII on SchedulableSequence's block guards
         // returns all allocated blocks regardless of lifecycle state. The same
         // RAII frees any parked prefetch's reserved/held blocks.
+        self.admitted_kvs.remove(&request_id);
         let retain_completed_kv = self.retains_completed_kv_blocks();
         let mut removed = self.request_kvs.remove(&request_id);
         if let Some(rkv) = removed.as_mut()
@@ -2610,7 +2645,6 @@ impl ModelExecutor for Qwen3Executor {
         request_id: RequestId,
         prompt_tokens: &[u32],
         lora_adapter: Option<&str>,
-        reserve_floor: usize,
     ) -> bool {
         let Some(offload) = self.offload.as_ref() else {
             return false;
@@ -2624,7 +2658,7 @@ impl ModelExecutor for Qwen3Executor {
             // host tier. Only inactive (completed, unheld) blocks are drained —
             // the current request holds nothing yet, and in-flight prefetches
             // keep their reserved blocks, so this never touches live KV.
-            self.kv_mgr.pool().evict_inactive();
+            self.kv_pool.evict_inactive();
         }
         if self.vllm_compat.is_some() && lora_adapter.is_some() {
             // vLLM salts LoRA block hashes via extra_keys; that derivation is
@@ -2632,8 +2666,7 @@ impl ModelExecutor for Qwen3Executor {
             return false;
         }
         let probe = self
-            .kv_mgr
-            .pool()
+            .kv_pool
             .probe_prefix(prompt_tokens.to_vec(), lora_adapter);
         let query_hashes = match &self.vllm_compat {
             None => probe.cpu_query_hashes(),
@@ -2665,7 +2698,7 @@ impl ModelExecutor for Qwen3Executor {
             .as_ref()
             .is_some_and(|c| c.consecutive_miss_windows < MISS_BREAKER_THRESHOLD);
         let park_on_loading = self.vllm_compat.is_none() || expect_remote;
-        let available_blocks = self.kv_mgr.pool().available_blocks();
+        let unpromised_blocks = self.kv_pool.unpromised_blocks();
         // The first-shot query below always runs (`false` = not timed out), so
         // the connector is consulted from here on, whatever it answers. Record
         // that before the call: a miss, an error, or a released lease must
@@ -2690,8 +2723,7 @@ impl ModelExecutor for Qwen3Executor {
                         log::warn!("KV offload query failed for {request_id:?} (skipping): {e}");
                     })
             },
-            available_blocks,
-            reserve_floor,
+            unpromised_blocks,
         );
         match action {
             RemoteFetchAction::Wait => {
@@ -2737,7 +2769,7 @@ impl ModelExecutor for Qwen3Executor {
         }
     }
 
-    fn drain_ready_prefetch(&mut self, reserve_floor: usize) -> Vec<RequestId> {
+    fn drain_ready_prefetch(&mut self) -> Vec<RequestId> {
         let ids: Vec<RequestId> = self.prefetch.keys().copied().collect();
         let mut done = Vec::new();
         for id in ids {
@@ -2756,7 +2788,7 @@ impl ModelExecutor for Qwen3Executor {
                     done.push(id);
                 }
                 Some(PrefetchPhase::RemoteFetch { .. }) => {
-                    if self.poll_remote_fetch(id, reserve_floor) {
+                    if self.poll_remote_fetch(id) {
                         done.push(id);
                     }
                 }
@@ -2766,7 +2798,7 @@ impl ModelExecutor for Qwen3Executor {
         done
     }
 
-    fn wait_ready_prefetch(&mut self, reserve_floor: usize) -> Vec<RequestId> {
+    fn wait_ready_prefetch(&mut self) -> Vec<RequestId> {
         let mut done = Vec::new();
         if let Some(id) = self
             .prefetch
@@ -2799,7 +2831,7 @@ impl ModelExecutor for Qwen3Executor {
             let _ = id;
         }
         // Sweep any others that completed concurrently.
-        for id in self.drain_ready_prefetch(reserve_floor) {
+        for id in self.drain_ready_prefetch() {
             if !done.contains(&id) {
                 done.push(id);
             }
@@ -2808,7 +2840,7 @@ impl ModelExecutor for Qwen3Executor {
     }
 
     fn execute_prefill(&mut self, plan: PrefillPlan<'_>) -> Result<PrefillResult> {
-        // 1. Create RequestKvs (first chunk only), clamp chunk budgets,
+        // 1. Take up RequestKvs (first chunk only), clamp chunk budgets,
         // schedule KV for this step's tokens
         let mut requests = plan.requests.to_vec();
         for req in &mut requests {
@@ -2818,7 +2850,7 @@ impl ModelExecutor for Qwen3Executor {
         // 2. Build KvViews (seq_len = chunk_start + this chunk)
         let kv_views: Vec<KvView> = requests
             .iter()
-            .map(|req| self.request_kvs[&req.request_id].prefill_view(req.chunk_tokens))
+            .map(|req| self.step_view(req.request_id, req.chunk_tokens))
             .collect();
 
         // 3. Execute forward
@@ -2901,7 +2933,7 @@ impl ModelExecutor for Qwen3Executor {
                 .request_kvs
                 .get_mut(&req.request_id)
                 .ok_or_else(|| anyhow::anyhow!("missing RequestKv for {:?}", req.request_id))?;
-            rkv.schedule_decode(self.kv_mgr.pool()).map_err(|e| {
+            rkv.schedule_decode(&self.kv_pool).map_err(|e| {
                 anyhow::anyhow!("schedule_decode failed for {:?}: {e}", req.request_id)
             })?;
         }
@@ -2910,7 +2942,7 @@ impl ModelExecutor for Qwen3Executor {
         let kv_views: Vec<KvView> = plan
             .requests
             .iter()
-            .map(|req| self.request_kvs[&req.request_id].decode_view())
+            .map(|req| self.step_view(req.request_id, 1))
             .collect();
 
         // 3. Execute forward
@@ -2936,7 +2968,7 @@ impl ModelExecutor for Qwen3Executor {
                 .request_kvs
                 .get_mut(&req_result.request_id)
                 .expect("request must exist after decode");
-            rkv.apply_decode(req_result.token, self.kv_mgr.pool())?;
+            rkv.apply_decode(req_result.token, &self.kv_pool)?;
         }
         // A plain decode advances the sequence outside the speculative path, so
         // any captured draft context is now stale — drop it.
@@ -3012,7 +3044,7 @@ impl ModelExecutor for Qwen3Executor {
              route it to a dedicated prefill"
         );
 
-        // 1. Create RequestKvs for prefill requests (first chunk only), clamp
+        // 1. Take up RequestKvs for prefill requests (first chunk only), clamp
         // chunk budgets, schedule KV for this step's tokens
         let mut prefill_requests = plan.prefill_requests.to_vec();
         for req in &mut prefill_requests {
@@ -3025,7 +3057,7 @@ impl ModelExecutor for Qwen3Executor {
                 .request_kvs
                 .get_mut(&req.request_id)
                 .ok_or_else(|| anyhow::anyhow!("missing RequestKv for {:?}", req.request_id))?;
-            rkv.schedule_decode(self.kv_mgr.pool()).map_err(|e| {
+            rkv.schedule_decode(&self.kv_pool).map_err(|e| {
                 anyhow::anyhow!("schedule_decode failed for {:?}: {e}", req.request_id)
             })?;
         }
@@ -3033,12 +3065,12 @@ impl ModelExecutor for Qwen3Executor {
         // 2. Build KvViews
         let prefill_kv_views: Vec<KvView> = prefill_requests
             .iter()
-            .map(|req| self.request_kvs[&req.request_id].prefill_view(req.chunk_tokens))
+            .map(|req| self.step_view(req.request_id, req.chunk_tokens))
             .collect();
         let decode_kv_views: Vec<KvView> = plan
             .decode_requests
             .iter()
-            .map(|req| self.request_kvs[&req.request_id].decode_view())
+            .map(|req| self.step_view(req.request_id, 1))
             .collect();
 
         // 3. Execute forward — use split-concurrent if overlap streams are active
@@ -3075,7 +3107,7 @@ impl ModelExecutor for Qwen3Executor {
                         .request_kvs
                         .get_mut(&req_result.request_id)
                         .expect("request must exist after unified decode");
-                    rkv.apply_decode(req_result.token, self.kv_mgr.pool())?;
+                    rkv.apply_decode(req_result.token, &self.kv_pool)?;
                 }
                 // A plain decode via the fused unified step advances the sequence
                 // outside the speculative path, so any captured draft context is
@@ -3115,7 +3147,7 @@ impl ModelExecutor for Qwen3Executor {
                                 .request_kvs
                                 .get_mut(&req_result.request_id)
                                 .expect("request must exist after split decode");
-                            rkv.apply_decode(req_result.token, self.kv_mgr.pool())?;
+                            rkv.apply_decode(req_result.token, &self.kv_pool)?;
                             Ok(())
                         });
                 if let Err(e) = applied {
