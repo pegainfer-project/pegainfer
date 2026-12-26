@@ -13,7 +13,6 @@ half = { workspace = true }
 log = { workspace = true }
 pegainfer-core = { workspace = true }
 pegainfer-frontend = { workspace = true }
-pegainfer-kv-cache = { workspace = true }
 pegainfer-kv-store = { workspace = true }
 pegainfer-kernels = { workspace = true }
 pegainfer-sample = { workspace = true }

@@ -10,6 +10,7 @@ use cudarc::nccl::safe::Comm;
 use cudarc::nccl::safe::ReduceOp;
 use log::debug;
 use log::info;
+use pegainfer_core::kv_buffer::KvBuffer;
 use pegainfer_core::kv_pool::KvLayout as DecodeKvLayout;
 use pegainfer_core::ops::gemm_rows_into_checked;
 use pegainfer_core::ops::suppress_logits_bf16_in_place;
@@ -24,7 +25,6 @@ use pegainfer_core::weight_loader::deserialize_shards;
 use pegainfer_core::weight_loader::load_shard_info_fixed;
 use pegainfer_core::weight_loader::mmap_shards;
 use pegainfer_kernels::ops::uses_matvec_for_aligned_projection;
-use pegainfer_kv_cache::KvBuffer;
 use safetensors::SafeTensors;
 
 use super::capacity::ServingCapacity;

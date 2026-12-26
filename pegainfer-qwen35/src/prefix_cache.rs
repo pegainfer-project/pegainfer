@@ -10,10 +10,10 @@ use cudarc::driver::CudaEvent;
 use cudarc::driver::CudaStream;
 use cudarc::driver::PinnedHostSlice;
 use cudarc::driver::sys::CUevent_flags;
+use pegainfer_core::kv_buffer::KvBuffer;
+use pegainfer_core::kv_buffer::KvView;
 use pegainfer_core::tensor::DeviceContext;
 use pegainfer_frontend::engine::PrefixCacheCounters;
-use pegainfer_kv_cache::KvBuffer;
-use pegainfer_kv_cache::KvView;
 use pegainfer_kv_store::BlockPool;
 use pegainfer_kv_store::RequestKv;
 

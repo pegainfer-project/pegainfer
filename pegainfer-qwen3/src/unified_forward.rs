@@ -8,6 +8,8 @@ use anyhow::Context;
 use anyhow::Result;
 use cudarc::driver::CudaSlice;
 use half::bf16;
+use pegainfer_core::kv_buffer::KvBuffer;
+use pegainfer_core::kv_buffer::KvView;
 use pegainfer_core::kv_pool::KvLayout;
 use pegainfer_core::ops;
 use pegainfer_core::ops::PrefillPagedPlan;
@@ -15,8 +17,6 @@ use pegainfer_core::tensor::HiddenStates;
 use pegainfer_frontend::sampler::SamplingParams;
 use pegainfer_kernels::ops::NumericPolicy;
 use pegainfer_kernels::ops::numeric_policy;
-use pegainfer_kv_cache::KvBuffer;
-use pegainfer_kv_cache::KvView;
 
 use super::batch_decode::DecodeGraphPlan;
 use super::batch_decode::DecodeGraphUse;
@@ -48,13 +48,7 @@ impl Qwen3Model {
             "profile decode rows must be positive"
         );
 
-        let layout = KvLayout::new(
-            kv_buffer.layout().num_layers,
-            kv_buffer.layout().num_kv_heads,
-            kv_buffer.layout().head_dim,
-            kv_buffer.layout().page_size,
-        )
-        .expect("kv layout geometry");
+        let layout = *kv_buffer.layout();
         let page_size = layout.page_size;
         let num_prefill_reqs = 1;
         let prefill_pages = max_prefill_tokens.div_ceil(page_size);
@@ -329,10 +323,8 @@ impl Qwen3Model {
                     .iter()
                     .map(|v| v.page_indices().to_vec())
                     .collect();
-                let last_page_lens: Vec<usize> = prefill_views
-                    .iter()
-                    .map(pegainfer_kv_cache::KvView::last_page_len)
-                    .collect();
+                let last_page_lens: Vec<usize> =
+                    prefill_views.iter().map(KvView::last_page_len).collect();
                 Some(PrefillPagedPlan::from_raw_batch_with_cta_tile_q(
                     &self.ctx,
                     &page_indices,
@@ -359,7 +351,7 @@ impl Qwen3Model {
             let last_page_lens: Vec<usize> = prefill_views
                 .iter()
                 .chain(decode_views.iter())
-                .map(pegainfer_kv_cache::KvView::last_page_len)
+                .map(KvView::last_page_len)
                 .collect();
             let mut start_positions = prefill_start_positions;
             start_positions.extend_from_slice(&decode_positions);

@@ -3783,16 +3783,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "pegainfer-kv-cache"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "cudarc",
- "half",
- "pegainfer-kernels",
-]
-
-[[package]]
 name = "pegainfer-kv-offload"
 version = "0.1.0"
 dependencies = [
@@ -3800,7 +3790,7 @@ dependencies = [
  "half",
  "log",
  "pegaflow-core",
- "pegainfer-kv-cache",
+ "pegainfer-core",
  "tokio",
  "tokio-stream",
  "xxhash-rust",
@@ -3843,7 +3833,6 @@ dependencies = [
  "pegainfer-cupti",
  "pegainfer-frontend",
  "pegainfer-kernels",
- "pegainfer-kv-cache",
  "pegainfer-kv-offload",
  "pegainfer-kv-store",
  "pegainfer-qwen3",
@@ -3872,7 +3861,6 @@ dependencies = [
  "pegainfer-core",
  "pegainfer-frontend",
  "pegainfer-kernels",
- "pegainfer-kv-cache",
  "pegainfer-kv-store",
  "pegainfer-sample",
  "rand 0.10.1",

@@ -6,12 +6,12 @@ use anyhow::Result;
 use cudarc::driver::CudaSlice;
 use cudarc::driver::DevicePtr;
 use cudarc::driver::DevicePtrMut;
+use pegainfer_core::kv_buffer::KvBuffer;
+use pegainfer_core::kv_buffer::KvView;
 use pegainfer_core::kv_pool::KvLayout;
 use pegainfer_core::tensor::DeviceMatrix;
 use pegainfer_core::tensor::HiddenStates;
 use pegainfer_frontend::sampler::SamplingParams;
-use pegainfer_kv_cache::KvBuffer;
-use pegainfer_kv_cache::KvView;
 
 use super::batch_decode_graph::BATCH_BUCKETS;
 use super::batch_decode_graph::BatchDecodeGraphState;

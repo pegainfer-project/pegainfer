@@ -1,6 +1,10 @@
 #[cfg(feature = "kernel-call-trace")]
 use anyhow::Result;
 #[cfg(feature = "kernel-call-trace")]
+use pegainfer_core::kv_buffer::KvBuffer;
+#[cfg(feature = "kernel-call-trace")]
+use pegainfer_core::kv_buffer::KvView;
+#[cfg(feature = "kernel-call-trace")]
 use pegainfer_core::ops::call_trace;
 #[cfg(feature = "kernel-call-trace")]
 use pegainfer_kernels::ops::NumericPolicy;
@@ -8,10 +12,6 @@ use pegainfer_kernels::ops::NumericPolicy;
 use pegainfer_kernels::ops::numeric_policy;
 #[cfg(feature = "kernel-call-trace")]
 use pegainfer_kernels::tensor::KernelCall;
-#[cfg(feature = "kernel-call-trace")]
-use pegainfer_kv_cache::KvBuffer;
-#[cfg(feature = "kernel-call-trace")]
-use pegainfer_kv_cache::KvView;
 #[cfg(feature = "kernel-call-trace")]
 use pegainfer_kv_store::BlockPool;
 
@@ -59,13 +59,7 @@ pub fn trace_decode_kernel_calls(
         budget.block_size,
         budget.num_blocks,
     )?;
-    let layout = pegainfer_core::kv_pool::KvLayout::new(
-        budget.num_layers,
-        budget.num_kv_heads,
-        budget.head_dim,
-        budget.block_size,
-    )
-    .expect("kv layout geometry");
+    let layout = *kv_buffer.layout();
 
     // Build dummy RequestKvs with the target kv_len.
     //

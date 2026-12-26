@@ -21,14 +21,14 @@ pub(crate) const SCRATCH_ESTIMATE_SEQ: usize = 20_000;
 /// so the reservation in `weights.rs` covers exactly one chunk.
 pub(crate) const PREFILL_CHUNK_LEN: usize = SCRATCH_ESTIMATE_SEQ;
 
+use pegainfer_core::kv_buffer::KvBuffer;
+use pegainfer_core::kv_buffer::KvView;
 use pegainfer_core::tensor::DeviceContext;
 use pegainfer_core::tensor::DeviceVec;
 use pegainfer_core::tensor::HiddenStates;
 use pegainfer_kernels::ops::GdrChunkwiseScratch35;
 use pegainfer_kernels::ops::Hd256Prefill;
 use pegainfer_kernels::ops::attention_prefill_hd256_into;
-use pegainfer_kv_cache::KvBuffer;
-use pegainfer_kv_cache::KvView;
 
 use super::flashinfer_gdn::FlashInferGdnChunkResources;
 use super::prefill_buffers::gdr_chunkwise_scratch;
@@ -288,12 +288,7 @@ impl Qwen35Model {
             )?;
             let access = PrefillKvAccess {
                 buffer: kv_buffer.buffer(),
-                layout: pegainfer_core::kv_pool::KvLayout::new(
-                    kv_buffer.layout().num_layers,
-                    kv_buffer.layout().num_kv_heads,
-                    kv_buffer.layout().head_dim,
-                    page_size,
-                )?,
+                layout: *kv_buffer.layout(),
                 plan: &plan,
                 base_pos: base_pos + offset,
             };

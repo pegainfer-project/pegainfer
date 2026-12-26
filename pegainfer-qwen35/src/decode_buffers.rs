@@ -3,9 +3,9 @@
 use anyhow::Result;
 use cudarc::driver::CudaSlice;
 use log::info;
+use pegainfer_core::kv_buffer::KvView;
 use pegainfer_core::tensor::DeviceContext;
 use pegainfer_core::tensor::HiddenStates;
-use pegainfer_kv_cache::KvView;
 
 use super::config::Config35;
 use super::config::LocalGeometry;

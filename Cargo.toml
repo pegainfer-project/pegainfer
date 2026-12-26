@@ -20,7 +20,6 @@ members = [
   "pegainfer-qwen35",
   "pegainfer-qwen4",
   "pegainfer-sample",
-  "pegainfer-kv-cache",
   "pegainfer-kv-offload",
   "pegainfer-kv-store",
   # ---- dynamo kvbm (forked from upstream, Apache-2.0) ----
@@ -132,7 +131,6 @@ pegainfer-glm52 = { path = "pegainfer-glm52" }
 pegainfer-k3 = { path = "pegainfer-k3" }
 pegainfer-kernels = { path = "pegainfer-kernels" }
 pegainfer-kimi-k2 = { path = "pegainfer-kimi-k2" }
-pegainfer-kv-cache = { path = "pegainfer-kv-cache" }
 pegainfer-kv-offload = { path = "pegainfer-kv-offload" }
 pegainfer-kv-store = { path = "pegainfer-kv-store" }
 pegainfer-qwen3 = { path = "pegainfer-qwen3" }

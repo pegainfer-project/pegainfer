@@ -12,6 +12,8 @@ use cudarc::driver::DevicePtr;
 use pegainfer_core::cuda_graph::CudaGraphDumpSummary;
 use pegainfer_core::cuda_graph::PrecapturePhase;
 use pegainfer_core::cuda_graph::precapture_sweep;
+use pegainfer_core::kv_buffer::KvBuffer;
+use pegainfer_core::kv_buffer::KvView;
 use pegainfer_core::kv_pool::KvLayout;
 use pegainfer_core::ops;
 use pegainfer_core::tensor::CublasThreadGuard;
@@ -27,8 +29,6 @@ use pegainfer_frontend::engine::UnloadLoraAdapterRequest;
 use pegainfer_frontend::engine::panic_message;
 use pegainfer_frontend::sampler::SamplingParams;
 use pegainfer_kernels::ops::NumericPolicy;
-use pegainfer_kv_cache::KvBuffer;
-use pegainfer_kv_cache::KvView;
 use pegainfer_kv_offload::LoadHandle;
 use pegainfer_kv_offload::OffloadConfig;
 use pegainfer_kv_offload::OffloadEngine;
@@ -3604,14 +3604,7 @@ impl LocalQwen3Lane {
         padding_block_id: i32,
         max_prefill_tokens: usize,
     ) -> Result<Self> {
-        let buf_layout = kv_buffer.layout();
-        let layout = KvLayout::new(
-            buf_layout.num_layers,
-            buf_layout.num_kv_heads,
-            buf_layout.head_dim,
-            buf_layout.page_size,
-        )
-        .expect("kv layout geometry");
+        let layout = *kv_buffer.layout();
         let max_bucket = *BATCH_BUCKETS.last().unwrap();
         let bufs = BatchDecodeBuffers::new(
             model.device_ctx(),
@@ -3621,7 +3614,7 @@ impl LocalQwen3Lane {
             model.local_intermediate_size(),
             model.config().logits_rows,
             max_bucket,
-            buf_layout.page_size,
+            layout.page_size,
             padding_block_id,
             model.local_num_attention_heads(),
             model.config().max_position_embeddings,
@@ -3634,7 +3627,7 @@ impl LocalQwen3Lane {
             max_bucket,
         )?;
         let unified_plan =
-            model.unified_attention_plan(max_prefill_tokens, max_bucket, buf_layout.page_size)?;
+            model.unified_attention_plan(max_prefill_tokens, max_bucket, layout.page_size)?;
         Ok(Self {
             model,
             kv_buffer,

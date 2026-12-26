@@ -8,11 +8,12 @@ use cudarc::nccl::safe::Comm;
 use cudarc::nccl::safe::ReduceOp;
 use half::bf16;
 use log::debug;
+use pegainfer_core::kv_buffer::KvBuffer;
+use pegainfer_core::kv_pool::KvLayout;
 use pegainfer_core::tensor::DeviceContext;
 use pegainfer_core::tensor::DeviceMatrix;
 use pegainfer_core::tensor::DeviceVec;
 use pegainfer_core::tensor::HiddenStates;
-use pegainfer_kv_cache::KvBuffer;
 
 use super::config::Config;
 use super::config::TensorParallelConfig;
@@ -836,28 +837,13 @@ impl Qwen3Model {
     }
 
     fn kv_bytes_per_block(geometry: &KvBudget) -> Result<usize> {
-        // Checked BEFORE constructing the layout: `KvLayout::new` derives its
-        // strides with plain products, and this full product dominates every
-        // partial one, so clearing it clears them all.
-        let bytes = crate::sizing::product(&[
-            geometry.num_layers,
-            2,
-            geometry.num_kv_heads,
-            geometry.head_dim,
-            geometry.block_size,
-            std::mem::size_of::<half::bf16>(),
-        ])?;
-        let layout = pegainfer_kv_cache::KvLayout::new(
+        let layout = KvLayout::new(
             geometry.num_layers,
             geometry.num_kv_heads,
             geometry.head_dim,
             geometry.block_size,
-        );
-        debug_assert_eq!(
-            bytes,
-            layout.page_stride * std::mem::size_of::<half::bf16>()
-        );
-        Ok(bytes)
+        )?;
+        crate::sizing::product(&[layout.page_stride, std::mem::size_of::<half::bf16>()])
     }
 
     /// Smallest pool the scheduler can make progress with.

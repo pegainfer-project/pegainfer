@@ -2,7 +2,7 @@
 //! onto pegaflow's per-layer strided arena registration.
 
 use cudarc::driver::CudaStream;
-use pegainfer_kv_cache::KvBuffer;
+use pegainfer_core::kv_buffer::KvBuffer;
 
 /// bf16 KV cache: every layout stride is counted in elements, bytes are ×2.
 const ELEM_SIZE: usize = std::mem::size_of::<half::bf16>();

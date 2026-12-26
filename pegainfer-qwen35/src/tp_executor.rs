@@ -21,10 +21,10 @@ use std::thread::{self};
 use anyhow::Result;
 use pegainfer_core::cuda_graph::PrecapturePhase;
 use pegainfer_core::cuda_graph::precapture_sweep;
+use pegainfer_core::kv_buffer::KvView;
 use pegainfer_core::tensor::CublasThreadGuard;
 use pegainfer_frontend::engine::PrefixCacheCounters;
 use pegainfer_frontend::sampler::SamplingParams;
-use pegainfer_kv_cache::KvView;
 use pegainfer_kv_store::RequestKv;
 
 use crate::batch_decode::DecodeGraphUse;

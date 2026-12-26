@@ -111,7 +111,7 @@ HTTP Request → vLLM frontend → EngineHandle → per-model scheduler/executor
 - **`pegainfer-core::ops`** — shared GPU operator wrappers used by model crates.
 - **`pegainfer-kernels`** — tensor/FFI/kernel build owner for CUDA, cuBLAS, FlashInfer, and Triton AOT. Model-specific kernels live in feature-gated submodules (`kimi_k2`, `glm52`).
 - **CUDA Graph** — decode path captured inside model executors with pre-allocated buffers to preserve pointer stability.
-- **KV state** — model schedulers own request state; the shared block pool and lifetime admission live in `pegainfer-kv-store`, the single-geometry device buffer in `pegainfer-kv-cache`; host/SSD/RDMA offload bridge in `pegainfer-kv-offload`.
+- **KV state** — model schedulers own request state; the shared block pool and lifetime admission live in `pegainfer-kv-store`, the device buffers in `pegainfer-core` (`kv_buffer`, `kv_pool`); host/SSD/RDMA offload bridge in `pegainfer-kv-offload`.
 
 **Build system**: the virtual workspace root has no package build script. `pegainfer-kernels/build.rs` owns CUDA/Triton compilation:
 1. Compiles `pegainfer-kernels/csrc/*.cu` with nvcc (auto-detects GPU SM targets)

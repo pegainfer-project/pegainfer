@@ -20,7 +20,6 @@ pegainfer-core = { workspace = true }
 pegainfer-cupti = { workspace = true, optional = true }
 pegainfer-frontend = { workspace = true }
 pegainfer-kernels = { workspace = true }
-pegainfer-kv-cache = { workspace = true }
 pegainfer-kv-offload = { workspace = true }
 pegainfer-kv-store = { workspace = true }
 pegainfer-sample = { workspace = true }
