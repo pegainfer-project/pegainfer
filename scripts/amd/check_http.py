@@ -153,7 +153,6 @@ def main():
             for label, changes in [("sampling", {"temperature": 0.7}),
                                    ("logprobs", {"logprobs": 1}),
                                    ("prompt_logprobs", {"prompt_logprobs": 0}),
-                                   ("echo", {"echo": True}),
                                    ("kv_transfer", {"vllm_xargs": {"kv_transfer_params": {"do_remote_prefill": True}}}),
                                    ("context_overflow", {"prompt": [100] * args.context, "max_tokens": 1})]:
                 status, body = request("/v1/completions", payload(**changes))
@@ -161,7 +160,8 @@ def main():
                 assert json.loads(body)["error"]["message"], body
                 record("reject_" + label, status=status, response=json.loads(body))
             for label, changes in [("top_k_one", {"temperature": 1, "top_k": 1}),
-                                   ("temperature_below_epsilon", {"temperature": 0.000009}),]:
+                                   ("temperature_below_epsilon", {"temperature": 0.000009}),
+                                   ("echo", {"echo": True}),]:
                 response, _ = complete(**changes)
                 assert response["usage"]["completion_tokens"] == 24
                 record("accept_" + label, response=response)

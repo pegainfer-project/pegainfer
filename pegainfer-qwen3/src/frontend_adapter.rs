@@ -41,6 +41,7 @@ use pegainfer_frontend::engine::LoraControlReceiver;
 use pegainfer_frontend::engine::PromptEcho;
 use pegainfer_frontend::engine::QueuedRequest;
 use pegainfer_frontend::engine::RejectReason;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
 use pegainfer_frontend::engine::SchedulerMetrics;
@@ -208,15 +209,19 @@ where
         (None, None)
     };
     let scheduler = Qwen3Scheduler::new(executor, seed, max_prefill_tokens, kv_total, lora_rx);
-    Engine {
-        schedulers: vec![spawn_scheduler("qwen3-scheduler", scheduler)],
-        info: EngineInfo {
+    Engine::new(
+        vec![spawn_scheduler("qwen3-scheduler", scheduler)],
+        EngineInfo {
             kv_capacity: Some(kv_capacity),
             servable_len: Some(servable),
+            features: RequestFeatures {
+                kv_transfer: false,
+                ..RequestFeatures::ALL
+            },
             max_num_seqs: None,
         },
         lora,
-    }
+    )
 }
 
 // ── The Scheduler implementation ────────────────────────────────────────

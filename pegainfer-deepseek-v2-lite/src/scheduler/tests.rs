@@ -212,28 +212,9 @@ fn admission_rejects_unsupported_shapes() {
         assert!(reason.to_string().contains(needle), "{reason}");
     };
 
-    let mut sampling = pending("sampling", 1, 1);
-    sampling.request.params.temperature = 0.8;
-    unsupported(&sampling, "greedily");
-
-    let mut logprobs = pending("logprobs", 1, 1);
-    logprobs.request.logprobs = Some(1);
-    unsupported(&logprobs, "logprobs");
-
     let mut lora = pending("lora", 1, 1);
     lora.request.lora_adapter = Some("adapter-a".to_string());
     unsupported(&lora, "LoRA");
-
-    let mut transfer = pending("transfer", 1, 1);
-    transfer.request.kv_transfer_params = Some(serde_json::json!({"do_remote_decode": true}));
-    unsupported(&transfer, "kv_transfer");
-
-    let mut null_transfer = pending("null-transfer", 1, 1);
-    null_transfer.request.kv_transfer_params = Some(serde_json::Value::Null);
-    assert_eq!(
-        admission_decision(&null_transfer, context),
-        AdmissionDecision::Admit
-    );
 
     unsupported(&pending("empty", 0, 1), "empty prompt");
 
@@ -283,7 +264,7 @@ fn terminal_requests_do_not_wait_for_active_capacity() {
     let mut queue = VecDeque::new();
     queue.push_back(pending("zero", 2, 0));
     let mut invalid = pending("invalid", 2, 1);
-    invalid.request.logprobs = Some(1);
+    invalid.request.lora_adapter = Some("adapter-a".to_string());
     queue.push_back(invalid);
     queue.push_back(pending("valid", 2, 1));
 
@@ -302,7 +283,7 @@ fn terminal_requests_do_not_wait_for_active_capacity() {
 fn invalid_request_does_not_block_later_admission_when_cap_has_room() {
     let mut queue = VecDeque::new();
     let mut invalid = pending("invalid", 2, 1);
-    invalid.request.logprobs = Some(1);
+    invalid.request.lora_adapter = Some("adapter-a".to_string());
     queue.push_back(invalid);
     queue.push_back(pending("valid", 2, 1));
 

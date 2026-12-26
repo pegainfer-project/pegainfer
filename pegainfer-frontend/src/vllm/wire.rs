@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use anyhow::Context;
 use anyhow::Result;
 use anyhow::bail;
@@ -12,6 +14,7 @@ use vllm_engine_core_client::protocol::sampling::EngineCoreSamplingParams;
 use crate::engine::EosPolicy;
 use crate::engine::FinishReason;
 use crate::engine::PromptEcho;
+use crate::engine::RequestFeatures;
 use crate::engine::StopPolicy;
 use crate::engine::TokenLogprob;
 use crate::sampler::SamplingParams;
@@ -201,6 +204,74 @@ pub(crate) fn unsupported_request_params(params: &EngineCoreSamplingParams) -> O
     None
 }
 
+/// Model EOS token IDs reported by `vllm-text`'s `sampling_hints()`.
+///
+/// The bridge uses this to distinguish client-supplied `stop_token_ids` from
+/// secondary model EOS IDs that `vllm-server` merges into `stop_token_ids`
+/// whenever `ignore_eos` is false.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ModelEosInfo {
+    pub(crate) primary: Option<u32>,
+    pub(crate) extra: BTreeSet<u32>,
+}
+
+/// Reject request features that the serving model line does not honour.
+///
+/// Complements [`unsupported_request_params`] (which refuses wire parameters
+/// no line represents): this enforces per-line [`RequestFeatures`] in one
+/// place so unsupported requests fail with an actionable 400 naming the
+/// feature instead of being silently served under different rules.
+///
+/// When `model_eos` is `None` (checkpoint metadata could not be probed), the
+/// `stop_token_ids` check is skipped rather than risking false rejections on
+/// multi-EOS models.
+pub(crate) fn unsupported_engine_features(
+    params: &EngineCoreSamplingParams,
+    sampling: &SamplingParams,
+    features: RequestFeatures,
+    model_eos: Option<&ModelEosInfo>,
+) -> Option<String> {
+    if !features.request_stop_ids
+        && model_eos.is_some_and(|eos| has_explicit_stop_token_ids(params, eos))
+    {
+        return Some("this engine does not support stop_token_ids".into());
+    }
+    let kv_transfer_params = params
+        .extra_args
+        .as_ref()
+        .and_then(|args| args.get("kv_transfer_params"));
+    features
+        .refusal(
+            sampling,
+            kv_transfer_params,
+            requested_logprobs(params),
+            requested_prompt_logprobs(params),
+        )
+        .map(|reason| reason.to_string())
+}
+
+fn has_explicit_stop_token_ids(params: &EngineCoreSamplingParams, eos: &ModelEosInfo) -> bool {
+    if eos.primary.is_some() && params.eos_token_id.is_none() {
+        // vllm-server drops primary_eos_token_id only when ignore_eos is true,
+        // and in that mode it does not merge extra_eos_token_ids into
+        // stop_token_ids, so any entry is client-supplied.
+        !params.stop_token_ids.is_empty()
+    } else {
+        // vllm-server merges either all of extra_eos_token_ids (ignore_eos is
+        // false) or none of them (ignore_eos is true, which a checkpoint with
+        // no primary EOS does not otherwise show). Any other set of IDs came
+        // from the client. A client that lists the whole secondary set itself
+        // looks the same as the merge and stops on the same IDs.
+        !params.stop_token_ids.is_empty()
+            && params
+                .stop_token_ids
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                != eos.extra
+    }
+}
+
 pub(crate) fn requested_logprobs(params: &EngineCoreSamplingParams) -> Option<usize> {
     params.logprobs.map(|count| count as usize)
 }
@@ -377,6 +448,178 @@ mod tests {
             serde_json::Value::Null,
         )]));
         assert_eq!(unsupported_request_params(&params), None);
+    }
+
+    #[test]
+    fn unsupported_engine_features_enforces_each_declared_capability() {
+        let none = RequestFeatures::default();
+        let all = RequestFeatures::ALL;
+        let model_eos = ModelEosInfo {
+            primary: Some(154_820),
+            extra: BTreeSet::from([154_827, 154_829]),
+        };
+        let no_primary_eos = ModelEosInfo {
+            primary: None,
+            extra: BTreeSet::from([154_827, 154_829]),
+        };
+
+        // Plain greedy request on a multi-EOS model: vllm-server lowers
+        // secondary EOS IDs into stop_token_ids, which must not be refused.
+        let mut plain = EngineCoreSamplingParams::for_test();
+        plain.temperature = 0.0;
+        plain.eos_token_id = Some(154_820);
+        plain.stop_token_ids = vec![154_827, 154_829];
+        let plain_sampling = convert_sampling(&plain);
+        assert_eq!(
+            unsupported_engine_features(&plain, &plain_sampling, none, Some(&model_eos)),
+            None
+        );
+
+        // A checkpoint with no resolvable primary EOS sends eos_token_id=None
+        // while still merging secondary EOS IDs into stop_token_ids; ordinary
+        // requests must pass while explicit client IDs are refused.
+        let mut no_primary_plain = plain.clone();
+        no_primary_plain.eos_token_id = None;
+        let no_primary_sampling = convert_sampling(&no_primary_plain);
+        assert_eq!(
+            unsupported_engine_features(
+                &no_primary_plain,
+                &no_primary_sampling,
+                none,
+                Some(&no_primary_eos),
+            ),
+            None
+        );
+        // A lone secondary EOS ID can only come from an ignore_eos=true
+        // request, where nothing is merged.
+        for explicit in [vec![154_827, 154_829, 42], vec![154_827]] {
+            let mut no_primary_explicit = no_primary_plain.clone();
+            no_primary_explicit.stop_token_ids = explicit;
+            assert!(
+                unsupported_engine_features(
+                    &no_primary_explicit,
+                    &no_primary_sampling,
+                    none,
+                    Some(&no_primary_eos),
+                )
+                .is_some_and(|msg| msg.contains("stop_token_ids"))
+            );
+        }
+
+        // Explicit client stop_token_ids alongside model secondary EOS.
+        let mut with_stop = plain;
+        with_stop.stop_token_ids = vec![42, 154_827, 154_829];
+        let refusal =
+            unsupported_engine_features(&with_stop, &plain_sampling, none, Some(&model_eos))
+                .expect("must refuse explicit stop_token_ids");
+        assert!(refusal.contains("stop_token_ids"), "{refusal}");
+        assert_eq!(
+            unsupported_engine_features(&with_stop, &plain_sampling, all, Some(&model_eos)),
+            None
+        );
+        // When checkpoint EOS metadata is unavailable, skip stop_token_ids
+        // refusal rather than risking false rejections on multi-EOS models.
+        assert_eq!(
+            unsupported_engine_features(&with_stop, &plain_sampling, none, None),
+            None
+        );
+
+        // With ignore_eos=true on a model with a primary EOS, eos_token_id is
+        // None and secondary EOS IDs are not auto-injected, so even a
+        // secondary EOS ID in stop_token_ids is explicit.
+        let mut ignore_eos_with_stop = EngineCoreSamplingParams::for_test();
+        ignore_eos_with_stop.temperature = 0.0;
+        ignore_eos_with_stop.eos_token_id = None;
+        ignore_eos_with_stop.stop_token_ids = vec![154_827];
+        let ignore_sampling = convert_sampling(&ignore_eos_with_stop);
+        assert!(
+            unsupported_engine_features(
+                &ignore_eos_with_stop,
+                &ignore_sampling,
+                none,
+                Some(&model_eos),
+            )
+            .is_some_and(|msg| msg.contains("stop_token_ids"))
+        );
+
+        // Non-greedy sampling vs top_k=1 greedy boundary.
+        let mut sampled = EngineCoreSamplingParams::for_test();
+        sampled.temperature = 0.7;
+        let sampled_params = convert_sampling(&sampled);
+        let refusal =
+            unsupported_engine_features(&sampled, &sampled_params, none, Some(&model_eos))
+                .expect("must refuse non-greedy sampling");
+        assert!(refusal.contains("sampling"), "{refusal}");
+        assert_eq!(
+            unsupported_engine_features(&sampled, &sampled_params, all, Some(&model_eos)),
+            None
+        );
+
+        sampled.top_k = 1;
+        let top_k_one = convert_sampling(&sampled);
+        assert_eq!(
+            unsupported_engine_features(&sampled, &top_k_one, none, Some(&model_eos)),
+            None
+        );
+
+        // kv_transfer_params: null is ignored; empty object or payload is refused.
+        let mut kv_null = EngineCoreSamplingParams::for_test();
+        kv_null.temperature = 0.0;
+        kv_null.extra_args = Some(HashMap::from([(
+            "kv_transfer_params".to_string(),
+            serde_json::Value::Null,
+        )]));
+        let kv_sampling = convert_sampling(&kv_null);
+        assert_eq!(
+            unsupported_engine_features(&kv_null, &kv_sampling, none, Some(&model_eos)),
+            None
+        );
+
+        for payload in [
+            serde_json::json!({}),
+            serde_json::json!({"do_remote_prefill": true}),
+        ] {
+            let mut kv_req = EngineCoreSamplingParams::for_test();
+            kv_req.temperature = 0.0;
+            kv_req.extra_args = Some(HashMap::from([("kv_transfer_params".to_string(), payload)]));
+            let refusal =
+                unsupported_engine_features(&kv_req, &kv_sampling, none, Some(&model_eos))
+                    .expect("must refuse kv_transfer_params");
+            assert!(refusal.contains("kv_transfer_params"), "{refusal}");
+            assert_eq!(
+                unsupported_engine_features(&kv_req, &kv_sampling, all, Some(&model_eos)),
+                None
+            );
+        }
+
+        // logprobs and prompt_logprobs are gated independently (including k=0).
+        let mut lp = EngineCoreSamplingParams::for_test();
+        lp.temperature = 0.0;
+        lp.logprobs = Some(0);
+        let lp_only = RequestFeatures {
+            logprobs: true,
+            ..RequestFeatures::default()
+        };
+        assert!(
+            unsupported_engine_features(&lp, &kv_sampling, none, Some(&model_eos))
+                .is_some_and(|msg| msg.contains("logprobs"))
+        );
+        assert_eq!(
+            unsupported_engine_features(&lp, &kv_sampling, lp_only, Some(&model_eos)),
+            None
+        );
+
+        let mut plp = EngineCoreSamplingParams::for_test();
+        plp.temperature = 0.0;
+        plp.prompt_logprobs = Some(0);
+        assert!(
+            unsupported_engine_features(&plp, &kv_sampling, lp_only, Some(&model_eos))
+                .is_some_and(|msg| msg.contains("prompt_logprobs"))
+        );
+        assert_eq!(
+            unsupported_engine_features(&plp, &kv_sampling, all, Some(&model_eos)),
+            None
+        );
     }
 
     #[test]

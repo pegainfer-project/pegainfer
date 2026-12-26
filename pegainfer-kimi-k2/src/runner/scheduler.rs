@@ -16,7 +16,6 @@ use lifecycle::validate_kv_capacity;
 use pegainfer_frontend::engine::FinishReason;
 use pegainfer_frontend::engine::PrefixCacheCounters;
 use pegainfer_frontend::engine::QueuedRequest;
-use pegainfer_frontend::engine::RejectReason;
 use pegainfer_frontend::engine::Request;
 use pegainfer_frontend::engine::RequestId;
 use pegainfer_frontend::engine::RequestLedger;
@@ -29,7 +28,6 @@ use pegainfer_kv_cache::RequestKv;
 use crate::runner::affinity::KimiRankThreadPlacementPlan;
 use crate::runner::affinity::pin_scheduler_thread;
 use crate::runner::executor::ForwardExecutor;
-use crate::runner::executor::tp8_row_refusal;
 use crate::runner::worker::KimiKvStepPages;
 use crate::runner::worker::KimiRowOptions;
 
@@ -164,18 +162,6 @@ impl KimiK2Scheduler {
                     continue;
                 }
                 None => {}
-            }
-
-            // This scheduler drives the TP8 path. Refusing here keeps one
-            // request the executor cannot serve from failing its whole batch.
-            if let Some(message) = tp8_row_refusal(&row_options(&queued.request)) {
-                ledger.reject(
-                    id,
-                    RejectReason::Unsupported {
-                        feature: message.to_string(),
-                    },
-                );
-                continue;
             }
 
             if let Err(reason) = validate_kv_capacity(

@@ -18,6 +18,7 @@ use pegainfer_frontend::engine::FinishReason;
 use pegainfer_frontend::engine::LiveScheduler;
 use pegainfer_frontend::engine::PrefixCacheCounters;
 use pegainfer_frontend::engine::QueuedRequest;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::RequestId;
 use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
@@ -1510,15 +1511,16 @@ async fn serve_schedulers_as(
     let model_dir = model_dir_with_minimal_metadata()?;
     let port = reserve_loopback_port()?;
     let engine_count = schedulers.len();
-    let engine = Engine {
+    let engine = Engine::new(
         schedulers,
-        info: EngineInfo {
+        EngineInfo {
             kv_capacity: None,
             servable_len: None,
+            features: RequestFeatures::ALL,
             max_num_seqs: None,
         },
-        lora: None,
-    };
+        None,
+    );
     let model_path = model_dir.path().to_path_buf();
     let model_name = model_name.to_string();
     let (done_tx, done) = oneshot::channel();
@@ -2015,6 +2017,8 @@ async fn simulated_frontend_metadata_contract_is_executable() -> Result<()> {
     Ok(())
 }
 
+#[path = "frontend_e2e/features.rs"]
+mod features;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn repeated_multi_engine_graceful_shutdown_succeeds_cleanly() -> Result<()> {
     const SHUTDOWN_MODEL_NAME: &str = "pegainfer-sim-e2e-shutdown";

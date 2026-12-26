@@ -170,6 +170,9 @@ mod tests {
     use super::super::step::RequestId;
     use super::super::step::Terminal;
     use super::super::stop::StopPolicy;
+    use super::super::wiring::Engine;
+    use super::super::wiring::EngineInfo;
+    use super::super::wiring::RequestFeatures;
     use super::*;
     use crate::engine::FinishReason;
 
@@ -270,6 +273,65 @@ mod tests {
 
         // Dropping the handle disconnects the submission channel; a drained
         // scheduler exits.
+        drop(handle);
+        partition.join.join().expect("driver thread exits cleanly");
+    }
+
+    #[test]
+    fn engine_handle_refuses_undeclared_features_per_request() {
+        let mut engine = Engine::new(
+            vec![spawn_scheduler("test-features", EchoScheduler::default())],
+            EngineInfo {
+                kv_capacity: None,
+                servable_len: None,
+                features: RequestFeatures::default(),
+                max_num_seqs: None,
+            },
+            None,
+        );
+        let partition = engine.schedulers.remove(0);
+        let mut handle = partition.handle;
+        let mut steps = handle.take_steps().expect("step stream");
+
+        let mut sampled = request(1);
+        sampled.params.temperature = 0.8;
+        let mut transfer = request(1);
+        transfer.kv_transfer_params = Some(serde_json::json!({}));
+        let mut logprobs = request(1);
+        logprobs.logprobs = Some(0);
+        let mut prompt_logprobs = request(1);
+        prompt_logprobs.prompt_logprobs = Some(0);
+        let mut null_transfer = request(1);
+        null_transfer.kv_transfer_params = Some(serde_json::Value::Null);
+
+        let expected = [
+            (sampled, Some("sampling")),
+            (request(1), None),
+            (transfer, Some("kv_transfer_params")),
+            (logprobs, Some("logprobs")),
+            (prompt_logprobs, Some("prompt_logprobs")),
+            (null_transfer, None),
+        ]
+        .map(|(request, refusal)| (handle.submit(request).id(), refusal));
+
+        let mut terminals = std::collections::HashMap::new();
+        while terminals.len() < expected.len() {
+            let step = steps.blocking_recv().expect("step message");
+            for update in step.updates {
+                if let Some(terminal) = update.terminal {
+                    assert!(terminals.insert(update.id, terminal).is_none());
+                }
+            }
+        }
+        for (id, refusal) in expected {
+            match (&terminals[&id], refusal) {
+                (Terminal::Rejected { reason, .. }, Some(feature)) => {
+                    assert!(reason.to_string().contains(feature), "{reason}");
+                }
+                (Terminal::Finished { .. }, None) => {}
+                (terminal, _) => panic!("{id}: expected {refusal:?}, got {terminal:?}"),
+            }
+        }
         drop(handle);
         partition.join.join().expect("driver thread exits cleanly");
     }

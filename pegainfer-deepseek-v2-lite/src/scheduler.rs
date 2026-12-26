@@ -919,26 +919,8 @@ fn admission_decision(req: &PendingRequest, supported_context: usize) -> Admissi
     let request = &req.request;
     let unsupported =
         |feature: String| AdmissionDecision::Reject(RejectReason::Unsupported { feature });
-    if !request.params.is_greedy() {
-        return unsupported(format!(
-            "sampling (temperature={}, top_k={}, top_p={}): it decodes greedily only",
-            request.params.temperature, request.params.top_k, request.params.top_p
-        ));
-    }
-    if request.logprobs.is_some() || request.prompt_logprobs.is_some() {
-        return unsupported("completion or prompt logprobs".to_string());
-    }
     if request.lora_adapter.is_some() {
         return unsupported("LoRA adapters".to_string());
-    }
-    // Nothing here hands the K/V over; served as a plain generation, a
-    // request that asks for a transfer would lose it without a word.
-    if request
-        .kv_transfer_params
-        .as_ref()
-        .is_some_and(|params| !params.is_null())
-    {
-        return unsupported("kv_transfer".to_string());
     }
     if request.prompt_tokens.is_empty() {
         return unsupported("an empty prompt".to_string());

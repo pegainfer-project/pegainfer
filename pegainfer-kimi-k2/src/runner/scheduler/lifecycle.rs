@@ -27,19 +27,9 @@ pub(super) fn preflight_request(req: &Request) -> Option<PreflightVerdict> {
             feature: "empty prompt".into(),
         }));
     }
-    if req.prompt_logprobs.is_some() {
-        return Some(PreflightVerdict::Reject(RejectReason::Unsupported {
-            feature: "prompt logprobs".into(),
-        }));
-    }
     if let Some(name) = &req.lora_adapter {
         return Some(PreflightVerdict::Reject(RejectReason::UnknownLoraAdapter {
             name: name.clone(),
-        }));
-    }
-    if req.kv_transfer_params.is_some() {
-        return Some(PreflightVerdict::Reject(RejectReason::Unsupported {
-            feature: "kv_transfer_params".into(),
         }));
     }
 

@@ -12,6 +12,7 @@ use super::kv::KvCapacity;
 use super::kv::KvPrefix;
 use super::kv::SubmittedRequest;
 use super::request::GenerateRequest;
+use super::wiring::RequestFeatures;
 use crate::parallel::ParallelConfig;
 
 /// Launch-time options for building an engine: GPU placement, parallel
@@ -55,6 +56,9 @@ pub struct EngineHandle {
     /// KV pool capacity in blocks + block size, or `None` if the engine did not
     /// report it. See [`KvCapacity`].
     kv_capacity: Option<KvCapacity>,
+    /// Request features this engine honours; anything left `false` is refused
+    /// before reaching the scheduler.
+    features: RequestFeatures,
     /// One optional live-load feed per scheduler partition. A normal engine
     /// has one partition; a data-parallel engine exposes one per logical DP
     /// rank. Each handle clone owns cloned receivers and `watch` fans out.
@@ -115,6 +119,7 @@ impl EngineHandle {
             }),
             servable_len: None,
             kv_capacity: None,
+            features: RequestFeatures::default(),
             metrics_watches: vec![None],
         }
     }
@@ -140,6 +145,19 @@ impl EngineHandle {
     /// at once.
     pub(crate) fn kv_capacity(&self) -> Option<KvCapacity> {
         self.kv_capacity
+    }
+
+    /// Declare the request features this engine honours. The frontend bridge and
+    /// [`Self::submit`] refuse the rest before they reach the scheduler.
+    #[must_use]
+    pub fn with_features(mut self, features: RequestFeatures) -> Self {
+        self.features = features;
+        self
+    }
+
+    /// Request features this engine honours.
+    pub(crate) fn features(&self) -> RequestFeatures {
+        self.features
     }
 
     /// Attach one load feed per logical scheduler partition.
@@ -203,6 +221,15 @@ impl EngineHandle {
         req: GenerateRequest,
         kv_prefix: KvPrefix,
     ) -> std::result::Result<(), mpsc::error::SendError<GenerateRequest>> {
+        if let Some(reason) = self.features.refusal(
+            &req.params,
+            req.kv_transfer_params.as_ref(),
+            req.logprobs,
+            req.prompt_logprobs,
+        ) {
+            reject_at_submit(&req, reason.to_string());
+            return Ok(());
+        }
         // A resolved prefix binds the request: its hold pins blocks on
         // the rank it resolved against, so that rank wins the routing.
         // A caller-bound rank that disagrees is a caller bug.
@@ -223,9 +250,14 @@ impl EngineHandle {
                 .map_err(|err| mpsc::error::SendError(err.0.0));
         }
         // An out-of-range rank is a caller error, not an engine
-        // failure: answer the request with the standard
-        // Scheduled → Rejected pair instead of failing the submit.
-        reject_unroutable(&req, partition, self.inner.submit_txs.len());
+        // failure: answer the request instead of failing the submit.
+        reject_at_submit(
+            &req,
+            format!(
+                "data_parallel_rank {partition} is outside 0..{}",
+                self.inner.submit_txs.len()
+            ),
+        );
         Ok(())
     }
 
@@ -262,10 +294,10 @@ pub fn panic_message(payload: &dyn Any) -> &str {
         .unwrap_or("<non-string panic payload>")
 }
 
-/// Answer a request the handle cannot place (a `data_parallel_rank` outside
-/// the engine's partition topology) with the standard Scheduled → Rejected
-/// pair — the same surface a model scheduler's admission rejection produces.
-fn reject_unroutable(req: &GenerateRequest, partition: usize, partitions: usize) {
+/// Answer a request the handle cannot hand to a scheduler with the standard
+/// Scheduled → Rejected pair — the same surface a model scheduler's admission
+/// rejection produces.
+fn reject_at_submit(req: &GenerateRequest, message: String) {
     let queued_at_unix_s = req.queued_at_unix_s.unwrap_or_else(unix_now_s);
     let _ = req.token_tx.send(TokenEvent::Scheduled {
         queued_at_unix_s,
@@ -274,7 +306,7 @@ fn reject_unroutable(req: &GenerateRequest, partition: usize, partitions: usize)
         cached_tokens: 0,
     });
     let _ = req.token_tx.send(TokenEvent::Rejected {
-        message: format!("data_parallel_rank {partition} is outside 0..{partitions}"),
+        message,
         prompt_tokens: req.prompt_tokens.len(),
         completion_tokens: 0,
     });
@@ -411,6 +443,29 @@ mod tests {
             events.try_recv().map(|(_, event)| event),
             Ok(TokenEvent::Rejected { ref message, .. }) if message.contains("outside 0..1")
         ));
+    }
+
+    #[test]
+    fn undeclared_feature_is_rejected_at_submit() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<SubmittedRequest>();
+        let handle = EngineHandle::new(tx);
+
+        let (mut req, mut events) = routed_request(None);
+        req.params.temperature = 0.8;
+        handle.submit(req).expect("a refusal is an answer");
+        assert!(rx.try_recv().is_err(), "the scheduler must not see it");
+        assert!(matches!(
+            events.try_recv().map(|(_, event)| event),
+            Ok(TokenEvent::Scheduled { .. })
+        ));
+        assert!(matches!(
+            events.try_recv().map(|(_, event)| event),
+            Ok(TokenEvent::Rejected { ref message, .. }) if message.contains("sampling")
+        ));
+
+        let (req, _events) = routed_request(None);
+        handle.submit(req).expect("submit");
+        assert!(rx.try_recv().is_ok());
     }
 
     #[test]

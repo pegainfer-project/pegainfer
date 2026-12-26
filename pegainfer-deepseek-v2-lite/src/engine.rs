@@ -6,6 +6,7 @@ use log::info;
 use pegainfer_frontend::engine::Engine;
 use pegainfer_frontend::engine::EngineInfo;
 use pegainfer_frontend::engine::EngineLoadOptions;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::spawn_scheduler;
 
 use crate::runtime::DeepSeekV2LiteEp2Generator;
@@ -24,13 +25,17 @@ pub(crate) fn start_engine(model_path: &Path, options: EngineLoadOptions) -> Res
         "DeepSeek-V2-Lite EP2 engine started cost {:.2}s",
         started.elapsed().as_secs_f64()
     );
-    Ok(Engine {
-        schedulers: vec![scheduler],
-        info: EngineInfo {
+    Ok(Engine::new(
+        vec![scheduler],
+        EngineInfo {
             kv_capacity: None,
             servable_len: Some(servable_len),
+            features: RequestFeatures {
+                request_stop_ids: true,
+                ..RequestFeatures::default()
+            },
             max_num_seqs: None,
         },
-        lora: None,
-    })
+        None,
+    ))
 }

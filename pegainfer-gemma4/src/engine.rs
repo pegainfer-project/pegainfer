@@ -26,6 +26,7 @@ use pegainfer_frontend::engine::PromptEcho;
 use pegainfer_frontend::engine::QueuedRequest;
 use pegainfer_frontend::engine::RejectReason;
 use pegainfer_frontend::engine::Request;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::RequestId;
 use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
@@ -357,15 +358,19 @@ fn start_with_knobs(
     let servable =
         u32::try_from(state.max_context).expect("ceiling domain holds servable inside u32");
     let scheduler = Gemma4Scheduler::new(state);
-    Ok(Engine {
-        schedulers: vec![spawn_scheduler("gemma4-engine", scheduler)],
-        info: EngineInfo {
+    Ok(Engine::new(
+        vec![spawn_scheduler("gemma4-engine", scheduler)],
+        EngineInfo {
             kv_capacity: None,
             servable_len: Some(servable),
+            features: RequestFeatures {
+                kv_transfer: false,
+                ..RequestFeatures::ALL
+            },
             max_num_seqs: None,
         },
-        lora: None,
-    })
+        None,
+    ))
 }
 
 fn load_with_knobs(
@@ -609,9 +614,10 @@ impl Drop for AsyncPrefillLane {
 }
 
 /// The fail-closed request validation every admission path shares; `Err`
-/// carries the typed refusal. Refuse every unsupported capability carried by
-/// the stepped `Request` (LoRA and P/D transfer metadata) rather than
-/// silently ignoring it, and a scored prompt longer than `score_ceiling`.
+/// carries the typed refusal. Refuse unsupported request shapes (LoRA,
+/// empty prompts, zero max_tokens, context overflow) and scored prompts
+/// longer than `score_ceiling` (`EngineInfo.features` already refuses KV
+/// transfer before a request gets here).
 fn validate_request(
     request: &Request,
     max_context: usize,
@@ -647,11 +653,6 @@ fn validate_request(
         return Err(RejectReason::EchoPrefillTokens {
             prompt_tokens,
             limit: score_ceiling,
-        });
-    }
-    if request.kv_transfer_params.is_some() {
-        return Err(RejectReason::Unsupported {
-            feature: "kv_transfer".into(),
         });
     }
     Ok(context_len)

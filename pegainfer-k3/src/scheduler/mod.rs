@@ -33,6 +33,7 @@ use pegainfer_frontend::engine::KvCapacity;
 use pegainfer_frontend::engine::QueuedRequest;
 use pegainfer_frontend::engine::RejectReason;
 use pegainfer_frontend::engine::Request;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::RequestId;
 use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
@@ -161,18 +162,23 @@ where
             )
         })
         .collect();
-    Engine {
+    Engine::new(
         schedulers,
-        info: EngineInfo {
+        EngineInfo {
             kv_capacity: config.kv_capacity,
             // No servable ceiling of K3's own yet: the protocol stack keeps
             // its max-length validation at the model context window.
             servable_len: None,
+            // Every K3 lane picks the argmax.
+            features: RequestFeatures {
+                request_stop_ids: true,
+                ..RequestFeatures::default()
+            },
             max_num_seqs: None,
         },
         // K3 serves no adapters.
-        lora: None,
-    }
+        None,
+    )
 }
 
 // ── The Scheduler implementation ────────────────────────────────────────
@@ -512,17 +518,6 @@ impl<E: StepExecutor> K3Scheduler<E> {
     /// The refusal this request earns before it ever runs, if any. Only
     /// permanent misfits are refused — a full batch is a wait, not a verdict.
     fn admission_refusal(&self, request: &Request) -> Option<RejectReason> {
-        if request.logprobs.is_some() || request.prompt_logprobs.is_some() {
-            return Some(RejectReason::Unsupported {
-                feature: "completion or prompt logprobs".into(),
-            });
-        }
-        // Every K3 lane picks the argmax.
-        if !request.params.is_greedy() {
-            return Some(RejectReason::Unsupported {
-                feature: "sampling (set temperature=0 or top_k=1)".into(),
-            });
-        }
         let prompt_tokens = request.prompt_tokens.len();
         let limit = self.executor.max_context_tokens();
         (prompt_tokens.saturating_add(request.max_tokens) > limit).then_some(

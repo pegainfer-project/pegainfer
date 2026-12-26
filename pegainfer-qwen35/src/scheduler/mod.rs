@@ -47,6 +47,7 @@ use pegainfer_frontend::engine::LiveScheduler;
 use pegainfer_frontend::engine::QueuedRequest;
 use pegainfer_frontend::engine::RejectReason as EngineRejectReason;
 use pegainfer_frontend::engine::Request;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::RequestId as FrontendRequestId;
 use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
@@ -107,6 +108,12 @@ use crate::tp_executor::TpPrefillChunkItem;
 use crate::tp_executor::TpSlotCompaction;
 use crate::tp_executor::TpUnifiedPlan;
 use crate::weights::Qwen35Model;
+
+const QWEN35_FEATURES: RequestFeatures = RequestFeatures {
+    kv_transfer: false,
+    prompt_logprobs: false,
+    ..RequestFeatures::ALL
+};
 
 // ── Internal types ──────────────────────────────────────────────────────
 
@@ -330,22 +337,23 @@ pub(crate) fn start_single_backend(
         let _ = join_handle.join();
         return Err(err);
     }
-    Ok(Engine {
-        schedulers: vec![LiveScheduler {
+    Ok(Engine::new(
+        vec![LiveScheduler {
             handle,
             join: join_handle,
             health,
         }],
-        info: EngineInfo {
+        EngineInfo {
             servable_len: Some(servable),
             kv_capacity: Some(KvCapacity {
                 total_blocks,
                 block_size,
             }),
+            features: QWEN35_FEATURES,
             max_num_seqs: Some(max_num_seqs),
         },
-        lora: None,
-    })
+        None,
+    ))
 }
 
 pub(crate) fn start_tp_with_capacity(
@@ -393,8 +401,8 @@ pub(crate) fn start_tp_with_capacity(
     };
 
     let thread_name = scheduler_thread_name("scheduler-qwen35-tp", dp_rank);
-    Ok(Engine {
-        schedulers: vec![spawn_scheduler(
+    Ok(Engine::new(
+        vec![spawn_scheduler(
             &thread_name,
             Qwen35Scheduler::new(
                 SchedulerBackend::Tp(backend),
@@ -403,13 +411,14 @@ pub(crate) fn start_tp_with_capacity(
                 step_policy,
             ),
         )],
-        info: EngineInfo {
+        EngineInfo {
             servable_len: Some(servable),
             kv_capacity: Some(kv_capacity),
+            features: QWEN35_FEATURES,
             max_num_seqs: Some(max_num_seqs),
         },
-        lora: None,
-    })
+        None,
+    ))
 }
 
 fn servable_len(max_context: usize, max_pages: usize, page_size: usize) -> u32 {
@@ -652,7 +661,6 @@ impl Qwen35Scheduler {
         // Repack before the decode decision: survivors of a burst that now fit one
         // cohort decode together instead of alternating one cohort per step.
         backend.repack_survivors_into_cohort_a(active_cohorts)?;
-        reject_unsupported_prompt_logprobs(pending, ledger);
 
         if prefill_ready {
             // Commit completed prefill updates before starting another prefill or decode.

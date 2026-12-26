@@ -34,7 +34,7 @@ pub struct TokenInput {
 // cancellation during forward and fatal execution errors. Numeric qualification
 // stays with each backend's real model and the independent HF golden oracle.
 pub trait SlotExecutor: Send {
-    /// Backend name that opens the refusal messages.
+    /// Backend name used in refusal messages.
     const BACKEND: &'static str;
 
     fn options(&self) -> ModelOptions;
@@ -70,21 +70,8 @@ impl<M: SlotExecutor> SlotScheduler<M> {
         }
     }
     fn unsupported(&self, r: &Request) -> Option<String> {
-        let backend = M::BACKEND;
-        if !r.params.is_greedy() {
-            return Some(format!(
-                "{backend} first release supports greedy sampling (temperature=0)"
-            ));
-        }
-        if r.logprobs.is_some() || r.prompt_logprobs.is_some() {
-            return Some(format!(
-                "{backend} first release does not support HTTP logprobs/prompt echo scoring"
-            ));
-        }
-        if r.lora_adapter.is_some() || r.kv_transfer_params.is_some() {
-            return Some(format!(
-                "{backend} first release does not support LoRA or KV transfer"
-            ));
+        if r.lora_adapter.is_some() {
+            return Some(format!("LoRA on the {} backend", M::BACKEND));
         }
         if r.prompt_tokens.is_empty() || r.max_tokens == 0 {
             return Some("empty prompt or max_tokens=0".into());
@@ -377,7 +364,7 @@ mod tests {
         let (mut handle, backend) = scheduler_pair();
         let mut steps = handle.take_steps().unwrap();
         let mut invalid = request(1, 1);
-        invalid.params.temperature = 0.5;
+        invalid.lora_adapter = Some("adapter".to_string());
         handle.submit(invalid);
         handle.submit(request(8, 1));
         handle.submit(request(0, 1));

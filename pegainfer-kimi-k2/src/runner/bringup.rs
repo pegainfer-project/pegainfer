@@ -16,6 +16,7 @@ use pegainfer_frontend::engine::EngineInfo;
 use pegainfer_frontend::engine::EngineLoadOptions;
 use pegainfer_frontend::engine::EpBackend;
 use pegainfer_frontend::engine::KvCapacity;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::engine::spawn_scheduler;
 use pegainfer_frontend::parallel::ParallelConfig;
 use pegainfer_kernels::ops::KIMI_K2_EXPERT_INTERMEDIATE;
@@ -398,18 +399,24 @@ fn start_engine_tp8_dp1(
         Some(config.thread_placement),
     )?;
 
-    Ok(Engine {
-        schedulers: vec![spawn_scheduler("kimi-k2-scheduler", scheduler)],
-        info: EngineInfo {
+    Ok(Engine::new(
+        vec![spawn_scheduler("kimi-k2-scheduler", scheduler)],
+        EngineInfo {
             kv_capacity: Some(KvCapacity {
                 total_blocks,
                 block_size: KIMI_KV_PAGE_SIZE,
             }),
             servable_len: Some(KIMI_MAX_REQUEST_TOKENS as u32),
+            // Each rank holds a vocab shard, so this path can neither sample
+            // the global distribution nor compute a global logprob.
+            features: RequestFeatures {
+                request_stop_ids: true,
+                ..RequestFeatures::default()
+            },
             max_num_seqs: None,
         },
-        lora: None,
-    })
+        None,
+    ))
 }
 
 fn start_engine_tp1_dp8(
@@ -449,18 +456,24 @@ fn start_engine_tp1_dp8(
     );
 
     info!("TP1 DP{dp_world} coordinated engine started");
-    Ok(Engine {
-        schedulers: vec![spawn_scheduler("kimi-k2-dp-coord", coordinator)],
-        info: EngineInfo {
+    Ok(Engine::new(
+        vec![spawn_scheduler("kimi-k2-dp-coord", coordinator)],
+        EngineInfo {
             kv_capacity: Some(KvCapacity {
                 total_blocks,
                 block_size: KIMI_KV_PAGE_SIZE,
             }),
             servable_len: Some(KIMI_MAX_REQUEST_TOKENS as u32),
+            features: RequestFeatures {
+                request_stop_ids: true,
+                sampling: true,
+                logprobs: true,
+                ..RequestFeatures::default()
+            },
             max_num_seqs: None,
         },
-        lora: None,
-    })
+        None,
+    ))
 }
 
 fn build_tp8_dp1_executor(
