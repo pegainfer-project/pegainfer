@@ -3773,7 +3773,7 @@ dependencies = [
  "pegainfer-core",
  "pegainfer-frontend",
  "pegainfer-kernels",
- "pegainfer-kv-cache",
+ "pegainfer-kv-store",
  "pegainfer-sample",
  "rand 0.10.1",
  "safetensors",

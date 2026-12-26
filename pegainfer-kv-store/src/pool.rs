@@ -159,6 +159,13 @@ impl BlockPool {
         self.entitled.load(Ordering::Acquire).max(0) as usize
     }
 
+    /// Free blocks not yet promised to an admitted request: what a new
+    /// lifetime, or an opportunistic pin, may still claim.
+    pub fn unpromised_blocks(&self) -> usize {
+        self.available_blocks()
+            .saturating_sub(self.entitled_blocks())
+    }
+
     pub fn total_blocks(&self) -> usize {
         self.block_manager.total_blocks()
     }
@@ -213,6 +220,48 @@ impl BlockPool {
         let cacheable = num_input.saturating_sub(1) / self.block_size;
         let active = self.block_manager.active_prefix_len(&hashes).min(cacheable);
         hashes[..active].iter().map(sequence_hash_bytes).collect()
+    }
+
+    /// Precompute a prompt's cacheable block hashes once so a multi-rank router
+    /// can probe every rank's [`BlockPool`] via [`Self::resident_prefix_tokens`]
+    /// without re-hashing per rank.
+    ///
+    /// Bounded by `(prompt_tokens.len() - 1) / block_size` so the final prompt
+    /// token always remains uncached for prefill logits.
+    pub fn prompt_prefix_hashes(
+        &self,
+        prompt_tokens: &[u32],
+        lora_name: Option<&str>,
+    ) -> PromptPrefixHashes {
+        let cacheable = prompt_tokens.len().saturating_sub(1) / self.block_size;
+        if cacheable == 0 {
+            return PromptPrefixHashes {
+                block_size: self.block_size,
+                hashes: Vec::new(),
+            };
+        }
+        let request = self.new_request(prompt_tokens.to_vec(), 0, lora_name);
+        let mut hashes = request.inner.seq().inner().sequence().all_sequence_hashes();
+        hashes.truncate(cacheable);
+        PromptPrefixHashes {
+            block_size: self.block_size,
+            hashes,
+        }
+    }
+
+    /// Contiguous cached prefix tokens resident in the active or inactive pool
+    /// for precomputed `prefix_hashes`. Nothing is promoted or pinned.
+    pub fn resident_prefix_tokens(&self, prefix_hashes: &PromptPrefixHashes) -> usize {
+        debug_assert_eq!(
+            self.block_size, prefix_hashes.block_size,
+            "PromptPrefixHashes must be probed against a pool with matching block_size"
+        );
+        if prefix_hashes.hashes.is_empty() {
+            return 0;
+        }
+        self.block_manager
+            .resident_prefix_len(&prefix_hashes.hashes)
+            * self.block_size
     }
 
     /// `lora_name` scopes the prefix cache: blocks registered under one
@@ -295,9 +344,7 @@ impl BlockPool {
         let cacheable = num_input.saturating_sub(1) / self.block_size;
         let gpu_guard = {
             let _gate = self.reserve_gate.lock().expect("reserve gate poisoned");
-            let max_inactive = self
-                .available_blocks()
-                .saturating_sub(self.entitled_blocks());
+            let max_inactive = self.unpromised_blocks();
             self.block_manager
                 .match_blocks_with_inactive_budget(&seq_hashes, max_inactive)
         };
@@ -368,6 +415,13 @@ impl BlockPool {
             probe.held.push(self.block_manager.register_block(complete));
         }
     }
+}
+
+/// Precomputed cacheable block hashes for one prompt, reusable across
+/// multiple [`BlockPool::resident_prefix_tokens`] probes.
+pub struct PromptPrefixHashes {
+    block_size: usize,
+    hashes: Vec<SequenceHash>,
 }
 
 /// A prompt's prefix resolved against the GPU cache, ready to drive a CPU-tier
@@ -720,9 +774,7 @@ impl RequestKv {
             // `reserve_gate` and cap inactive promotions to headroom above
             // `entitled_blocks()` while preserving all zero-cost active hits.
             let _gate = pool.reserve_gate.lock().expect("reserve gate poisoned");
-            let max_inactive = pool
-                .available_blocks()
-                .saturating_sub(pool.entitled_blocks());
+            let max_inactive = pool.unpromised_blocks();
             self.inner
                 .with_draw(|seq| {
                     seq.match_and_add_prefix_up_to_with_inactive_budget(
@@ -1101,6 +1153,36 @@ mod tests {
             ha[0],
             "salt (lora) must scope the prefix cache"
         );
+    }
+
+    #[test]
+    fn resident_prefix_tokens_counts_active_and_inactive_without_pinning() {
+        let pool = BlockPool::new(16, 8);
+        // Exact 2-block boundary (32 tokens): final-token rule caps cacheable prefix to 1 block (16).
+        let exact_boundary = vec![9u32; 32];
+        let mut req = pool.new_request(exact_boundary.clone(), 1, None);
+        req.schedule_prefill(32, &pool).expect("schedule");
+        req.apply_prefill(1, &pool).expect("apply");
+
+        let exact_hashes = pool.prompt_prefix_hashes(&exact_boundary, None);
+        assert_eq!(pool.resident_prefix_tokens(&exact_hashes), 16);
+
+        // One token longer (33 tokens) reuses both complete blocks (32 tokens).
+        let mut longer = exact_boundary;
+        longer.push(42);
+        let longer_hashes = pool.prompt_prefix_hashes(&longer, None);
+        assert_eq!(pool.resident_prefix_tokens(&longer_hashes), 32);
+
+        // Dropping the active request moves blocks to the inactive LRU pool;
+        // resident_prefix_tokens still sees them without pinning or promoting.
+        req.release().expect("release");
+        let avail_before = pool.available_blocks();
+        assert_eq!(pool.resident_prefix_tokens(&longer_hashes), 32);
+        assert_eq!(pool.available_blocks(), avail_before);
+
+        // Evicting the inactive pool clears the unpinned blocks.
+        pool.evict_inactive();
+        assert_eq!(pool.resident_prefix_tokens(&longer_hashes), 0);
     }
 
     #[test]

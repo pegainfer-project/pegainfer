@@ -7,11 +7,11 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::ensure;
 use lifecycle::PreflightVerdict;
+use lifecycle::admit_kv;
 use lifecycle::emit_generated_token;
 use lifecycle::fail_or_retire;
 use lifecycle::finish_or_retire;
 use lifecycle::preflight_request;
-use lifecycle::request_lifetime_blocks;
 use lifecycle::validate_kv_capacity;
 use pegainfer_frontend::engine::FinishReason;
 use pegainfer_frontend::engine::PrefixCacheCounters;
@@ -22,8 +22,8 @@ use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
 use pegainfer_frontend::engine::SchedulerMetrics;
 use pegainfer_frontend::engine::StopPolicy;
-use pegainfer_kv_cache::BlockPool;
-use pegainfer_kv_cache::RequestKv;
+use pegainfer_kv_store::BlockPool;
+use pegainfer_kv_store::RequestKv;
 
 use crate::runner::affinity::KimiRankThreadPlacementPlan;
 use crate::runner::affinity::pin_scheduler_thread;
@@ -65,20 +65,6 @@ struct ActiveKimiRequest {
     /// Pool pages backing this request's KV; dropping the request releases
     /// them back to the pool.
     kv: RequestKv,
-}
-
-impl ActiveKimiRequest {
-    /// Blocks this request may still pull from the pool: peak lifetime draw
-    /// (`prompt + max_tokens`, because kvbm provisions the final dangling
-    /// token's block even though its KV is never written) minus a lower bound
-    /// on blocks already drawn.
-    fn future_blocks(&self, block_size: usize) -> usize {
-        let lifetime_tokens = self.prompt_len + self.max_tokens;
-        let current_tokens = self.prompt_len + self.completion_tokens.saturating_sub(1);
-        lifetime_tokens
-            .div_ceil(block_size)
-            .saturating_sub(current_tokens.div_ceil(block_size))
-    }
 }
 
 impl KimiK2Scheduler {
@@ -164,12 +150,7 @@ impl KimiK2Scheduler {
                 None => {}
             }
 
-            if let Err(reason) = validate_kv_capacity(
-                &queued.request,
-                self.pool.block_size(),
-                self.pool.max_request_blocks(),
-                None,
-            ) {
+            if let Err(reason) = validate_kv_capacity(&queued.request, &self.pool, None) {
                 ledger.reject(id, reason);
                 continue;
             }
@@ -179,22 +160,11 @@ impl KimiK2Scheduler {
         self.pending = sanitized;
     }
 
-    fn active_future_blocks(&self, block_size: usize) -> usize {
-        self.active
-            .iter()
-            .map(|req| req.future_blocks(block_size))
-            .sum()
-    }
-
     /// Admit at most one prefill or one decode-admission group per step. The
     /// bound keeps a burst of arrivals from starving active decode and keeps
     /// each step well under the driver's 30 s watchdog.
     fn admit_pending(&mut self, ledger: &mut RequestLedger) -> Result<()> {
-        let block_size = self.pool.block_size();
-        let mut budget = self
-            .pool
-            .available_blocks()
-            .saturating_sub(self.active_future_blocks(block_size));
+        let mut budget = self.pool.unpromised_blocks();
         let mut free_slots = KIMI_RUNNER_MAX_BATCH.saturating_sub(self.active.len());
         if free_slots == 0 {
             return Ok(());
@@ -213,7 +183,9 @@ impl KimiK2Scheduler {
                 if front.request.prompt_tokens.len() != 1 {
                     break;
                 }
-                let blocks = request_lifetime_blocks(&front.request, block_size);
+                let blocks = self
+                    .pool
+                    .lifetime_blocks(front.request.prompt_tokens.len(), front.request.max_tokens);
                 if blocks > budget {
                     break;
                 }
@@ -231,7 +203,9 @@ impl KimiK2Scheduler {
             return Ok(());
         }
 
-        let blocks = request_lifetime_blocks(&head.request, block_size);
+        let blocks = self
+            .pool
+            .lifetime_blocks(head.request.prompt_tokens.len(), head.request.max_tokens);
         if blocks > budget {
             return Ok(());
         }
@@ -257,20 +231,22 @@ impl KimiK2Scheduler {
             ledger.admit(id);
             ledger.set_cached_tokens(id, 0);
             self.prefix_cache.queries += 1;
-            let mut kv = self
-                .pool
-                .new_request(req.prompt_tokens.clone(), req.max_tokens, None);
-            if let Err(err) = kv.schedule_prefill(1, &self.pool) {
-                fail_or_retire(
+            let scheduled = admit_kv(&req, &self.pool)
+                .map_err(anyhow::Error::from)
+                .and_then(|mut kv| {
+                    kv.schedule_prefill(1, &self.pool)?;
+                    Ok(kv)
+                });
+            match scheduled {
+                Ok(kv) => prepared.push((id, req, kv)),
+                Err(err) => fail_or_retire(
                     id,
                     format!(
                         "Kimi-K2 admission KV block accounting violated full-lifetime reservation: {err}"
                     ),
                     ledger,
-                );
-                continue;
+                ),
             }
-            prepared.push((id, req, kv));
         }
         if prepared.is_empty() {
             return Ok(());
@@ -369,15 +345,18 @@ impl KimiK2Scheduler {
         ledger.admit(id);
 
         let prompt_len = req.prompt_tokens.len();
-        let mut kv = self
-            .pool
-            .new_request(req.prompt_tokens.clone(), req.max_tokens, None);
-        let cached_tokens = match kv.match_and_add_prefix(&self.pool) {
-            Ok(cached) => cached,
+        let matched = admit_kv(&req, &self.pool)
+            .map_err(anyhow::Error::from)
+            .and_then(|mut kv| {
+                let cached = kv.match_and_add_prefix(&self.pool)?;
+                Ok((kv, cached))
+            });
+        let (mut kv, cached_tokens) = match matched {
+            Ok(matched) => matched,
             Err(err) => {
                 fail_or_retire(
                     id,
-                    format!("Kimi-K2 prefix cache matching failed: {err:#}"),
+                    format!("Kimi-K2 prefill admission failed: {err:#}"),
                     ledger,
                 );
                 return Ok(());
@@ -983,7 +962,7 @@ mod tests {
             .with_gate(Arc::clone(&gate))
             .with_prefill_next(7)
             .with_decode_next(8);
-        let scheduler = test_scheduler(executor, BlockPool::new(16, 64).expect("pool"), vec![]);
+        let scheduler = test_scheduler(executor, BlockPool::new(16, 64), vec![]);
         let mut harness = Harness::spawn(scheduler);
 
         let (_a_control, a) = harness.submit(request(vec![1, 2, 3], 3, StopPolicy::default()));
@@ -1037,7 +1016,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let gate = Arc::new(DecodeGate::default());
         let executor = TestExecutor::new(Arc::clone(&calls)).with_gate(Arc::clone(&gate));
-        let pool = BlockPool::new(16, 64).expect("pool");
+        let pool = BlockPool::new(16, 64);
         let baseline = (pool.total_blocks() - pool.available_blocks()) as u64;
         let scheduler = test_scheduler(executor, pool, vec![]);
         let harness = Harness::spawn(scheduler);
@@ -1080,7 +1059,7 @@ mod tests {
         let executor = TestExecutor::new(Arc::clone(&calls))
             .with_prefill_next(1)
             .with_decode_next(99);
-        let scheduler = test_scheduler(executor, BlockPool::new(16, 64).expect("pool"), vec![99]);
+        let scheduler = test_scheduler(executor, BlockPool::new(16, 64), vec![99]);
         let mut harness = Harness::spawn(scheduler);
 
         let (_eos_control, eos) = harness.submit(request(vec![1, 2, 3], 4, StopPolicy::default()));
@@ -1116,7 +1095,7 @@ mod tests {
     fn invalid_min_p_is_rejected_before_forward() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let executor = TestExecutor::new(Arc::clone(&calls));
-        let scheduler = test_scheduler(executor, BlockPool::new(16, 64).expect("pool"), vec![]);
+        let scheduler = test_scheduler(executor, BlockPool::new(16, 64), vec![]);
         let mut harness = Harness::spawn(scheduler);
 
         for (min_p, label) in [(1.0, "one"), (-0.1, "negative")] {
@@ -1151,7 +1130,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let executor = TestExecutor::new(Arc::clone(&calls));
         executor.fail_next_decode();
-        let scheduler = test_scheduler(executor, BlockPool::new(16, 64).expect("pool"), vec![]);
+        let scheduler = test_scheduler(executor, BlockPool::new(16, 64), vec![]);
         let mut harness = Harness::spawn(scheduler);
 
         let (_control, pending) = harness.submit(request(vec![1, 2, 3], 10, StopPolicy::default()));
@@ -1171,7 +1150,7 @@ mod tests {
     fn prefix_cache_hits_report_cached_tokens_and_metrics() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let executor = TestExecutor::new(Arc::clone(&calls));
-        let scheduler = test_scheduler(executor, BlockPool::new(16, 64).expect("pool"), vec![]);
+        let scheduler = test_scheduler(executor, BlockPool::new(16, 64), vec![]);
         let mut harness = Harness::spawn(scheduler);
 
         let prompt_a: Vec<u32> = (100..133).collect();
@@ -1212,7 +1191,7 @@ mod tests {
     fn metrics_report_pool_and_queue_occupancy() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let executor = TestExecutor::new(Arc::clone(&calls));
-        let pool = BlockPool::new(16, 32).expect("pool");
+        let pool = BlockPool::new(16, 32);
         let baseline = (pool.total_blocks() - pool.available_blocks()) as u64;
         let mut scheduler = test_scheduler(executor, pool, vec![]);
 
@@ -1255,7 +1234,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         // 4 pages total: 1 padding block leaves 3 usable blocks (48 lifetime tokens).
         let executor = TestExecutor::new(Arc::clone(&calls));
-        let scheduler = test_scheduler(executor, BlockPool::new(16, 4).expect("tiny pool"), vec![]);
+        let scheduler = test_scheduler(executor, BlockPool::new(16, 4), vec![]);
         let mut harness = Harness::spawn(scheduler);
 
         // Per-request context ceiling: prompt (2) + max_tokens (8192) - 1 = 8193 > 8192.
@@ -1274,15 +1253,15 @@ mod tests {
             }
         ));
 
-        // Page boundary: 48-token prompt + 1 output = 49 lifetime tokens = ceil(49/16) = 4 > 3 blocks.
-        let (_c2, over_pool) = harness.submit(request((0..48).collect(), 1, StopPolicy::default()));
+        // Page boundary: 47-token prompt + 2 outputs = 49 lifetime tokens = ceil(49/16) = 4 > 3 blocks.
+        let (_c2, over_pool) = harness.submit(request((0..47).collect(), 2, StopPolicy::default()));
         let over_pool = harness.collect(over_pool);
         assert!(over_pool.tokens.is_empty());
         assert!(matches!(
             over_pool.terminal,
             Terminal::Rejected {
                 reason: RejectReason::KvBudget {
-                    prompt_tokens: 48,
+                    prompt_tokens: 47,
                     worst_case_tokens: 48,
                 },
                 ..
@@ -1293,8 +1272,8 @@ mod tests {
             "rejected oversized requests must not reach the executor"
         );
 
-        // One token shorter fits exactly: 47-token prompt + 1 output = 48 tokens = 3 blocks.
-        let (_c3, exact_fit) = harness.submit(request((0..47).collect(), 1, StopPolicy::default()));
+        // A single token completion never decodes, so it draws only its prompt: 48 tokens = 3 blocks.
+        let (_c3, exact_fit) = harness.submit(request((0..48).collect(), 1, StopPolicy::default()));
         let exact_fit = harness.collect(exact_fit);
         assert_eq!(exact_fit.tokens, vec![1]);
         assert!(matches!(
@@ -1317,7 +1296,7 @@ mod tests {
             .with_prefill_next(7)
             .with_decode_next(8);
         // 5 pages total: 1 padding block leaves 4 usable blocks.
-        let pool = BlockPool::new(16, 5).expect("tiny pool");
+        let pool = BlockPool::new(16, 5);
         let baseline = (pool.total_blocks() - pool.available_blocks()) as u64;
         let scheduler = test_scheduler(executor, pool, vec![]);
         let mut harness = Harness::spawn(scheduler);
@@ -1327,7 +1306,7 @@ mod tests {
             harness.submit(request((100..133).collect(), 4, StopPolicy::default()));
         wait_until(|| decode_call_count(&calls) >= 1);
 
-        // Request B: 17 prompt + 1 output = 18 lifetime tokens -> ceil(18/16) = 2 blocks.
+        // Request B: 17 prompt + 1 output draws only its prompt -> ceil(17/16) = 2 blocks.
         // Only 1 budget block remains while A is active, so B must wait rather than
         // being rejected or over-admitted. Advance two decode steps so step 1 drains
         // B into `pending`, defers it, and publishes `num_waiting_reqs == 1` while A

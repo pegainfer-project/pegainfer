@@ -6,6 +6,9 @@ use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::StopCause;
 use pegainfer_frontend::engine::StopPolicy;
 use pegainfer_frontend::engine::TokenLogprob;
+use pegainfer_kv_store::BlockPool;
+use pegainfer_kv_store::Denied;
+use pegainfer_kv_store::RequestKv;
 
 use crate::runner::worker::KIMI_MAX_REQUEST_TOKENS;
 
@@ -74,23 +77,12 @@ fn request_max_kv_tokens(req: &Request) -> usize {
     req.prompt_tokens.len() + req.max_tokens.saturating_sub(1)
 }
 
-/// Pool blocks a request may draw over its lifetime. One token more than
-/// [`request_max_kv_tokens`]: kvbm provisions the final dangling token's block
-/// even though its KV is never written, so at boundary alignments the peak
-/// draw is `ceil((prompt + max) / block_size)`.
-pub(in crate::runner) fn request_lifetime_blocks(req: &Request, block_size: usize) -> usize {
-    (req.prompt_tokens.len() + req.max_tokens)
-        .div_ceil(block_size)
-        .max(1)
-}
-
 /// Honor-or-reject: a request that can never fit is refused at admission with
 /// the limit spelled out, instead of poisoning the batch mid-decode when the
 /// KV write finally lands out of bounds.
 pub(in crate::runner) fn validate_kv_capacity(
     req: &Request,
-    block_size: usize,
-    max_request_blocks: usize,
+    pool: &BlockPool,
     max_prompt_tokens: Option<usize>,
 ) -> Result<(), RejectReason> {
     let max_kv_tokens = request_max_kv_tokens(req);
@@ -111,14 +103,23 @@ pub(in crate::runner) fn validate_kv_capacity(
         });
     }
 
-    let blocks = request_lifetime_blocks(req, block_size);
-    if blocks > max_request_blocks {
+    let blocks = pool.lifetime_blocks(req.prompt_tokens.len(), req.max_tokens);
+    if blocks > pool.max_request_blocks() {
         return Err(RejectReason::KvBudget {
             prompt_tokens: req.prompt_tokens.len(),
             worst_case_tokens: max_kv_tokens,
         });
     }
     Ok(())
+}
+
+/// Create a request's KV state and claim its whole lifetime from `pool`, so no
+/// later draw can fail. The scheduler thread is the pool's only user, so a
+/// denial after the caller's budget check is an accounting bug.
+pub(super) fn admit_kv(req: &Request, pool: &BlockPool) -> Result<RequestKv, Denied> {
+    let mut kv = pool.new_request(req.prompt_tokens.clone(), req.max_tokens, None);
+    kv.try_admit(pool, 0)?;
+    Ok(kv)
 }
 
 /// Answer a request that just reached its end: silence if the frontend
