@@ -47,8 +47,7 @@ fn admission_splits_deferred_into_pending_deferred_and_rejected() {
     // 5 blocks of 16 tokens. The running request holds 1 and is owed
     // ceil((16 + 18) / 16) - 1 = 2 more, which leaves 2 for the arrivals.
     let mut executor = fake(5);
-    let running = admit_deferred_requests(&mut executor, vec![mk(0, 16, 18)], 0, 32);
-    let mut prefill = running.pending.clone();
+    let mut prefill = admit_deferred_requests(&mut executor, vec![mk(0, 16, 18)], 0, 32).pending;
     prefill[0].step_chunk = 16;
     plan::execute_plan(
         &mut executor,
