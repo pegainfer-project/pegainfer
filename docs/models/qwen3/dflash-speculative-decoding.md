@@ -17,7 +17,7 @@ The DFlash lane uses independent argmax for plain DFlash, the Markov head for DS
 
 The draft↔verify boundary is a **pure token span**. Hidden states never cross it — they stay inside the proposer (`dflash.rs` / `dflash_lane.rs`). This is what lets the shared core (`speculative.rs`: plans and results; `executor/spec.rs`: commit and rollback) be method-agnostic. The original decision was to **defer the proposer trait** until a second method could inform its shape: a trait with one impl is premature. Sampled DFlash2 keeps its sparse proposal probabilities in the worker lane as well; the shared plans still carry token spans.
 
-Shared core lives in `pegainfer-qwen3/src/speculative.rs`; the transaction wiring is in `pegainfer-qwen3/src/executor/spec.rs`; the KV transaction primitives (`schedule_speculative` / `apply_speculative` / `speculative_view` / `revert_schedule`) are in `pegainfer-kv-cache/src/pool.rs` delegating to kvbm `scheduled.rs`.
+Shared core lives in `pegainfer-qwen3/src/speculative.rs`; the transaction wiring is in `pegainfer-qwen3/src/executor/spec.rs`; the KV transaction primitives (`schedule_speculative` / `apply_speculative` / `revert_schedule`) are in `pegainfer-kv-store/src/pool.rs` delegating to kvbm `scheduled.rs`.
 
 ## Sampled DFlash2
 
