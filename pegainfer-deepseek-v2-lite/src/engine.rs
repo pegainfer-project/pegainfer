@@ -25,9 +25,9 @@ pub(crate) fn start_engine(model_path: &Path, options: EngineLoadOptions) -> Res
         "DeepSeek-V2-Lite EP2 engine started cost {:.2}s",
         started.elapsed().as_secs_f64()
     );
-    Ok(Engine {
-        schedulers: vec![scheduler],
-        info: EngineInfo {
+    Ok(Engine::new(
+        vec![scheduler],
+        EngineInfo {
             kv_capacity: None,
             servable_len: Some(servable_len),
             features: RequestFeatures {
@@ -36,6 +36,6 @@ pub(crate) fn start_engine(model_path: &Path, options: EngineLoadOptions) -> Res
             },
             max_num_seqs: None,
         },
-        lora: None,
-    })
+        None,
+    ))
 }

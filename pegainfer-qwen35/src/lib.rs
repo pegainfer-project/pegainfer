@@ -384,11 +384,7 @@ fn merge_replica_engines(replicas: Vec<Engine>) -> Result<Engine> {
     for replica in replicas {
         schedulers.extend(replica.schedulers);
     }
-    Ok(Engine {
-        schedulers,
-        info,
-        lora: None,
-    })
+    Ok(Engine::new(schedulers, info, None))
 }
 
 #[allow(clippy::too_many_arguments)]

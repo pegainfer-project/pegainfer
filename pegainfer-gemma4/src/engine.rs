@@ -358,9 +358,9 @@ fn start_with_knobs(
     let servable =
         u32::try_from(state.max_context).expect("ceiling domain holds servable inside u32");
     let scheduler = Gemma4Scheduler::new(state);
-    Ok(Engine {
-        schedulers: vec![spawn_scheduler("gemma4-engine", scheduler)],
-        info: EngineInfo {
+    Ok(Engine::new(
+        vec![spawn_scheduler("gemma4-engine", scheduler)],
+        EngineInfo {
             kv_capacity: None,
             servable_len: Some(servable),
             features: RequestFeatures {
@@ -369,8 +369,8 @@ fn start_with_knobs(
             },
             max_num_seqs: None,
         },
-        lora: None,
-    })
+        None,
+    ))
 }
 
 fn load_with_knobs(
@@ -616,8 +616,8 @@ impl Drop for AsyncPrefillLane {
 /// The fail-closed request validation every admission path shares; `Err`
 /// carries the typed refusal. Refuse unsupported request shapes (LoRA,
 /// empty prompts, zero max_tokens, context overflow) and scored prompts
-/// longer than `score_ceiling` (KV transfer is refused at the frontend
-/// bridge via `EngineInfo.features`).
+/// longer than `score_ceiling` (`EngineInfo.features` already refuses KV
+/// transfer before a request gets here).
 fn validate_request(
     request: &Request,
     max_context: usize,

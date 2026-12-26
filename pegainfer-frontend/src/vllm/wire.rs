@@ -234,24 +234,20 @@ pub(crate) fn unsupported_engine_features(
     if !features.request_stop_ids
         && model_eos.is_some_and(|eos| has_explicit_stop_token_ids(params, eos))
     {
-        return Some("stop_token_ids is not supported by this model line".into());
+        return Some("this engine does not support stop_token_ids".into());
     }
-    if !features.sampling && !sampling.is_greedy() {
-        return Some(
-            "non-greedy sampling is not supported by this model line: set temperature=0 or top_k=1"
-                .into(),
-        );
-    }
-    if !features.kv_transfer && has_kv_transfer_params(params) {
-        return Some("kv_transfer_params is not supported by this model line".into());
-    }
-    if !features.logprobs && params.logprobs.is_some() {
-        return Some("logprobs is not supported by this model line".into());
-    }
-    if !features.prompt_logprobs && params.prompt_logprobs.is_some() {
-        return Some("prompt_logprobs is not supported by this model line".into());
-    }
-    None
+    let kv_transfer_params = params
+        .extra_args
+        .as_ref()
+        .and_then(|args| args.get("kv_transfer_params"));
+    features
+        .refusal(
+            sampling,
+            kv_transfer_params,
+            requested_logprobs(params),
+            requested_prompt_logprobs(params),
+        )
+        .map(|reason| reason.to_string())
 }
 
 fn has_explicit_stop_token_ids(params: &EngineCoreSamplingParams, eos: &ModelEosInfo) -> bool {
@@ -272,17 +268,6 @@ fn has_explicit_stop_token_ids(params: &EngineCoreSamplingParams, eos: &ModelEos
             .iter()
             .any(|id| !eos.extra.contains(id))
     }
-}
-
-/// Any non-null `kv_transfer_params` entry (including `{}`) counts as a KV
-/// transfer request: unlike `ec_transfer_params`, clients only attach
-/// `kv_transfer_params` when requesting P/D transfer.
-fn has_kv_transfer_params(params: &EngineCoreSamplingParams) -> bool {
-    params
-        .extra_args
-        .as_ref()
-        .and_then(|args| args.get("kv_transfer_params"))
-        .is_some_and(|value| !value.is_null())
 }
 
 pub(crate) fn requested_logprobs(params: &EngineCoreSamplingParams) -> Option<usize> {

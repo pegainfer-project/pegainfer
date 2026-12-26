@@ -209,9 +209,9 @@ where
         (None, None)
     };
     let scheduler = Qwen3Scheduler::new(executor, seed, max_prefill_tokens, kv_total, lora_rx);
-    Engine {
-        schedulers: vec![spawn_scheduler("qwen3-scheduler", scheduler)],
-        info: EngineInfo {
+    Engine::new(
+        vec![spawn_scheduler("qwen3-scheduler", scheduler)],
+        EngineInfo {
             kv_capacity: Some(kv_capacity),
             servable_len: Some(servable),
             features: RequestFeatures {
@@ -221,7 +221,7 @@ where
             max_num_seqs: None,
         },
         lora,
-    }
+    )
 }
 
 // ── The Scheduler implementation ────────────────────────────────────────

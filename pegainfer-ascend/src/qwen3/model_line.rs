@@ -80,9 +80,9 @@ impl ModelLine for AscendQwen3Line {
             );
         }
         let scheduler = spawn_scheduler("qwen3-ascend", SlotScheduler::new(model));
-        Ok(Engine {
-            schedulers: vec![scheduler],
-            info: EngineInfo {
+        Ok(Engine::new(
+            vec![scheduler],
+            EngineInfo {
                 kv_capacity: Some(KvCapacity {
                     total_blocks: o.slots * o.max_context,
                     block_size: 1,
@@ -94,8 +94,8 @@ impl ModelLine for AscendQwen3Line {
                 },
                 max_num_seqs: None,
             },
-            lora: None,
-        }
+            None,
+        )
         .into())
     }
 }

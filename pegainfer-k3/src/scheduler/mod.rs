@@ -162,9 +162,9 @@ where
             )
         })
         .collect();
-    Engine {
+    Engine::new(
         schedulers,
-        info: EngineInfo {
+        EngineInfo {
             kv_capacity: config.kv_capacity,
             // No servable ceiling of K3's own yet: the protocol stack keeps
             // its max-length validation at the model context window.
@@ -177,8 +177,8 @@ where
             max_num_seqs: None,
         },
         // K3 serves no adapters.
-        lora: None,
-    }
+        None,
+    )
 }
 
 // ── The Scheduler implementation ────────────────────────────────────────

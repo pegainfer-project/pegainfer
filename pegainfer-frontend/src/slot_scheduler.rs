@@ -364,7 +364,7 @@ mod tests {
         let (mut handle, backend) = scheduler_pair();
         let mut steps = handle.take_steps().unwrap();
         let mut invalid = request(1, 1);
-        invalid.params.temperature = 0.5;
+        invalid.lora_adapter = Some("adapter".to_string());
         handle.submit(invalid);
         handle.submit(request(8, 1));
         handle.submit(request(0, 1));

@@ -34,8 +34,13 @@ use super::metrics::SchedulerMetrics;
 use super::request_lifecycle::RequestControl;
 use super::request_lifecycle::RequestEnvelope;
 use super::request_lifecycle::StepReceiver;
+use super::step::RejectReason;
 use super::step::Request;
 use super::step::RequestId;
+use super::step::RequestUpdate;
+use super::step::StepOutputs;
+use super::step::Terminal;
+use crate::sampler::SamplingParams;
 
 /// Everything the scheduler thread consumes and produces. The driver
 /// ([`super::drive`]) destructures this; model code only ever sees the
@@ -86,6 +91,9 @@ pub struct SchedulerHandle {
     /// their drop-bomb terminal delivered (the envelope needs a live sender).
     step_tx: super::request_lifecycle::StepSender,
     exited: CancellationToken,
+    /// What [`Self::submit`] lets through. [`Engine::new`] sets the engine's
+    /// declaration; a bare [`scheduler_pair`] refuses nothing.
+    features: RequestFeatures,
 }
 
 impl SchedulerHandle {
@@ -93,7 +101,9 @@ impl SchedulerHandle {
     /// to the scheduler. Never fails: if the scheduler is gone, the
     /// [`RequestEnvelope`]'s drop bomb answers the request with a
     /// `Failed` terminal on the step stream, which the caller observes like
-    /// any other terminal.
+    /// any other terminal. A request for a feature the engine does not declare
+    /// is answered there too, with a `Rejected` terminal, and the scheduler
+    /// never sees it.
     pub fn submit(&self, request: Request) -> RequestControl {
         self.submit_with_retire_guard(request, None)
     }
@@ -110,6 +120,22 @@ impl SchedulerHandle {
         let id = RequestId::new(self.next_id.fetch_add(1, Ordering::Relaxed));
         let abort = Arc::new(AtomicBool::new(false));
         let control = RequestControl::new(id, Arc::clone(&abort));
+        if let Some(reason) = self.features.refusal(
+            &request.params,
+            request.kv_transfer_params.as_ref(),
+            request.logprobs,
+            request.prompt_logprobs,
+        ) {
+            let mut update = RequestUpdate::empty(id);
+            update.terminal = Some(Terminal::Rejected {
+                reason,
+                prompt_tokens: request.prompt_tokens.len(),
+            });
+            let _ = self.step_tx.send(StepOutputs {
+                updates: vec![update],
+            });
+            return control;
+        }
         let envelope = RequestEnvelope::new(
             id,
             abort,
@@ -163,6 +189,7 @@ pub fn scheduler_pair() -> (SchedulerHandle, SchedulerBackend) {
             next_id: AtomicU64::new(0),
             step_tx: step_tx.clone(),
             exited: exited.clone(),
+            features: RequestFeatures::ALL,
         },
         SchedulerBackend {
             submissions: submit_rx,
@@ -177,6 +204,10 @@ pub fn scheduler_pair() -> (SchedulerHandle, SchedulerBackend) {
 /// package the protocol stack dissolves at wiring time. Required fields are
 /// the onboarding checklist: an engine that reports no capacity or no
 /// servable length says so explicitly with `None`, it cannot just forget.
+///
+/// Built with [`Engine::new`] only, so no handle leaves a model line without
+/// the engine's declared features.
+#[non_exhaustive]
 pub struct Engine {
     /// The engine's running schedulers, one handle each. How many and what
     /// they mean is the model line's business.
@@ -199,6 +230,24 @@ pub struct LiveScheduler {
 }
 
 impl Engine {
+    /// Bundle the running schedulers and make each handle refuse what
+    /// `info.features` does not declare.
+    #[must_use]
+    pub fn new(
+        mut schedulers: Vec<LiveScheduler>,
+        info: EngineInfo,
+        lora: Option<LoraClient>,
+    ) -> Self {
+        for scheduler in &mut schedulers {
+            scheduler.handle.features = info.features;
+        }
+        Self {
+            schedulers,
+            info,
+            lora,
+        }
+    }
+
     /// The engine's liveness, one handle per scheduler. Every scheduler is a
     /// served partition, so a failure in any of them fails the engine.
     pub fn healths(&self) -> Vec<super::health::EngineHealth> {
@@ -239,9 +288,12 @@ impl From<Engine> for LaunchedEngine {
 
 /// Request-level features a model line honours.
 ///
-/// The frontend bridge checks these declarations in one place before a request
-/// reaches the scheduler: anything left `false` is refused with an explicit
-/// 400 naming the feature instead of being silently dropped.
+/// Anything left `false` is refused before a request reaches the scheduler,
+/// with a reason that names the feature (HTTP 400) instead of being silently
+/// dropped. The frontend bridge and both typed entry points
+/// ([`SchedulerHandle::submit`], [`super::EngineHandle::submit`]) apply the
+/// same check. `request_stop_ids` is the exception: only the bridge can tell a
+/// client's stop IDs from the model's own EOS IDs, so only the bridge checks it.
 ///
 /// Defaults to all `false` (strictest) so a newly onboarded model line must
 /// opt into each feature it actually consumes.
@@ -270,6 +322,33 @@ impl RequestFeatures {
         logprobs: true,
         prompt_logprobs: true,
     };
+
+    /// Why a request asking for these options cannot be served, if it cannot.
+    ///
+    /// Any non-null `kv_transfer_params` (including `{}`) asks for a transfer:
+    /// clients attach it only when they request P/D transfer.
+    pub(crate) fn refusal(
+        self,
+        params: &SamplingParams,
+        kv_transfer_params: Option<&serde_json::Value>,
+        logprobs: Option<usize>,
+        prompt_logprobs: Option<usize>,
+    ) -> Option<RejectReason> {
+        let feature = if !self.sampling && !params.is_greedy() {
+            "non-greedy sampling: set temperature=0 or top_k=1"
+        } else if !self.kv_transfer && kv_transfer_params.is_some_and(|value| !value.is_null()) {
+            "kv_transfer_params"
+        } else if !self.logprobs && logprobs.is_some() {
+            "logprobs"
+        } else if !self.prompt_logprobs && prompt_logprobs.is_some() {
+            "prompt_logprobs"
+        } else {
+            return None;
+        };
+        Some(RejectReason::Unsupported {
+            feature: feature.to_string(),
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -281,7 +360,7 @@ pub struct EngineInfo {
     /// protocol stack's max-length validation at the model context window.
     pub servable_len: Option<u32>,
     /// Request features this engine honours; anything left `false` is refused
-    /// at the frontend bridge before reaching the scheduler.
+    /// before reaching the scheduler.
     pub features: RequestFeatures,
     /// Maximum concurrent resident sequences declared by the engine (reported as
     /// `max_num_seqs` on the handshake; `None` falls back to the frontend default).

@@ -1511,16 +1511,16 @@ async fn serve_schedulers_as(
     let model_dir = model_dir_with_minimal_metadata()?;
     let port = reserve_loopback_port()?;
     let engine_count = schedulers.len();
-    let engine = Engine {
+    let engine = Engine::new(
         schedulers,
-        info: EngineInfo {
+        EngineInfo {
             kv_capacity: None,
             servable_len: None,
             features: RequestFeatures::ALL,
             max_num_seqs: None,
         },
-        lora: None,
-    };
+        None,
+    );
     let model_path = model_dir.path().to_path_buf();
     let model_name = model_name.to_string();
     let (done_tx, done) = oneshot::channel();

@@ -270,9 +270,9 @@ pub fn launch(model_path: &Path) -> Result<Engine> {
         waiting: VecDeque::new(),
         calls: 0,
     };
-    Ok(Engine {
-        schedulers: vec![spawn_scheduler("qwen4-scheduler", scheduler)],
-        info: EngineInfo {
+    Ok(Engine::new(
+        vec![spawn_scheduler("qwen4-scheduler", scheduler)],
+        EngineInfo {
             kv_capacity: None,
             servable_len: Some(u32::try_from(MAX_TOKENS)?),
             features: RequestFeatures {
@@ -281,6 +281,6 @@ pub fn launch(model_path: &Path) -> Result<Engine> {
             },
             max_num_seqs: None,
         },
-        lora: None,
-    })
+        None,
+    ))
 }

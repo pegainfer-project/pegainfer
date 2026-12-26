@@ -211,8 +211,8 @@ pub fn start_engine_with_partitions(config: &SimulatedEngineConfig, partitions: 
         partitions > 0,
         "an engine must expose at least one scheduler"
     );
-    Engine {
-        schedulers: (0..partitions)
+    Engine::new(
+        (0..partitions)
             .map(|index| {
                 spawn_scheduler(
                     &format!("pegainfer-sim-{index}"),
@@ -220,14 +220,14 @@ pub fn start_engine_with_partitions(config: &SimulatedEngineConfig, partitions: 
                 )
             })
             .collect(),
-        info: EngineInfo {
+        EngineInfo {
             kv_capacity: None,
             servable_len: None,
             features: config.features,
             max_num_seqs: None,
         },
-        lora: None,
-    }
+        None,
+    )
 }
 
 /// Cumulative prefix-cache lookups, in tokens.

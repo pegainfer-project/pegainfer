@@ -80,16 +80,16 @@ impl ModelLine for EchoLine {
         // A real line loads config/weights and may spawn several schedulers
         // (one per DP replica). The echo engine is one scheduler reporting no
         // KV pool and no servable-length limit of its own.
-        Ok(Engine {
-            schedulers: vec![spawn_scheduler("echo", EchoScheduler::default())],
-            info: EngineInfo {
+        Ok(Engine::new(
+            vec![spawn_scheduler("echo", EchoScheduler::default())],
+            EngineInfo {
                 kv_capacity: None,
                 servable_len: None,
                 features: RequestFeatures::default(),
                 max_num_seqs: None,
             },
-            lora: None,
-        }
+            None,
+        )
         .into())
     }
 }

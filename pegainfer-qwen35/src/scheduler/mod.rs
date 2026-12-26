@@ -337,13 +337,13 @@ pub(crate) fn start_single_backend(
         let _ = join_handle.join();
         return Err(err);
     }
-    Ok(Engine {
-        schedulers: vec![LiveScheduler {
+    Ok(Engine::new(
+        vec![LiveScheduler {
             handle,
             join: join_handle,
             health,
         }],
-        info: EngineInfo {
+        EngineInfo {
             servable_len: Some(servable),
             kv_capacity: Some(KvCapacity {
                 total_blocks,
@@ -352,8 +352,8 @@ pub(crate) fn start_single_backend(
             features: QWEN35_FEATURES,
             max_num_seqs: Some(max_num_seqs),
         },
-        lora: None,
-    })
+        None,
+    ))
 }
 
 pub(crate) fn start_tp_with_capacity(
@@ -401,8 +401,8 @@ pub(crate) fn start_tp_with_capacity(
     };
 
     let thread_name = scheduler_thread_name("scheduler-qwen35-tp", dp_rank);
-    Ok(Engine {
-        schedulers: vec![spawn_scheduler(
+    Ok(Engine::new(
+        vec![spawn_scheduler(
             &thread_name,
             Qwen35Scheduler::new(
                 SchedulerBackend::Tp(backend),
@@ -411,14 +411,14 @@ pub(crate) fn start_tp_with_capacity(
                 step_policy,
             ),
         )],
-        info: EngineInfo {
+        EngineInfo {
             servable_len: Some(servable),
             kv_capacity: Some(kv_capacity),
             features: QWEN35_FEATURES,
             max_num_seqs: Some(max_num_seqs),
         },
-        lora: None,
-    })
+        None,
+    ))
 }
 
 fn servable_len(max_context: usize, max_pages: usize, page_size: usize) -> u32 {
