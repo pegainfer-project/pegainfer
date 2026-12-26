@@ -1068,7 +1068,10 @@ impl DpCoordinator {
                     slot,
                     token_id: state.last_token,
                     append_position: state.prompt_len + state.completion_tokens - 1,
-                    options: state.options,
+                    options: KimiRowOptions {
+                        step: state.completion_tokens as u64,
+                        ..state.options
+                    },
                     pages: state.kv.step_page_indices(1),
                 }),
                 Err(err) => {
@@ -1494,6 +1497,7 @@ mod tests {
             rank: usize,
             token_ids: Vec<u32>,
             decode_batch_size: usize,
+            steps: Vec<u64>,
         },
     }
 
@@ -1600,13 +1604,14 @@ mod tests {
             _append_positions: &[usize],
             decode_batch_size: usize,
             _kv_pages: &KimiKvStepPages,
-            _rows: &[KimiRowOptions],
+            rows: &[KimiRowOptions],
             _seed: u64,
         ) -> Result<Vec<KimiOneTokenForwardReport>> {
             self.calls.lock().expect("calls").push(ForwardCall::Decode {
                 rank: self.rank,
                 token_ids: token_ids.to_vec(),
                 decode_batch_size,
+                steps: rows.iter().map(|row| row.step).collect(),
             });
             if let Some(gate) = &self.gate {
                 gate.wait();
@@ -2614,6 +2619,44 @@ mod tests {
         );
         drop(recorded);
         harness.shutdown();
+    }
+
+    /// A seeded row replays only if every token draws at its own step, whether
+    /// the prompt was prefilled or admitted straight into a decode batch.
+    #[test]
+    fn decode_rows_carry_the_request_local_step() {
+        for (prompt, expected) in [
+            (vec![10, 11], vec![vec![1], vec![2], vec![3]]),
+            (vec![10], vec![vec![0], vec![1], vec![2], vec![3]]),
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let executors: Vec<Box<dyn ForwardExecutor + Send>> =
+                vec![Box::new(TestExecutor::new(0, Arc::clone(&calls)))];
+            let coordinator = DpCoordinator::new(
+                executors,
+                Vec::new(),
+                37,
+                vec![test_pool()],
+                DpLoadBalancer::new(1),
+                DEEPEP_MAX_DISPATCH_TOKENS,
+            );
+            let mut harness = Harness::spawn(coordinator);
+            let (_ctrl, pending) = harness.submit(request(prompt, 4));
+            let (tokens, _) = harness.collect(pending);
+            assert_eq!(tokens.len(), 4);
+            harness.shutdown();
+
+            let steps: Vec<Vec<u64>> = calls
+                .lock()
+                .expect("calls")
+                .iter()
+                .filter_map(|call| match call {
+                    ForwardCall::Decode { steps, .. } => Some(steps.clone()),
+                    ForwardCall::Prefill { .. } => None,
+                })
+                .collect();
+            assert_eq!(steps, expected);
+        }
     }
 
     #[test]

@@ -389,18 +389,17 @@ impl KimiRankThreadState {
         forward_result?;
 
         // Non-greedy rows: one batched FlashInfer sampling pass over the
-        // logits arena (its own sync, in addition to the argmax read below).
+        // logits arena (its own sync, in addition to the argmax read below),
+        // plus one pass per row that carries its own seed.
         // All-greedy batches skip this entirely — the greedy path is unchanged.
-        let sampling_rows: Vec<pegainfer_sample::BatchSamplingRow> = rows
+        let sampling_rows: Vec<pegainfer_sample::SampledRow> = rows
             .iter()
             .enumerate()
             .filter(|(_, r)| !r.sampling.is_greedy())
-            .map(|(i, r)| pegainfer_sample::BatchSamplingRow {
+            .map(|(i, r)| pegainfer_sample::SampledRow {
                 row: i,
-                temperature: r.sampling.temperature,
-                top_k: r.sampling.top_k,
-                top_p: r.sampling.top_p,
-                min_p: r.sampling.min_p,
+                params: &r.sampling,
+                step: r.step,
             })
             .collect();
         let sampled = if sampling_rows.is_empty() {
@@ -412,7 +411,7 @@ impl KimiRankThreadState {
                  cannot sample the global distribution"
             );
             let scratch = decode_arena.scratch.sampling.batch_sampling(&device_ctx)?;
-            pegainfer_sample::gpu_sample_batch_into(
+            pegainfer_sample::sample_rows(
                 &device_ctx,
                 decode_arena.logits.as_ref(),
                 &sampling_rows,
@@ -734,15 +733,13 @@ impl KimiRankThreadState {
                 "Kimi sampling requires an unsharded vocab (TP1); a vocab shard \
                  cannot sample the global distribution"
             );
-            let sampling_rows = [pegainfer_sample::BatchSamplingRow {
+            let sampling_rows = [pegainfer_sample::SampledRow {
                 row: 0,
-                temperature: row.sampling.temperature,
-                top_k: row.sampling.top_k,
-                top_p: row.sampling.top_p,
-                min_p: row.sampling.min_p,
+                params: &row.sampling,
+                step: row.step,
             }];
             let scratch = decode_arena.scratch.sampling.batch_sampling(&device_ctx)?;
-            let sampled = pegainfer_sample::gpu_sample_batch_into(
+            let sampled = pegainfer_sample::sample_rows(
                 &device_ctx,
                 pegainfer_kernels::tensor::HiddenStatesRef {
                     data: &logits.data,

@@ -194,6 +194,9 @@ pub(super) struct KimiRankWeightLoadReport {
 pub(crate) struct KimiRowOptions {
     pub(crate) logprobs: Option<usize>,
     pub(crate) sampling: pegainfer_frontend::sampler::SamplingParams,
+    /// Tokens the request has already generated: the position a seeded row
+    /// draws at in its own random stream.
+    pub(crate) step: u64,
 }
 
 #[derive(Clone, Debug, PartialEq)]

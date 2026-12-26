@@ -46,10 +46,13 @@ pub(super) struct KimiK2Scheduler {
     pinned: bool,
 }
 
+/// Options for the row that produces the request's first token. Later decode
+/// steps advance `step`.
 fn row_options(req: &Request) -> KimiRowOptions {
     KimiRowOptions {
         logprobs: req.logprobs,
         sampling: req.params,
+        step: 0,
     }
 }
 
@@ -520,7 +523,10 @@ impl KimiK2Scheduler {
         let rows = self
             .active
             .iter()
-            .map(|req| req.options)
+            .map(|req| KimiRowOptions {
+                step: req.completion_tokens as u64,
+                ..req.options
+            })
             .collect::<Vec<_>>();
         let kv_pages = KimiKvStepPages::new(
             self.active
