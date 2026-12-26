@@ -1,6 +1,7 @@
 //! Device gate for the paged draft K/V row copies in
 //! csrc/shared/draft_kv.cu: scatter writes a row to the slot the target's page
-//! table names, and one launch covers every buffer of the drafter's K/V set.
+//! table names, gather reads it back, and one launch covers every buffer of the
+//! drafter's K/V set.
 //!
 //! Manual gate: CI compiles this but never runs it. Run on a GPU box with
 //! PEGAINFER_REQUIRE_GPU=1, which turns a missing device into a failure rather
@@ -10,6 +11,7 @@ mod common;
 
 use cudarc::driver::CudaSlice;
 use half::bf16;
+use pegainfer_kernels::ops::draft_kv_gather_into;
 use pegainfer_kernels::ops::draft_kv_scatter_into;
 use pegainfer_kernels::tensor::DeviceContext;
 use pegainfer_kernels::tensor::HiddenStates;
@@ -33,12 +35,13 @@ fn pairs<'a>(
     srcs.iter().zip(dsts.iter_mut()).collect()
 }
 
-/// Scatter every buffer into a permutation of the slots. `hidden` selects the
-/// 16-byte path when it is a multiple of eight and the element path otherwise.
+/// Scatter every buffer into a permutation of the slots, then gather it back
+/// through the same permutation. `hidden` selects the 16-byte path when it is a
+/// multiple of eight and the element path otherwise.
 ///
 /// Compare the copied values exactly against the bf16 source rows.
 #[allow(clippy::float_cmp)]
-fn scatter_rows(
+fn roundtrip(
     ctx: &DeviceContext,
     hidden: usize,
     rows: usize,
@@ -95,29 +98,51 @@ fn scatter_rows(
             }
         }
     }
+
+    // One row more than the gather names, so a launch that walks past `rows`
+    // becomes visible in the tail.
+    let mut mirrors: Vec<HiddenStates> = (0..buffers)
+        .map(|_| HiddenStates::zeros(ctx, hidden, rows + 1).expect("mirror alloc"))
+        .collect();
+    draft_kv_gather_into(ctx, &mut pairs(&pools, &mut mirrors), &locs, rows)
+        .expect("gather launch");
+
+    for (buffer, mirror) in mirrors.iter().enumerate() {
+        let mirror_host = mirror.to_host(ctx).expect("mirror D2H");
+        let start = source_row_offset * hidden;
+        let mut expected: Vec<f32> = src_hosts[buffer][start..start + rows * hidden]
+            .iter()
+            .map(|value| value.to_f32())
+            .collect();
+        expected.resize((rows + 1) * hidden, 0.0);
+        assert_eq!(
+            mirror_host, expected,
+            "gather hidden={hidden} rows={rows} buffers={buffers}: buffer {buffer}"
+        );
+    }
 }
 
 #[test]
-fn scatter_vector_path() {
+fn scatter_and_gather_vector_path() {
     let Some(ctx) = common::device_or_skip() else {
         return;
     };
     // The drafter's kv_dim (heads x head_dim) is a multiple of eight.
-    scatter_rows(&ctx, 1024, 5, 1, 0);
-    scatter_rows(&ctx, 1024, 1, 1, 0);
-    scatter_rows(&ctx, 8, 7, 1, 0);
+    roundtrip(&ctx, 1024, 5, 1, 0);
+    roundtrip(&ctx, 1024, 1, 1, 0);
+    roundtrip(&ctx, 8, 7, 1, 0);
     // Verify materialization appends after an existing prefix, not from row 0.
-    scatter_rows(&ctx, 1024, 5, 1, 3);
+    roundtrip(&ctx, 1024, 5, 1, 3);
 }
 
 #[test]
-fn scatter_element_path() {
+fn scatter_and_gather_element_path() {
     let Some(ctx) = common::device_or_skip() else {
         return;
     };
     // A stride that is not a multiple of eight has no 16-byte-aligned rows.
-    scatter_rows(&ctx, 12, 5, 1, 0);
-    scatter_rows(&ctx, 7, 3, 1, 2);
+    roundtrip(&ctx, 12, 5, 1, 0);
+    roundtrip(&ctx, 7, 3, 1, 2);
 }
 
 #[test]
@@ -126,8 +151,8 @@ fn one_launch_covers_every_draft_buffer() {
         return;
     };
     // Five layers x (K, V) is the drafter's whole set in one launch.
-    scatter_rows(&ctx, 1024, 4, 10, 3);
-    scatter_rows(&ctx, 12, 3, 5, 0);
+    roundtrip(&ctx, 1024, 4, 10, 3);
+    roundtrip(&ctx, 12, 3, 5, 0);
 }
 
 #[test]
@@ -135,8 +160,9 @@ fn zero_rows_is_a_no_op() {
     let Some(ctx) = common::device_or_skip() else {
         return;
     };
-    let src = HiddenStates::zeros(&ctx, 1024, 4).expect("src alloc");
+    let mut src = HiddenStates::zeros(&ctx, 1024, 4).expect("src alloc");
     let mut pool = HiddenStates::zeros(&ctx, 1024, 4).expect("pool alloc");
     let locs: CudaSlice<i32> = ctx.stream.clone_htod(&[0i32, 1, 2, 3]).expect("locs H2D");
     draft_kv_scatter_into(&ctx, &mut [(&src, &mut pool)], 0, &locs, 0).expect("empty scatter");
+    draft_kv_gather_into(&ctx, &mut [(&pool, &mut src)], &locs, 0).expect("empty gather");
 }

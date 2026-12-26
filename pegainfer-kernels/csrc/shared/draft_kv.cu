@@ -8,6 +8,7 @@ namespace {
 // Materialize projects K and V into staging rows and scatters them into the
 // paged draft pool; a layer's K/V pair travels together in one launch, and the
 // pair table fits in the launch parameters so no device-side staging is needed.
+// A prefix hit gathers the rows back into a drafter's dense K/V.
 constexpr int kDraftKvMaxPairs = 32;
 
 struct DraftKvPair {
@@ -27,7 +28,7 @@ struct DraftKvPairTable {
 // `VEC == 8` is the aligned path: a row stride that is a multiple of 8 bf16 is
 // 16-byte aligned because the tensor allocations are. `VEC == 1` copies
 // elements when the stride is not.
-template <int VEC>
+template <bool Gather, int VEC>
 __global__ void draft_kv_rows_kernel(
     const DraftKvPairTable table, const int* __restrict__ locs,
     int pair_count, int hidden) {
@@ -39,8 +40,8 @@ __global__ void draft_kv_rows_kernel(
   const int64_t row_off = static_cast<int64_t>(row) * hidden;
   const int64_t slot_off = static_cast<int64_t>(locs[row]) * hidden;
   const DraftKvPair pair = table.pairs[pair_index];
-  const __nv_bfloat16* src_row = pair.src + row_off;
-  __nv_bfloat16* dst_row = pair.dst + slot_off;
+  const __nv_bfloat16* src_row = pair.src + (Gather ? slot_off : row_off);
+  __nv_bfloat16* dst_row = pair.dst + (Gather ? row_off : slot_off);
 
   const int chunks = hidden / VEC;
   if constexpr (VEC == 8) {
@@ -58,6 +59,7 @@ __global__ void draft_kv_rows_kernel(
   }
 }
 
+template <bool Gather>
 CUresult launch_rows(const __nv_bfloat16* const* srcs,
                      __nv_bfloat16* const* dsts, int pair_count,
                      const int* locs, int rows, int hidden,
@@ -79,10 +81,10 @@ CUresult launch_rows(const __nv_bfloat16* const* srcs,
   }
   const dim3 grid(static_cast<unsigned>(rows), static_cast<unsigned>(pair_count));
   if (hidden % 8 == 0) {
-    draft_kv_rows_kernel<8>
+    draft_kv_rows_kernel<Gather, 8>
         <<<grid, 128, 0, stream>>>(table, locs, pair_count, hidden);
   } else {
-    draft_kv_rows_kernel<1>
+    draft_kv_rows_kernel<Gather, 1>
         <<<grid, 256, 0, stream>>>(table, locs, pair_count, hidden);
   }
   return map_cuda_error(cudaGetLastError());
@@ -94,5 +96,12 @@ extern "C" CUresult draft_kv_scatter_cuda(
     const __nv_bfloat16* const* srcs, __nv_bfloat16* const* dsts,
     int pair_count, const int* locs, int rows, int hidden,
     cudaStream_t stream) {
-  return launch_rows(srcs, dsts, pair_count, locs, rows, hidden, stream);
+  return launch_rows<false>(srcs, dsts, pair_count, locs, rows, hidden, stream);
+}
+
+extern "C" CUresult draft_kv_gather_cuda(
+    const __nv_bfloat16* const* srcs, __nv_bfloat16* const* dsts,
+    int pair_count, const int* locs, int rows, int hidden,
+    cudaStream_t stream) {
+  return launch_rows<true>(srcs, dsts, pair_count, locs, rows, hidden, stream);
 }
