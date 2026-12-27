@@ -827,12 +827,8 @@ pub fn load_tensor_2d(
     cols: usize,
 ) -> Result<DeviceMatrix> {
     let tensor = find_tensor(shards, weight_map, name)?;
-    let shape = tensor.shape();
-    anyhow::ensure!(
-        shape.len() == 2 && shape[0] == rows && shape[1] == cols,
-        "Tensor '{name}' has shape {shape:?}, expected [{rows}, {cols}]"
-    );
-    DeviceMatrix::from_safetensors(ctx, tensor.data(), rows, cols)
+    ensure_shape(&tensor, name, &[rows, cols])?;
+    DeviceMatrix::from_host(ctx, &tensor_bf16_cow(&tensor, name)?, rows, cols)
 }
 
 fn tensor_2d_dims(
@@ -1168,6 +1164,7 @@ mod tests {
     use super::load_tensor_1d_f32;
     use super::load_tensor_1d_f32_shard;
     use super::load_tensor_1d_stitch;
+    use super::load_tensor_2d;
     use super::tensor_bf16_cow;
     use super::tensor_f32_cow;
 
@@ -1198,13 +1195,15 @@ mod tests {
     }
 
     #[test]
-    fn vector_loads_name_the_tensor_that_disagrees_with_the_config() {
+    fn loads_name_the_tensor_that_disagrees_with_the_config() {
         let bytes = [0u8; 32];
         let tensors = [
             ("norm", Dtype::BF16, vec![4], 8),
             ("half", Dtype::F16, vec![4], 8),
             ("conv", Dtype::BF16, vec![2, 1, 4], 16),
             ("a_log", Dtype::F32, vec![4], 16),
+            ("proj", Dtype::BF16, vec![2, 4], 16),
+            ("half_proj", Dtype::F16, vec![2, 4], 16),
         ]
         .map(|(name, dtype, shape, len)| {
             (name, TensorView::new(dtype, shape, &bytes[..len]).unwrap())
@@ -1212,7 +1211,7 @@ mod tests {
         let file = safetensors::serialize(tensors, None).unwrap();
         let shards = [SafeTensors::deserialize(&file).unwrap()];
         let map = HashMap::new();
-        let ctx = DeviceContext::new().expect("GPU required for vector load tests");
+        let ctx = DeviceContext::new().expect("GPU required for weight load tests");
 
         let vector = |name, shape: &[usize]| {
             load_tensor_1d(&ctx, &shards, &map, name, shape).map(|loaded| loaded.len)
@@ -1231,6 +1230,10 @@ mod tests {
                 .map(|v| v.len())
         };
         assert_eq!(float_shard(4).unwrap(), 2);
+        let matrix = |name, rows, cols| {
+            load_tensor_2d(&ctx, &shards, &map, name, rows, cols).map(|m| m.rows * m.cols)
+        };
+        assert_eq!(matrix("proj", 2, 4).unwrap(), 8);
 
         for (name, result) in [
             ("norm", vector("norm", &[8])),
@@ -1239,6 +1242,8 @@ mod tests {
             ("conv", stitch(&[4, 1, 4])),
             ("a_log", floats(2)),
             ("a_log", float_shard(8)),
+            ("proj", matrix("proj", 4, 2)),
+            ("half_proj", matrix("half_proj", 2, 4)),
         ] {
             let error = result.expect_err("mismatch must be refused").to_string();
             assert!(error.contains(&format!("'{name}'")), "{error}");
