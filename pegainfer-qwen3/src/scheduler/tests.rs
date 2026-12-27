@@ -10,13 +10,12 @@ use pegainfer_frontend::engine::EosPolicy;
 use pegainfer_frontend::engine::FinishReason;
 use pegainfer_frontend::engine::StopCause;
 use pegainfer_frontend::engine::StopPolicy;
-use pegainfer_kv_cache::BlockPool;
+use rand::SeedableRng;
+use rand::rngs::StdRng;
 
 use super::test_support::FakeExecutor;
 use super::test_support::request;
 use super::*;
-use crate::executor::PrefillRequestResult;
-use crate::executor::PrefillResult;
 use crate::speculative::VerifyRequestResult;
 
 fn active_state(request_id: u64, generated_count: usize, max_tokens: usize) -> ActiveRequestState {
@@ -26,73 +25,47 @@ fn active_state(request_id: u64, generated_count: usize, max_tokens: usize) -> A
         last_token: 1,
         generated_count,
         max_tokens,
-        prompt_len: 16,
         params: SamplingParams::default(),
         stop_policy: StopPolicy::default(),
         logprobs: None,
     }
 }
 
-#[test]
-fn kv_budget_distinguishes_written_tokens_from_lifetime_blocks() {
-    let pending = PendingRequest::from_request(RequestId::new(7), request(16, 1));
-    assert_eq!(max_request_tokens(&pending), 16);
-    assert_eq!(blocks_needed(max_request_tokens(&pending), 16), 1);
-    assert_eq!(pending_lifetime_blocks(&pending, 16), 1);
+fn fake(blocks: usize) -> FakeExecutor {
+    FakeExecutor::new(blocks, Arc::new(Mutex::new(Vec::new())))
+}
 
-    let pending = PendingRequest::from_request(RequestId::new(8), request(16, 17));
-    assert_eq!(max_request_tokens(&pending), 32);
-    assert_eq!(blocks_needed(max_request_tokens(&pending), 16), 2);
-    assert_eq!(pending_lifetime_blocks(&pending, 16), 3);
-
-    let after_prefill = active_state(8, 1, 17);
-    assert_eq!(current_active_tokens(&after_prefill), 16);
-    assert_eq!(max_active_tokens(&after_prefill), 32);
-    assert_eq!(active_lifetime_blocks(&after_prefill, 16), 3);
-
-    let after_one_decode = active_state(9, 2, 17);
-    assert_eq!(current_active_tokens(&after_one_decode), 17);
-    assert_eq!(max_active_tokens(&after_one_decode), 32);
-    assert_eq!(active_lifetime_blocks(&after_one_decode, 16), 3);
+fn ids(reqs: &[PendingRequest]) -> Vec<u64> {
+    reqs.iter().map(|r| r.request_id.raw()).collect()
 }
 
 #[test]
 fn admission_splits_deferred_into_pending_deferred_and_rejected() {
-    // block_size 16, per-request cap 4 blocks (max 64 tokens). One active
-    // request is mid-flight and will grow into 2 more blocks, so it
-    // pre-reserves them out of the budget.
-    let active = [ActiveRequestState {
-        generated_count: 1, // current tokens = prompt_len (16) -> 1 block
-        max_tokens: 18,     // lifetime tokens = 16 + 18 = 34 -> 3 blocks; future growth = 2
-        ..active_state(0, 1, 18)
-    }];
-
     let mk = |id: u64, prompt_len, max_tokens| {
         PendingRequest::from_request(RequestId::new(id), request(prompt_len, max_tokens))
     };
+    // 5 blocks of 16 tokens. The running request holds 1 and is owed
+    // ceil((16 + 18) / 16) - 1 = 2 more, which leaves 2 for the arrivals.
+    let mut executor = fake(5);
+    let mut prefill = admit_deferred_requests(&mut executor, vec![mk(0, 16, 18)], 0, 32).pending;
+    prefill[0].step_chunk = 16;
+    plan::execute_plan(
+        &mut executor,
+        &mut [],
+        plan::ExecutionPlan::Prefill { pending: prefill },
+        &mut StdRng::seed_from_u64(0),
+    )
+    .expect("prefill the running request");
+    assert_eq!(executor.available_blocks(), 4, "the prompt drew one block");
+
     let deferred = vec![
-        mk(1, 16, 1), // one-token completion on a page boundary: admitted
-        mk(2, 16, 1), // 1 block: admitted, budget now 0
-        mk(3, 16, 1), // 1 block: no budget left -> stays deferred
-        mk(4, 80, 1), // 80 prompt tokens -> 5 blocks > cap of 4 -> rejected outright
+        mk(1, 16, 1), // one-token completion on a page boundary: 1 block
+        mk(2, 16, 1), // 1 block: admitted, nothing left
+        mk(3, 16, 1), // 1 block: stays deferred although the pool shows free blocks
+        mk(4, 96, 1), // 6 blocks: more than the whole pool, rejected outright
     ];
+    let outcome = admit_deferred_requests(&mut executor, deferred, 1, 32);
 
-    // available 4 blocks - 2 reserved for active growth = budget of 2.
-    let outcome = admit_deferred_requests(
-        deferred,
-        &active,
-        &[],
-        &[],
-        16,
-        4,
-        4,
-        usize::MAX,
-        64,
-        32,
-        |_| 0,
-    );
-
-    let ids = |reqs: &[PendingRequest]| reqs.iter().map(|r| r.request_id.raw()).collect::<Vec<_>>();
     assert_eq!(
         ids(&outcome.pending),
         vec![1, 2],
@@ -117,7 +90,6 @@ fn admission_splits_deferred_into_pending_deferred_and_rejected() {
 
 #[test]
 fn requests_exceeding_context_window_are_rejected() {
-    let active: [ActiveRequestState; 0] = [];
     let mk = |id: u64, prompt_len, max_tokens| {
         PendingRequest::from_request(RequestId::new(id), request(prompt_len, max_tokens))
     };
@@ -128,27 +100,11 @@ fn requests_exceeding_context_window_are_rejected() {
         mk(3, 40, 1),  // request 3: 40 prompt + 1 max = 41 total: overflows by 9 tokens → rejected
     ];
 
-    let outcome = admit_deferred_requests(
-        deferred,
-        &active,
-        &[],
-        &[],
-        16,
-        1000,
-        1000,
-        32,
-        64,
-        64,
-        |_| 0,
-    );
+    let mut executor = fake(1000).with_max_context_tokens(32);
+    let outcome = admit_deferred_requests(&mut executor, deferred, 0, 64);
 
-    let pending_ids = outcome
-        .pending
-        .iter()
-        .map(|r| r.request_id.raw())
-        .collect::<Vec<_>>();
     assert_eq!(
-        pending_ids,
+        ids(&outcome.pending),
         vec![1],
         "only the request that fits the window is admitted; overflows are rejected, not clamped"
     );
@@ -169,80 +125,44 @@ fn requests_exceeding_context_window_are_rejected() {
 
 #[test]
 fn admission_respects_decode_batch_capacity() {
-    let active: Vec<ActiveRequestState> = (0..64).map(|id| active_state(id, 1, 2)).collect();
-    let pending = PendingRequest::from_request(RequestId::new(64), request(16, 1));
+    let mk = |id: u64, prompt_len| {
+        PendingRequest::from_request(RequestId::new(id), request(prompt_len, 1))
+    };
+    let mut executor = fake(1024);
 
-    let outcome = admit_deferred_requests(
-        vec![pending],
-        &active,
-        &[],
-        &[],
-        16,
-        1024,
-        1024,
-        usize::MAX,
-        64,
-        32,
-        |_| 0,
-    );
+    // One of the 64 slots is left; an impossible request behind a full batch
+    // is still rejected at once.
+    let deferred = vec![mk(64, 16), mk(65, 16), mk(66, 1025 * 16)];
+    let outcome = admit_deferred_requests(&mut executor, deferred, 63, 32);
 
-    assert!(
-        outcome.pending.is_empty(),
-        "new request must not be admitted past decode scratch capacity"
-    );
+    assert_eq!(ids(&outcome.pending), vec![64]);
     assert_eq!(
-        outcome.deferred[0].request_id,
-        RequestId::new(64),
+        ids(&outcome.deferred),
+        vec![65],
         "capacity-starved request should stay deferred"
     );
-    assert!(outcome.rejected.is_empty());
+    assert_eq!(outcome.rejected.len(), 1);
+    assert_eq!(outcome.rejected[0].0.request_id, RequestId::new(66));
+    assert_eq!(
+        executor.kv_pool.entitled_blocks(),
+        1,
+        "a request that waits for a slot claims no blocks"
+    );
 }
 
 #[test]
-fn inflight_prefill_reservation_is_unchanged_by_its_result() {
-    let executor = FakeExecutor::new(64, Arc::new(Mutex::new(Vec::new())));
-    // 40 prompt + 20 output tokens: 4 lifetime blocks.
-    let launched = |prefill_pos: usize, step_chunk: usize| PendingRequest {
-        prefill_pos,
-        step_chunk,
-        ..PendingRequest::from_request(RequestId::new(1), request(40, 20))
-    };
-    // A middle chunk returns to `prefilling`; the last one promotes to decode.
-    for (req, owed) in [(launched(0, 32), 2), (launched(32, 8), 1)] {
-        let floor = admitted_future_blocks(&executor, &[], &[], std::slice::from_ref(&req));
-        assert_eq!(floor, owed, "the launched chunk is already allocated");
+fn dropping_an_admitted_request_returns_its_claim() {
+    let mk = |id: u64| PendingRequest::from_request(RequestId::new(id), request(16, 17));
+    // Each request needs all 3 blocks.
+    let mut executor = fake(3);
+    let first = admit_deferred_requests(&mut executor, vec![mk(1), mk(2)], 0, 32);
+    assert_eq!(ids(&first.pending), vec![1]);
+    assert_eq!(ids(&first.deferred), vec![2]);
 
-        let prefill_pos = req.prefill_pos + req.step_chunk;
-        let result = PrefillResult {
-            requests: vec![PrefillRequestResult {
-                request_id: req.request_id,
-                first_token: 100,
-                first_token_logprob: None,
-                prompt_logprobs: None,
-                // No lookup ran for this chunk, so neither leg is reported.
-                cached_tokens: None,
-                external_hit_tokens: None,
-                completed: prefill_pos == req.prompt_tokens.len(),
-                prefill_pos,
-            }],
-            draft_context_captured_requests: Vec::new(),
-        };
-        let artifacts = plan::ExecutionArtifacts::Prefill {
-            pending: vec![req],
-            result,
-        };
-        let effects = resolve::resolve_step(&executor, &[], artifacts);
-        let (active, prefilling) = match effects.pending.into_iter().next() {
-            Some(effects::PendingEffect::ContinuePrefill { req }) => (Vec::new(), vec![req]),
-            Some(effects::PendingEffect::Promote { state, .. }) => (vec![state], Vec::new()),
-            _ => panic!("a launched chunk resolves to continue or promote"),
-        };
-        assert_eq!(
-            admitted_future_blocks(&executor, &active, &prefilling, &[]),
-            floor,
-            "applying the result neither frees nor double counts the reservation"
-        );
-    }
+    // The frontend aborts request 1 before its first prefill chunk.
+    executor.drop_request(RequestId::new(1)).unwrap();
+    let second = admit_deferred_requests(&mut executor, first.deferred, 0, 32);
+    assert_eq!(ids(&second.pending), vec![2]);
 }
 
 #[test]
@@ -375,7 +295,6 @@ fn prompt_logprobs_requests_run_only_when_their_prompt_fits_the_prefill_bound() 
 
 #[test]
 fn oversized_prompt_logprobs_request_is_rejected_at_admission() {
-    let active: [ActiveRequestState; 0] = [];
     let mk_prompt_logprobs = |id: u64, prompt_len| {
         let mut req = request(prompt_len, 1);
         req.prompt_logprobs = Some(0);
@@ -386,25 +305,14 @@ fn oversized_prompt_logprobs_request_is_rejected_at_admission() {
     };
 
     let outcome = admit_deferred_requests(
+        &mut fake(1024),
         vec![mk_prompt_logprobs(1, 33), mk(2, 64)],
-        &active,
-        &[],
-        &[],
-        16,
-        1024,
-        1024,
-        usize::MAX,
-        64,
+        0,
         32,
-        |_| 0,
     );
 
     assert_eq!(
-        outcome
-            .pending
-            .iter()
-            .map(|r| r.request_id.raw())
-            .collect::<Vec<_>>(),
+        ids(&outcome.pending),
         vec![2],
         "Ordinary oversized prompts can still be admitted and chunked"
     );
@@ -421,24 +329,11 @@ fn oversized_prompt_logprobs_request_is_rejected_at_admission() {
 
 #[test]
 fn page_boundary_lifetime_blocks_gate_admission() {
-    let active: [ActiveRequestState; 0] = [];
     let mk = |id: u64, prompt_len, max_tokens| {
         PendingRequest::from_request(RequestId::new(id), request(prompt_len, max_tokens))
     };
 
-    let under_reserved = admit_deferred_requests(
-        vec![mk(1, 16, 17)],
-        &active,
-        &[],
-        &[],
-        16,
-        2,
-        2,
-        usize::MAX,
-        64,
-        32,
-        |_| 0,
-    );
+    let under_reserved = admit_deferred_requests(&mut fake(2), vec![mk(1, 16, 17)], 0, 32);
     assert!(
         under_reserved.pending.is_empty(),
         "old prompt + max_tokens - 1 arithmetic would admit this request with 2 blocks"
@@ -449,105 +344,13 @@ fn page_boundary_lifetime_blocks_gate_admission() {
         "request needs 3 lifetime blocks: ceil((16 + 17) / 16)"
     );
 
-    let exactly_reserved = admit_deferred_requests(
-        vec![mk(2, 16, 17)],
-        &active,
-        &[],
-        &[],
-        16,
-        3,
-        3,
-        usize::MAX,
-        64,
-        32,
-        |_| 0,
-    );
+    let exactly_reserved = admit_deferred_requests(&mut fake(3), vec![mk(2, 16, 17)], 0, 32);
     assert_eq!(
         exactly_reserved.pending[0].request_id,
         RequestId::new(2),
         "ceil((prompt + max_tokens) / block_size) admits the request"
     );
     assert!(exactly_reserved.rejected.is_empty());
-}
-
-fn kvbm_peak_draw(prompt_len: usize, max_tokens: usize, block_size: usize) -> usize {
-    let pool = BlockPool::new(block_size, 512).expect("test block pool");
-    let base = pool.available_blocks();
-    let mut peak = 0usize;
-    let mut kv = pool.new_request(vec![1; prompt_len], max_tokens, None);
-
-    kv.schedule_prefill(prompt_len, &pool)
-        .expect("schedule prefill");
-    peak = peak.max(base - pool.available_blocks());
-    kv.apply_prefill(100, &pool).expect("apply prefill");
-    peak = peak.max(base - pool.available_blocks());
-
-    for step in 1..max_tokens {
-        kv.schedule_decode(&pool).expect("schedule decode");
-        peak = peak.max(base - pool.available_blocks());
-        kv.apply_decode(100 + step as u32, &pool)
-            .expect("apply decode");
-        peak = peak.max(base - pool.available_blocks());
-    }
-
-    kv.release().expect("release request kv");
-    assert_eq!(
-        pool.available_blocks(),
-        base,
-        "probe must release every block it draws"
-    );
-    peak
-}
-
-#[test]
-fn lifetime_blocks_match_kvbm_peak_draw_at_issue_boundaries() {
-    let block_size = 16;
-    for (prompt_len, max_tokens) in [(16usize, 17usize), (1, 16), (17, 16)] {
-        let reserved = request_lifetime_blocks(prompt_len, max_tokens, block_size);
-        let peak = kvbm_peak_draw(prompt_len, max_tokens, block_size);
-        let old = blocks_needed(
-            prompt_len.saturating_add(max_tokens.saturating_sub(1)),
-            block_size,
-        );
-        assert_eq!(
-            peak, reserved,
-            "prompt={prompt_len} max_tokens={max_tokens}"
-        );
-        assert_eq!(
-            old + 1,
-            peak,
-            "old prompt + max_tokens - 1 arithmetic under-reserved by one block"
-        );
-    }
-
-    let prompt_len = 33usize;
-    let max_tokens = 100usize;
-    let reserved = request_lifetime_blocks(prompt_len, max_tokens, block_size);
-    let peak = kvbm_peak_draw(prompt_len, max_tokens, block_size);
-    let old = blocks_needed(
-        prompt_len.saturating_add(max_tokens.saturating_sub(1)),
-        block_size,
-    );
-    assert_eq!(peak, reserved);
-    assert_eq!(
-        old, reserved,
-        "non-boundary case should not reserve more than the old arithmetic"
-    );
-}
-
-#[test]
-fn lifetime_blocks_never_under_reserve_kvbm_peak_draw() {
-    let block_size = 16;
-    for prompt_len in 1usize..=64 {
-        for max_tokens in 1usize..=64 {
-            let reserved = request_lifetime_blocks(prompt_len, max_tokens, block_size);
-            let peak = kvbm_peak_draw(prompt_len, max_tokens, block_size);
-            assert!(
-                peak <= reserved,
-                "prompt={prompt_len} max_tokens={max_tokens}: peak={peak}, reserved={reserved}"
-            );
-        }
-    }
 }
 
 #[test]
@@ -563,7 +366,7 @@ fn prompt_logprobs_requests_are_never_offered_to_prefetch() {
     };
     let mut deferred = vec![mk(1, true), mk(2, false)];
     let mut loading = Vec::new();
-    offer_prefetch(&mut executor, &mut deferred, &mut loading, 0);
+    offer_prefetch(&mut executor, &mut deferred, &mut loading);
 
     // The plain request is probed; the prompt-scoring request is skipped entirely, so
     // its prefill forwards the whole prompt without parking unspendable KV.

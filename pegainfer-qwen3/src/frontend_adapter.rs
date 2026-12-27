@@ -62,7 +62,6 @@ use crate::scheduler::ActiveRequestState;
 use crate::scheduler::PendingRequest;
 use crate::scheduler::RejectReason as AdmissionReject;
 use crate::scheduler::admit_deferred_requests;
-use crate::scheduler::admitted_future_blocks;
 use crate::scheduler::block_on_loading;
 use crate::scheduler::effects::DecodeEffect;
 use crate::scheduler::effects::PendingEffect;
@@ -672,25 +671,9 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
         // prefetch. Control commands gate generation, so only offer once no
         // control is pending (a prefetch must not race ahead of an adapter
         // load it depends on).
-        let reserve_floor = admitted_future_blocks(
-            &self.executor,
-            &self.active,
-            &self.prefilling,
-            self.inflight_prefills(),
-        );
-        reclaim_ready_prefetch(
-            &mut self.executor,
-            &mut self.deferred,
-            &mut self.loading,
-            reserve_floor,
-        );
+        reclaim_ready_prefetch(&mut self.executor, &mut self.deferred, &mut self.loading);
         if self.pending_control.is_empty() {
-            offer_prefetch(
-                &mut self.executor,
-                &mut self.deferred,
-                &mut self.loading,
-                reserve_floor,
-            );
+            offer_prefetch(&mut self.executor, &mut self.deferred, &mut self.loading);
         }
 
         // 3. Once idle, apply pending control commands before admitting newer
@@ -707,18 +690,7 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
         // driver.
         if self.idle() {
             if !self.loading.is_empty() {
-                let reserve_floor = admitted_future_blocks(
-                    &self.executor,
-                    &self.active,
-                    &self.prefilling,
-                    self.inflight_prefills(),
-                );
-                block_on_loading(
-                    &mut self.executor,
-                    &mut self.deferred,
-                    &mut self.loading,
-                    reserve_floor,
-                );
+                block_on_loading(&mut self.executor, &mut self.deferred, &mut self.loading);
             }
             return Ok(());
         }
@@ -736,18 +708,13 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
             };
             self.reject_pending(rejected, reason, ledger);
         }
+        let occupied_slots =
+            self.active.len() + self.prefilling.len() + self.inflight_prefills().len();
         let admission = admit_deferred_requests(
+            &mut self.executor,
             lora_validation.accepted,
-            &self.active,
-            &self.prefilling,
-            self.inflight_prefills(),
-            self.executor.block_size(),
-            self.executor.available_blocks(),
-            self.executor.max_request_blocks(),
-            self.executor.max_context_tokens(),
-            self.executor.max_decode_batch_size(),
+            occupied_slots,
             self.max_prefill_tokens,
-            |id| self.executor.prefetched_blocks(id),
         );
         for (rejected, reason) in &admission.rejected {
             self.reject_pending(rejected, contract_reject_reason(rejected, *reason), ledger);

@@ -1,12 +1,6 @@
-//! Logical KV block pool, moved here from `pegainfer_kv_cache::pool` as a
-//! strangler migration: `pegainfer-kv-store` is becoming the single owner of
-//! the logical-layer contract, so new wiring imports it from this crate and
-//! talks to kvbm-logical directly instead of going through
-//! `pegainfer-kv-cache`. The original stays in place for its existing
-//! consumers until they migrate. Two parts were dropped in the move because
-//! the store never calls them: the model-forward `KvView` constructors
-//! (`prefill_view`/`decode_view`/`speculative_view`) and the opt-in KV-event
-//! feed (`with_events`); Reservation/Probe do not depend on either.
+//! Logical KV block pool: the one owner of block lifetimes, admission and
+//! prefix reuse for every model line, over kvbm-logical. It holds no GPU
+//! memory and builds no forward-pass view; both belong to the model.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -382,18 +376,14 @@ impl BlockPool {
     /// fold them into the probe's held set, so a following
     /// `new_request().match_and_add_prefix()` reuses the full GPU+CPU prefix.
     ///
-    /// Runs under [`Self::reserve_gate`] and reuses any already-resident block
+    /// Runs under the reserve gate and reuses any already-resident block
     /// before registering, dropping the redundant reservation so
     /// `BlockDuplicationPolicy::Allow` cannot promote a second physical block
     /// below [`Self::entitled_blocks`].
     ///
     /// The probe keeps holding every registered block until the request
     /// prefills, closing the eviction window between registration and re-match.
-    pub(crate) fn commit_loaded_blocks(
-        &self,
-        probe: &mut PrefixProbe,
-        reservation: LoadReservation,
-    ) {
+    pub fn commit_loaded_blocks(&self, probe: &mut PrefixProbe, reservation: LoadReservation) {
         let start = probe.gpu_hit;
         assert!(
             start + reservation.blocks.len() <= probe.seq_hashes.len(),
@@ -442,8 +432,7 @@ pub struct PrefixProbe {
 
 impl PrefixProbe {
     /// Blocks already resident in GPU HBM (the existing prefix-cache hit).
-    #[cfg(test)]
-    fn gpu_hit_blocks(&self) -> usize {
+    pub fn gpu_hit_blocks(&self) -> usize {
         self.gpu_hit
     }
 
@@ -451,7 +440,7 @@ impl PrefixProbe {
     /// a CPU-tier load. They are already out of the free pool and become the
     /// request's cached prefix at prefill, so admission credits them against the
     /// request's block need (avoiding a double-count against `available_blocks`).
-    pub(crate) fn held_blocks(&self) -> usize {
+    pub fn held_blocks(&self) -> usize {
         self.held.len()
     }
 
@@ -482,7 +471,7 @@ impl PrefixProbe {
     /// Content hashes to query the CPU tier with: the blocks past the GPU hit,
     /// capped at the reuse boundary. Empty when the GPU hit already covers
     /// every reusable block (nothing to load — prefill normally).
-    pub(crate) fn cpu_query_hashes(&self) -> Vec<Vec<u8>> {
+    pub fn cpu_query_hashes(&self) -> Vec<Vec<u8>> {
         if self.gpu_hit >= self.cacheable {
             return Vec::new();
         }
@@ -546,7 +535,7 @@ pub struct LoadReservation {
 impl LoadReservation {
     /// Physical page ids the connector loads the leased CPU blocks into, in
     /// lease order (the i-th leased block lands in `page_ids()[i]`).
-    pub(crate) fn page_ids(&self) -> Vec<i32> {
+    pub fn page_ids(&self) -> Vec<i32> {
         self.blocks.iter().map(|b| b.block_id() as i32).collect()
     }
 
@@ -602,6 +591,9 @@ mod entitlement {
         /// position and the dangling token at the end of the sequence still
         /// provisions a page beyond it.
         lifetime_blocks: usize,
+        /// Blocks a prefix hold already keeps out of the free pool for this
+        /// request. Zeroed by the first mutation, which absorbs them.
+        credited: i64,
     }
 
     impl EntitledSeq {
@@ -617,6 +609,7 @@ mod entitlement {
                 gate,
                 admitted: false,
                 lifetime_blocks,
+                credited: 0,
             }
         }
 
@@ -627,7 +620,7 @@ mod entitlement {
 
         /// The un-drawn lifetime remainder this request is owed.
         pub(super) fn remaining(&self) -> i64 {
-            self.lifetime_blocks as i64 - self.resident()
+            self.lifetime_blocks as i64 - self.resident() - self.credited
         }
 
         pub(super) fn is_admitted(&self) -> bool {
@@ -636,11 +629,12 @@ mod entitlement {
 
         /// Declare this request authoritative: from now until retire, the
         /// pool keeps its remainder out of opportunistic reach. Idempotent.
-        pub(super) fn admit(&mut self) {
+        pub(super) fn admit(&mut self, credited_blocks: usize) {
             if self.admitted {
                 return;
             }
             self.admitted = true;
+            self.credited = (credited_blocks as i64).min(self.remaining().max(0));
             self.counter.fetch_add(self.remaining(), Ordering::AcqRel);
         }
 
@@ -660,10 +654,11 @@ mod entitlement {
             }
             let gate = Arc::clone(&self.gate);
             let _gate = gate.lock().expect("reserve gate poisoned");
-            let before = self.resident();
+            let before = self.remaining();
+            self.credited = 0;
             let out = f(&mut self.seq);
             self.counter
-                .fetch_add(before - self.resident(), Ordering::AcqRel);
+                .fetch_add(self.remaining() - before, Ordering::AcqRel);
             out
         }
 
@@ -720,9 +715,10 @@ impl RequestKv {
     /// right now — i.e. a concurrent reserve won the race for these pages
     /// between the caller's budget check and this call; the caller defers and
     /// retries. `credited_blocks` are prefix-held pages that fold into this
-    /// request's resident set on match: already out of `available_blocks`,
-    /// soon to shrink the remainder, so counting them avoids a double
-    /// charge. Idempotent once admitted.
+    /// request's resident set on match. They are already out of
+    /// `available_blocks`, so neither this check nor the entitlement charges
+    /// them again; the caller keeps the hold until the match. Idempotent once
+    /// admitted.
     pub fn try_admit(&mut self, pool: &BlockPool, credited_blocks: usize) -> Result<(), Denied> {
         if self.inner.is_admitted() {
             return Ok(());
@@ -737,7 +733,7 @@ impl RequestKv {
         if pool.available_blocks() + credited_blocks < pool.entitled_blocks() + remaining {
             return Err(Denied::Busy);
         }
-        self.inner.admit();
+        self.inner.admit(credited_blocks);
         Ok(())
     }
 
@@ -1055,7 +1051,7 @@ impl RequestKv {
     /// the free/inactive pool until the copy lands, so a later request can't be
     /// allocated the same slot and overwrite it mid-copy. Drop the guard once
     /// the save reports done.
-    pub(crate) fn assigned_block_guards(&self) -> Vec<KvBlockGuard> {
+    pub fn assigned_block_guards(&self) -> Vec<KvBlockGuard> {
         self.inner
             .seq()
             .inner()
@@ -1066,7 +1062,7 @@ impl RequestKv {
     }
 
     /// Number of leading blocks reused from the GPU prefix cache.
-    pub(crate) fn prefix_matched_blocks(&self) -> usize {
+    pub fn prefix_matched_blocks(&self) -> usize {
         self.inner.seq().inner().prefix_matched_blocks()
     }
 }
@@ -1727,6 +1723,39 @@ mod tests {
         drop(held);
     }
 
+    /// A credited hold is charged once: not while it waits for the match, and
+    /// not after the match folds it into the resident set. A second cached
+    /// request is therefore admitted while the first still waits.
+    #[test]
+    fn credited_blocks_are_not_promised_twice() {
+        // 7 usable blocks. The 49-token prompt caches 3 of them.
+        let pool = BlockPool::new(16, 8);
+        let prompt: Vec<u32> = (0..49).collect();
+        let mut seed = pool.new_request(prompt.clone(), 1, None);
+        seed.schedule_prefill(49, &pool).unwrap();
+        seed.apply_prefill(1, &pool).unwrap();
+        seed.release().unwrap();
+
+        let hold = pool.probe_prefix(prompt.clone(), None);
+        assert_eq!((hold.held_blocks(), pool.available_blocks()), (3, 4));
+
+        // Each request draws ceil((49 + 15) / 16) = 4 blocks, 3 of them held.
+        let mut first = pool.new_request(prompt.clone(), 15, None);
+        first.try_admit(&pool, hold.held_blocks()).unwrap();
+        assert_eq!(pool.unpromised_blocks(), 3);
+        let mut second = pool.new_request(prompt, 15, None);
+        second.try_admit(&pool, hold.held_blocks()).unwrap();
+        assert_eq!(pool.unpromised_blocks(), 2);
+
+        assert_eq!(first.match_and_add_prefix(&pool).unwrap(), 48);
+        assert_eq!(pool.unpromised_blocks(), 2);
+        drop(first);
+        drop(second);
+        assert_eq!(pool.entitled_blocks(), 0);
+        drop(hold);
+        assert_eq!(pool.available_blocks(), 7);
+    }
+
     /// Concurrency fuzz for the Codex-flagged race: reserver threads hammer
     /// the pool while a scheduler thread runs admit → draw → release
     /// lifecycles. The invariant under test is the whole point of the
@@ -2009,9 +2038,8 @@ mod tests {
         reader.release().unwrap();
     }
 
-    /// During the transient window after `try_admit(pool, credited_blocks)` and
-    /// before the admitted request calls `match_and_add_prefix`, `entitled_blocks()`
-    /// temporarily exceeds `available_blocks()` by `credited_blocks`. A concurrent
+    /// Between `try_admit(pool, credited_blocks)` and the admitted request's
+    /// match, a request that took all the headroom leaves none. A concurrent
     /// `probe_prefix` must still keep every zero-cost active prefix hit while
     /// refusing to promote any trailing inactive block.
     #[test]
@@ -2032,12 +2060,12 @@ mod tests {
         assert_eq!(a_hold.gpu_hit_blocks(), 2);
         assert_eq!(pool.available_blocks(), 63);
 
-        // Request A admits with lifetime = 65 blocks and credited_blocks = 2:
-        // temporarily entitled = 65 > available = 63 before A's match_and_add_prefix.
+        // Request A admits with lifetime = 65 blocks and credited_blocks = 2,
+        // so it is promised every one of the 63 available blocks.
         let mut req_a = pool.new_request(vec![1; 16], 64 * 16, None);
         assert!(req_a.try_admit(&pool, 2).is_ok());
         assert_eq!(pool.available_blocks(), 63);
-        assert_eq!(pool.entitled_blocks(), 65);
+        assert_eq!(pool.entitled_blocks(), 63);
 
         // Request B probes [b0 (active), b1 (active), b2 (inactive)]:
         // both active hits must survive and b2 must NOT be promoted.

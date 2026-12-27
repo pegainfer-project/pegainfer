@@ -17,9 +17,8 @@ Last touched: 2026-09
 
 ## Two geometries, two lifetimes
 
-`KvLayout` applies one `num_kv_heads` and one `head_dim` to every layer, and `KvCacheManager` pairs
-one such buffer with one `BlockPool`, so Gemma 4 cannot use that facade. Owning buffers outside it
-is routine: `BlockPool` holds no GPU memory, and glm52's arenas register one width per layer plus a
+`KvLayout` applies one `num_kv_heads` and one `head_dim` to every layer, so Gemma 4 cannot use one
+`KvBuffer` for both groups. A model owning its own buffers is routine: `BlockPool` holds no GPU memory, and glm52's arenas register one width per layer plus a
 narrower one on a layer subset. Copy that shape. What is new is that the two groups want different
 lifetimes — the sliding group to release pages the full-attention group still reads.
 

@@ -3788,11 +3788,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "cudarc",
- "dynamo-kv-hashing",
  "half",
- "kvbm-logical",
  "pegainfer-kernels",
- "serde",
 ]
 
 [[package]]
@@ -3848,6 +3845,7 @@ dependencies = [
  "pegainfer-kernels",
  "pegainfer-kv-cache",
  "pegainfer-kv-offload",
+ "pegainfer-kv-store",
  "pegainfer-qwen3",
  "pegainfer-sample",
  "rand 0.10.1",

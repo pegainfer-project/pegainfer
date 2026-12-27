@@ -17,7 +17,7 @@ The DFlash lane uses independent argmax for plain DFlash, the Markov head for DS
 
 The draft↔verify boundary is a **pure token span**. Hidden states never cross it — they stay inside the proposer (`dflash.rs` / `dflash_lane.rs`). This is what lets the shared core (`speculative.rs`: plans and results; `executor/spec.rs`: commit and rollback) be method-agnostic. The original decision was to **defer the proposer trait** until a second method could inform its shape: a trait with one impl is premature. Sampled DFlash2 keeps its sparse proposal probabilities in the worker lane as well; the shared plans still carry token spans.
 
-Shared core lives in `pegainfer-qwen3/src/speculative.rs`; the transaction wiring is in `pegainfer-qwen3/src/executor/spec.rs`; the KV transaction primitives (`schedule_speculative` / `apply_speculative` / `speculative_view` / `revert_schedule`) are in `pegainfer-kv-cache/src/pool.rs` delegating to kvbm `scheduled.rs`.
+Shared core lives in `pegainfer-qwen3/src/speculative.rs`; the transaction wiring is in `pegainfer-qwen3/src/executor/spec.rs`; the KV transaction primitives (`schedule_speculative` / `apply_speculative` / `revert_schedule`) are in `pegainfer-kv-store/src/pool.rs` delegating to kvbm `scheduled.rs`.
 
 ## Sampled DFlash2
 
@@ -179,7 +179,7 @@ Harness note: pegainfer's `/v1/completions` rejects a per-request `seed` field (
 
 ## GPU memory budget & context limit
 
-DFlash's draft model, its lane scratch, and its paged draft KV pool live **outside** the target's paged `KvCacheManager`, so they must be reserved *before* the target pool is sized or they silently steal from it and OOM under concurrency / long contexts. `DFlashMemoryReservation::from_path` reads the draft `config.json`, then `from_config` splits the footprint by how it scales and the budget charges each in the matching place:
+DFlash's draft model, its lane scratch, and its paged draft KV pool live **outside** the target's paged KV pool, so they must be reserved *before* the target pool is sized or they silently steal from it and OOM under concurrency / long contexts. `DFlashMemoryReservation::from_path` reads the draft `config.json`, then `from_config` splits the footprint by how it scales and the budget charges each in the matching place:
 
 - **Per-token, pool-scaling** (**20 480 B/token**) → folded into `effective_bytes_per_block`, so the *target* block count shrinks while the target pool itself stays allocated at the target-only `bytes_per_block`. This is the one paged draft K/V copy per target token slot (5 draft layers × 2 × 1024 × bf16). There is no per-request mirror: a request carries only its host-side page list, so there is no request-state charge and the shared-prefix fanout ceiling no longer binds.
 - **Fixed, pool-independent** (draft weights ~1.1 GiB, lane-level batched scratch — logits-dominated, plus the K/V staging buffers — materialize scratch with its K/V staging, and the per-decode-slot in-fill pages past `total_blocks`) → added to the KV `margin`. The in-fill page holds the unverified draft block and is never registered in the prefix cache.

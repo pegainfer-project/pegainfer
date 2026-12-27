@@ -12,13 +12,13 @@
   - Maintainer RFC discussion for issue #257 - narrowed the first version to a GPU snapshot cache with one consistency rule for KV and recurrent state.
   - `docs/models/qwen3/prefix-cache.md` - provides the existing rules for block hashes, adapter isolation, final-token recompute, and keeping matched KV alive.
   - `docs/subsystems/runtime/qwen3-kvbm-integration-spec.md` - describes the content-hashed `BlockPool`/`RequestKv` cache adopted by Qwen3.5.
-  - `pegainfer-qwen35/src/{scheduler.rs,prefill.rs,recurrent_state.rs,weights.rs}` and `pegainfer-kv-cache/src/pool.rs` - confirmed request-state flow, snapshot layout, exact-boundary KV operations, and GPU memory reservation.
+  - `pegainfer-qwen35/src/{scheduler.rs,prefill.rs,recurrent_state.rs,weights.rs}` and the shared block pool (now `pegainfer-kv-store/src/pool.rs`) - confirmed request-state flow, snapshot layout, exact-boundary KV operations, and GPU memory reservation.
 - **Relevant history**:
   - The first draft focused on CPU offload but did not say clearly who keeps KV and snapshots consistent. Review narrowed the first version to GPU allocation, lookup, lifetime, and whole-model snapshot creation.
   - The first draft also treated the 64-token GDR tile as a correctness boundary. Resumed prefill works with smaller scheduler chunks, so the safe boundary is a completed whole-model window, not an internal GDR tile.
 - **Plan**:
   1. Add exact-boundary, non-mutating KV probe and attach support.
-  2. Unify Qwen3.5 execution around `KvCacheManager`/`RequestKv` transactions before enabling reuse.
+  2. Unify Qwen3.5 execution around `BlockPool`/`RequestKv` transactions before enabling reuse.
   3. Add a fixed-budget recurrent/conv snapshot pool, joint restore/publication, TP coordination, observability, and validation.
 - **Risks / open questions**:
   - Snapshot copy and cold-prefill costs vary by model shape. The initial 256-token interval is a starting policy, not a proven optimum.
@@ -59,7 +59,7 @@ enum PrefillBackendState {
 kv.kv_position() == rec.seq_len == cursor + step_chunk
 ```
 
-Single-GPU serving, TP serving, and the low-level accuracy executor all use `KvCacheManager`/`RequestKv`, even when the snapshot budget is zero. With zero budget, release resets registered blocks so the disabled mode remains a true cold control.
+Single-GPU serving, TP serving, and the low-level accuracy executor all use `BlockPool`/`RequestKv`, even when the snapshot budget is zero. With zero budget, release resets registered blocks so the disabled mode remains a true cold control.
 
 Joint lookup adds these exact-boundary operations to the shared cache:
 
@@ -139,11 +139,11 @@ Under TP the configured budget applies to each rank. Every rank must allocate th
 
 ## Cache ownership and pinning
 
-`Qwen35PrefixCache` owns the full-attention KV manager and the joint-entry directory. Physical snapshot stores are separate so TP can use one metadata decision with identical slot numbers on every rank:
+`Qwen35PrefixCache` owns the full-attention block pool and the joint-entry directory. Physical snapshot stores are separate so TP can use one metadata decision with identical slot numbers on every rank:
 
 ```rust
 struct Qwen35PrefixCache {
-    kv: KvCacheManager,
+    pool: Arc<BlockPool>,
     snapshots: SnapshotCache,
     stats: PrefixCacheStats,
 }
@@ -255,7 +255,7 @@ LRU selects an unpinned snapshot victim. Correctness depends on pinning and join
 
 TP uses one logical cache decision and rank-local physical storage:
 
-1. The controller owns the only `KvCacheManager`, `RequestKv` map, `SnapshotCache`, and LRU state.
+1. The controller owns the only `BlockPool`, `RequestKv` map, `SnapshotCache`, and LRU state.
 2. Startup validates compatible KV geometry and snapshot-slot counts across ranks.
 3. Logical capacity is capped by the smallest rank-local physical capacity.
 4. The controller broadcasts identical `KvView` page IDs; every worker writes its local KV shard into its own `KvBuffer`.
@@ -279,7 +279,7 @@ This keeps admission, attachment, and eviction deterministic across ranks while 
 
 ## Implementation order
 
-1. Move Qwen3.5 KV management to `KvCacheManager` and `RequestKv`.
+1. Move Qwen3.5 KV management to `BlockPool` and `RequestKv`.
 2. Add fixed-budget recurrent snapshot storage and joint prefix entry management.
 3. Publish snapshots at committed 256-token prefill boundaries.
 4. Add joint KV/snapshot lookup, restore, pinning, and LRU eviction for TP1 and TP.

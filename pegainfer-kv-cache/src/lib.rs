@@ -1,16 +1,11 @@
+//! Physical KV memory for the full-attention models: the page buffer, its
+//! layout, and the page list one forward pass reads. Which pages a request
+//! holds is decided by `pegainfer_kv_store::BlockPool`.
+
 mod buffer;
 mod layout;
-mod manager;
-mod pool;
 mod view;
 
 pub use buffer::KvBuffer;
-pub use kvbm_logical;
 pub use layout::KvLayout;
-pub use manager::KvCacheManager;
-pub use pool::BlockPool;
-pub use pool::KvBlockGuard;
-pub use pool::LoadReservation;
-pub use pool::PrefixProbe;
-pub use pool::RequestKv;
 pub use view::KvView;

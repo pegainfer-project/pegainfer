@@ -82,8 +82,7 @@ pub(super) fn remote_fetch_action<L, E>(
     wait_on_miss: bool,
     park_on_loading: bool,
     query: impl FnOnce() -> Result<QueryView<L>, E>,
-    available_blocks: usize,
-    reserve_floor: usize,
+    unpromised_blocks: usize,
 ) -> RemoteFetchAction<L> {
     if timed_out {
         return RemoteFetchAction::Scratch;
@@ -108,7 +107,7 @@ pub(super) fn remote_fetch_action<L, E>(
     };
     // Blocks promised to admitted requests are off-limits: reserving into
     // them makes a later prefill chunk or decode growth fail allocation.
-    if available_blocks.saturating_sub(reserve_floor) < num_blocks {
+    if unpromised_blocks < num_blocks {
         return RemoteFetchAction::Release(lease);
     }
     RemoteFetchAction::Load(lease, num_blocks)
@@ -134,7 +133,6 @@ mod tests {
             true,
             || unreachable!("post-deadline tick must not query"),
             usize::MAX,
-            0,
         );
         assert_eq!(action, Action::Scratch);
     }
@@ -143,7 +141,7 @@ mod tests {
     #[test]
     fn loading_waits() {
         let action =
-            remote_fetch_action::<u32, ()>(false, false, true, || Ok(QueryView::Loading), 0, 0);
+            remote_fetch_action::<u32, ()>(false, false, true, || Ok(QueryView::Loading), 0);
         assert_eq!(action, Action::Wait);
     }
 
@@ -153,7 +151,7 @@ mod tests {
     #[test]
     fn loading_scratches_when_parking_disabled() {
         let action =
-            remote_fetch_action::<u32, ()>(false, false, false, || Ok(QueryView::Loading), 0, 0);
+            remote_fetch_action::<u32, ()>(false, false, false, || Ok(QueryView::Loading), 0);
         assert_eq!(action, Action::Scratch);
     }
 
@@ -167,7 +165,6 @@ mod tests {
             true,
             || Ok::<_, ()>(ready(None, 0)),
             usize::MAX,
-            0,
         );
         assert_eq!(action, Action::Scratch);
     }
@@ -175,14 +172,8 @@ mod tests {
     /// A query error folds into prefill-from-scratch.
     #[test]
     fn query_error_prefills_from_scratch() {
-        let action = remote_fetch_action::<u32, &str>(
-            false,
-            false,
-            true,
-            || Err("rpc failed"),
-            usize::MAX,
-            0,
-        );
+        let action =
+            remote_fetch_action::<u32, &str>(false, false, true, || Err("rpc failed"), usize::MAX);
         assert_eq!(action, Action::Scratch);
     }
 
@@ -190,44 +181,22 @@ mod tests {
     /// for release — the type makes dropping it silently unrepresentable.
     #[test]
     fn budget_guard_releases_the_lease() {
-        let action = remote_fetch_action(
-            false,
-            false,
-            true,
-            || Ok::<_, ()>(ready(Some(7), 10)),
-            12,
-            3,
-        );
-        assert_eq!(action, Action::Release(7));
-    }
-
-    /// `reserve_floor > available_blocks` must saturate, not underflow.
-    #[test]
-    fn budget_guard_saturates_when_floor_exceeds_available() {
-        let action =
-            remote_fetch_action(false, false, true, || Ok::<_, ()>(ready(Some(7), 1)), 2, 5);
+        let action = remote_fetch_action(false, false, true, || Ok::<_, ()>(ready(Some(7), 10)), 9);
         assert_eq!(action, Action::Release(7));
     }
 
     /// Exactly-at-budget reserves and loads: the guard is strict-less-than.
     #[test]
     fn exact_budget_boundary_loads() {
-        let action =
-            remote_fetch_action(false, false, true, || Ok::<_, ()>(ready(Some(7), 9)), 12, 3);
+        let action = remote_fetch_action(false, false, true, || Ok::<_, ()>(ready(Some(7), 9)), 9);
         assert_eq!(action, Action::Load(7, 9));
     }
 
     /// The normal path: leased hit within budget starts the H2D load.
     #[test]
     fn leased_hit_within_budget_loads() {
-        let action = remote_fetch_action(
-            false,
-            false,
-            true,
-            || Ok::<_, ()>(ready(Some(42), 4)),
-            64,
-            8,
-        );
+        let action =
+            remote_fetch_action(false, false, true, || Ok::<_, ()>(ready(Some(42), 4)), 56);
         assert_eq!(action, Action::Load(42, 4));
     }
 
@@ -241,7 +210,6 @@ mod tests {
             true,
             || Ok::<_, ()>(ready(None, 0)),
             usize::MAX,
-            0,
         );
         assert_eq!(action, Action::Wait);
     }
@@ -256,7 +224,6 @@ mod tests {
             true,
             || Ok::<_, ()>(ready(None, 0)),
             usize::MAX,
-            0,
         );
         assert_eq!(action, Action::Scratch);
     }
@@ -265,14 +232,8 @@ mod tests {
     /// local engine, not a registration race, and never waits.
     #[test]
     fn query_error_never_waits_even_when_remote_expected() {
-        let action = remote_fetch_action::<u32, &str>(
-            false,
-            true,
-            true,
-            || Err("rpc failed"),
-            usize::MAX,
-            0,
-        );
+        let action =
+            remote_fetch_action::<u32, &str>(false, true, true, || Err("rpc failed"), usize::MAX);
         assert_eq!(action, Action::Scratch);
     }
 
@@ -285,7 +246,6 @@ mod tests {
             true,
             || unreachable!("post-deadline tick must not query"),
             usize::MAX,
-            0,
         );
         assert_eq!(action, Action::Scratch);
     }

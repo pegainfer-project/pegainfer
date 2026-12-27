@@ -9,7 +9,11 @@ use pegainfer_kernels::ops::numeric_policy;
 #[cfg(feature = "kernel-call-trace")]
 use pegainfer_kernels::tensor::KernelCall;
 #[cfg(feature = "kernel-call-trace")]
-use pegainfer_kv_cache::RequestKv;
+use pegainfer_kv_cache::KvBuffer;
+#[cfg(feature = "kernel-call-trace")]
+use pegainfer_kv_cache::KvView;
+#[cfg(feature = "kernel-call-trace")]
+use pegainfer_kv_store::BlockPool;
 
 #[cfg(feature = "kernel-call-trace")]
 use crate::batch_decode_buffers::BatchDecodeBuffers;
@@ -46,7 +50,8 @@ pub fn trace_decode_kernel_calls(
         },
     )?;
     let budget = model.kv_budget();
-    let kv_mgr = pegainfer_kv_cache::KvCacheManager::new(
+    let kv_pool = BlockPool::new(budget.block_size, budget.num_blocks);
+    let kv_buffer = KvBuffer::new(
         &model.device_ctx().stream,
         budget.num_layers,
         budget.num_kv_heads,
@@ -71,14 +76,12 @@ pub fn trace_decode_kernel_calls(
     let dummy_prompt_len = if kv_len > 1 { kv_len - 1 } else { 1 };
     let rkvs = (0..batch_size)
         .map(|_| {
-            let mut rkv = kv_mgr
-                .pool()
-                .new_request(vec![0; dummy_prompt_len], 2, None);
-            rkv.schedule_prefill(dummy_prompt_len, kv_mgr.pool())
+            let mut rkv = kv_pool.new_request(vec![0; dummy_prompt_len], 2, None);
+            rkv.schedule_prefill(dummy_prompt_len, &kv_pool)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
-            rkv.apply_prefill(0, kv_mgr.pool())?;
+            rkv.apply_prefill(0, &kv_pool)?;
             // Now kv_position == dummy_prompt_len. Schedule one decode step.
-            rkv.schedule_decode(kv_mgr.pool())
+            rkv.schedule_decode(&kv_pool)
                 .map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok(rkv)
         })
@@ -93,7 +96,7 @@ pub fn trace_decode_kernel_calls(
         model.config().logits_rows,
         batch_size,
         layout.page_size,
-        kv_mgr.pool().padding_block_id(),
+        kv_pool.padding_block_id(),
         model.local_num_attention_heads(),
         model.config().max_position_embeddings,
         model.fused_decode_qkv(),
@@ -110,13 +113,22 @@ pub fn trace_decode_kernel_calls(
         )?;
     }
     let token_ids = vec![0_u32; batch_size];
-    let views: Vec<_> = rkvs.iter().map(RequestKv::decode_view).collect();
+    let views: Vec<_> = rkvs
+        .iter()
+        .map(|rkv| {
+            KvView::new(
+                rkv.step_page_indices(1),
+                rkv.kv_position() + 1,
+                budget.block_size,
+            )
+        })
+        .collect();
     let ((), calls) = call_trace::collect_result(|| {
         model.batch_decode(
             &token_ids,
             &views,
             &vec![None; batch_size],
-            kv_mgr.buffer().buffer(),
+            kv_buffer.buffer(),
             &layout,
             &mut bufs,
             crate::batch_decode::DecodeGraphUse::Serve,

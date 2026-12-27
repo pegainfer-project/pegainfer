@@ -184,7 +184,6 @@ fn resolve_prefill_outputs(
             continue;
         }
 
-        let prompt_len = req.prompt_tokens.len();
         effects.pending.push(PendingEffect::Promote {
             state: ActiveRequestState {
                 request_id: req.request_id,
@@ -192,7 +191,6 @@ fn resolve_prefill_outputs(
                 last_token: result.first_token,
                 generated_count: 1,
                 max_tokens: req.max_tokens,
-                prompt_len,
                 params: req.params,
                 stop_policy: req.stop_policy,
                 logprobs: req.logprobs,

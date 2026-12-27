@@ -7,7 +7,7 @@ use crate::sizing;
 
 /// GPU memory DFlash needs on top of the target KV pool, derived from the draft
 /// config so the KV budget can reserve it *before* the draft model loads (the
-/// draft buffers live outside the paged `KvCacheManager`). Split by how it scales:
+/// draft buffers live outside the target's paged KV pool). Split by how it scales:
 ///
 /// - `kv_bytes_per_token` scales with the KV pool (billed by shrinking the target
 ///   block count): the one paged draft K/V copy per target token slot.

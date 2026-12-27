@@ -188,9 +188,9 @@ fn cpu_tier_restores_evicted_prefix(ex: &mut Qwen3Executor) {
     ex.evict_cached_blocks();
 
     // ── A GPU miss now: the prefetch must restore P from the CPU tier. ──
-    let hit = ex.begin_kv_prefetch(RequestId::new(2), &p, None, 0);
+    let hit = ex.begin_kv_prefetch(RequestId::new(2), &p, None);
     assert!(hit, "P must hit the CPU tier after GPU eviction");
-    let ready = ex.wait_ready_prefetch(0);
+    let ready = ex.wait_ready_prefetch();
     assert!(
         ready.contains(&RequestId::new(2)),
         "prefetch load must settle ready, got {ready:?}"
@@ -240,11 +240,11 @@ fn connector_miss_is_counted(ex: &mut Qwen3Executor) {
     let before = ex.connector_lookup_counters();
 
     assert!(
-        !ex.begin_kv_prefetch(id, &unseen, None, 0),
+        !ex.begin_kv_prefetch(id, &unseen, None),
         "an unseen prefix must not park on a load"
     );
     assert!(
-        ex.wait_ready_prefetch(0).is_empty(),
+        ex.wait_ready_prefetch().is_empty(),
         "a miss leaves no load to settle"
     );
 
@@ -333,12 +333,12 @@ fn gpu_and_cpu_combined_hit(ex: &mut Qwen3Executor) {
     // ── Prefetch `full`: GPU hits blocks 0..3, the host tier must supply the
     // continuation 3..6. A pure GPU hit would not start a load. ──
     let before = ex.connector_lookup_counters();
-    let hit = ex.begin_kv_prefetch(RequestId::new(3), &full, None, 0);
+    let hit = ex.begin_kv_prefetch(RequestId::new(3), &full, None);
     assert!(
         hit,
         "blocks 3..6 must be fetched from the CPU tier beyond the GPU hit"
     );
-    let ready = ex.wait_ready_prefetch(0);
+    let ready = ex.wait_ready_prefetch();
     assert!(
         ready.contains(&RequestId::new(3)),
         "prefetch must settle, got {ready:?}"
@@ -400,10 +400,10 @@ fn local_growth_after_a_partial_load_stays_local(ex: &mut Qwen3Executor) {
     let id = RequestId::new(2);
     let before = ex.connector_lookup_counters();
     assert!(
-        ex.begin_kv_prefetch(id, &full, None, 0),
+        ex.begin_kv_prefetch(id, &full, None),
         "the host tier holds the first 3 blocks"
     );
-    let ready = ex.wait_ready_prefetch(0);
+    let ready = ex.wait_ready_prefetch();
     assert!(ready.contains(&id), "prefetch must settle, got {ready:?}");
 
     // ── While request 2 is parked, request 3 computes `full` and registers
@@ -458,10 +458,10 @@ fn cancelled_after_load_still_counts_its_lookup(ex: &mut Qwen3Executor) {
     let id = RequestId::new(2);
     let before = ex.connector_lookup_counters();
     assert!(
-        ex.begin_kv_prefetch(id, &p, None, 0),
+        ex.begin_kv_prefetch(id, &p, None),
         "P must hit the CPU tier after GPU eviction"
     );
-    let ready = ex.wait_ready_prefetch(0);
+    let ready = ex.wait_ready_prefetch();
     assert!(ready.contains(&id), "prefetch must settle, got {ready:?}");
     assert_eq!(
         lookups_since(ex, before),
