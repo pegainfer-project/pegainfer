@@ -123,10 +123,13 @@ impl TransformerBlock35 {
             )?),
         };
         Ok(Self {
-            input_layernorm: src.tensor_1d(&format!("{prefix}.input_layernorm.weight"))?,
+            input_layernorm: src
+                .tensor_1d(&format!("{prefix}.input_layernorm.weight"), src.hidden)?,
             attn,
-            post_attention_layernorm: src
-                .tensor_1d(&format!("{prefix}.post_attention_layernorm.weight"))?,
+            post_attention_layernorm: src.tensor_1d(
+                &format!("{prefix}.post_attention_layernorm.weight"),
+                src.hidden,
+            )?,
             mlp: MLP35::load(src, prefix)?,
         })
     }
@@ -139,8 +142,8 @@ impl FullAttentionLayer {
             k_proj: src.row_shard_if_needed(&format!("{prefix}.k_proj.weight"), src.kv_rows)?,
             v_proj: src.row_shard_if_needed(&format!("{prefix}.v_proj.weight"), src.kv_rows)?,
             o_proj: src.col_shard_if_needed(&format!("{prefix}.o_proj.weight"), src.q_cols)?,
-            q_norm: src.tensor_1d(&format!("{prefix}.q_norm.weight"))?,
-            k_norm: src.tensor_1d(&format!("{prefix}.k_norm.weight"))?,
+            q_norm: src.tensor_1d(&format!("{prefix}.q_norm.weight"), src.head_dim)?,
+            k_norm: src.tensor_1d(&format!("{prefix}.k_norm.weight"), src.head_dim)?,
         })
     }
 }
@@ -181,6 +184,7 @@ impl LinearAttentionLayer {
                 src.shards,
                 src.weight_map,
                 &format!("{prefix}.norm.weight"),
+                src.linear_value_head_dim,
             )?,
             out_proj: src
                 .col_shard_if_needed(&format!("{prefix}.out_proj.weight"), src.linear_z)?,
@@ -230,6 +234,10 @@ pub(super) struct WeightSource<'a> {
     /// tensors disagree with its `config.json` stops at the loader instead of
     /// reaching a GEMM sized from the config.
     hidden: usize,
+    /// Full-attention head width: the q_norm and k_norm lengths.
+    head_dim: usize,
+    /// Linear-attention value-head width: the gated norm's length.
+    linear_value_head_dim: usize,
     /// Full-attention q_proj rows as per-head [q, gate] chunks.
     gated_q: Shard,
     /// o_proj column shard over the full-attention q dim.
@@ -246,6 +254,7 @@ pub(super) struct WeightSource<'a> {
     linear_qkv: LinearQkvShard,
     /// The same slices in conv1d channel-tap units.
     linear_conv1d: [(usize, usize); 3],
+    linear_conv_kernel_dim: usize,
 }
 
 impl<'a> WeightSource<'a> {
@@ -263,6 +272,8 @@ impl<'a> WeightSource<'a> {
             weight_map,
             geometry,
             hidden: config.hidden_size,
+            head_dim: config.head_dim,
+            linear_value_head_dim: config.linear_value_head_dim,
             gated_q: full_attention_gated_q_shard(config, geometry),
             q_cols: Shard::flat(config.full_attn_q_dim(), geometry),
             kv_rows: Shard::flat(config.full_attn_kv_dim(), geometry),
@@ -271,6 +282,7 @@ impl<'a> WeightSource<'a> {
             linear_z: Shard::flat(config.linear_attn_z_dim(), geometry),
             linear_qkv,
             linear_conv1d: conv1d_shard_segments(linear_qkv, config.linear_conv_kernel_dim),
+            linear_conv_kernel_dim: config.linear_conv_kernel_dim,
         }
     }
 
@@ -278,8 +290,8 @@ impl<'a> WeightSource<'a> {
         load_tensor_2d(self.ctx, self.shards, self.weight_map, name, rows, cols)
     }
 
-    pub(super) fn tensor_1d(&self, name: &str) -> Result<DeviceVec> {
-        load_tensor_1d(self.ctx, self.shards, self.weight_map, name)
+    pub(super) fn tensor_1d(&self, name: &str, len: usize) -> Result<DeviceVec> {
+        load_tensor_1d(self.ctx, self.shards, self.weight_map, name, &[len])
     }
 
     fn row_shard_if_needed(&self, name: &str, shard: Shard) -> Result<DeviceMatrix> {
@@ -318,18 +330,33 @@ impl<'a> WeightSource<'a> {
 
     fn tensor_1d_shard_if_needed(&self, name: &str, shard: Shard) -> Result<DeviceVec> {
         if self.geometry.is_sharded() {
-            load_tensor_1d_stitch(self.ctx, self.shards, self.weight_map, name, &[shard.range])
+            load_tensor_1d_stitch(
+                self.ctx,
+                self.shards,
+                self.weight_map,
+                name,
+                &[shard.range],
+                &[shard.global],
+            )
         } else {
-            self.tensor_1d(name)
+            self.tensor_1d(name, shard.global)
         }
     }
 
     fn tensor_1d_f32_shard_if_needed(&self, name: &str, shard: Shard) -> Result<CudaSlice<f32>> {
         let (offset, len) = shard.range;
         if self.geometry.is_sharded() {
-            load_tensor_1d_f32_shard(self.ctx, self.shards, self.weight_map, name, offset, len)
+            load_tensor_1d_f32_shard(
+                self.ctx,
+                self.shards,
+                self.weight_map,
+                name,
+                offset,
+                len,
+                shard.global,
+            )
         } else {
-            load_tensor_1d_f32(self.ctx, self.shards, self.weight_map, name)
+            load_tensor_1d_f32(self.ctx, self.shards, self.weight_map, name, shard.global)
         }
     }
 
@@ -352,8 +379,9 @@ impl<'a> WeightSource<'a> {
     /// conv1d channels mirror the fused qkv rows, so they stitch with the same
     /// segments scaled into kernel-tap units.
     fn linear_conv1d(&self, name: &str) -> Result<DeviceVec> {
+        let shape = [self.linear_qkv.global, 1, self.linear_conv_kernel_dim];
         if !self.geometry.is_sharded() {
-            return self.tensor_1d(name);
+            return load_tensor_1d(self.ctx, self.shards, self.weight_map, name, &shape);
         }
         load_tensor_1d_stitch(
             self.ctx,
@@ -361,6 +389,7 @@ impl<'a> WeightSource<'a> {
             self.weight_map,
             name,
             &self.linear_conv1d,
+            &shape,
         )
     }
 
