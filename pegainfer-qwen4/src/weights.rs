@@ -383,16 +383,35 @@ fn take_gdn(
     shards: &[SafeTensors],
     weight_map: &HashMap<String, usize>,
     prefix: &str,
+    g: &Geometry,
 ) -> Result<GatedDeltaNet> {
     Ok(GatedDeltaNet {
         in_proj_qkv: loader.take(slots.in_proj_qkv),
         in_proj_z: loader.take(slots.in_proj_z),
         in_proj_b: loader.take(slots.in_proj_b),
         in_proj_a: loader.take(slots.in_proj_a),
-        conv_weight: load_tensor_1d(ctx, shards, weight_map, &format!("{prefix}.conv1d.weight"))?,
+        conv_weight: load_tensor_1d(
+            ctx,
+            shards,
+            weight_map,
+            &format!("{prefix}.conv1d.weight"),
+            &[g.qkv_width(), 1, g.conv_kernel],
+        )?,
         dt_bias: loader.take_vec(slots.dt_bias),
-        a_log: load_tensor_1d_f32(ctx, shards, weight_map, &format!("{prefix}.A_log"))?,
-        norm_weight: load_tensor_1d_f32(ctx, shards, weight_map, &format!("{prefix}.norm.weight"))?,
+        a_log: load_tensor_1d_f32(
+            ctx,
+            shards,
+            weight_map,
+            &format!("{prefix}.A_log"),
+            g.value_heads,
+        )?,
+        norm_weight: load_tensor_1d_f32(
+            ctx,
+            shards,
+            weight_map,
+            &format!("{prefix}.norm.weight"),
+            g.value_dim,
+        )?,
         out_proj: loader.take(slots.out_proj),
     })
 }
@@ -603,6 +622,7 @@ pub(crate) fn load_layer(
             &shards,
             &weight_map,
             &format!("{prefix}linear_attn"),
+            &g,
         )?),
         MixerSlots::Full(slots) => Mixer::Full(take_attention(&mut loader, &slots)),
     };
@@ -862,6 +882,16 @@ fn take_ple(
         norm_key: loader.take_vec(slots.norm_key),
         norm_query: loader.take_vec(slots.norm_query),
         norm_conv: loader.take_vec(slots.norm_conv),
-        conv_weight: load_tensor_1d(ctx, shards, weight_map, &format!("{prefix}.conv1d.weight"))?,
+        conv_weight: load_tensor_1d(
+            ctx,
+            shards,
+            weight_map,
+            &format!("{prefix}.conv1d.weight"),
+            &[
+                config.text.hidden_size * config.text.hc_count,
+                1,
+                config.text.ple_conv_kernel_size,
+            ],
+        )?,
     })
 }

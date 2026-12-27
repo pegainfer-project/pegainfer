@@ -370,6 +370,19 @@ pub fn find_tensor<'a>(
     }
 }
 
+fn ensure_shape(
+    tensor: &safetensors::tensor::TensorView<'_>,
+    name: &str,
+    expected: &[usize],
+) -> Result<()> {
+    anyhow::ensure!(
+        tensor.shape() == expected,
+        "Tensor '{name}' has shape {:?}, config expects {expected:?}",
+        tensor.shape()
+    );
+    Ok(())
+}
+
 fn tensor_bf16_bytes<'d>(
     tensor: &safetensors::tensor::TensorView<'d>,
     name: &str,
@@ -759,11 +772,7 @@ impl<'a> StagedWeightLoader<'a> {
     pub fn vector(&mut self, name: &str, len: usize) -> Result<VecSlotId> {
         self.ensure_recording()?;
         let tensor = find_tensor(self.shards, self.weight_map, name)?;
-        let shape = tensor.shape();
-        anyhow::ensure!(
-            shape.len() == 1 && shape[0] == len,
-            "Tensor '{name}' has shape {shape:?}, config expects [{len}]"
-        );
+        ensure_shape(&tensor, name, &[len])?;
         let src = tensor_bf16_cow(&tensor, name)?;
         let mut data = self.alloc_timed(len, name)?;
         let dst_at = staging::prepare(&self.ctx.stream, bf16_bytes(&src), &mut data, 0)?;
@@ -795,14 +804,18 @@ impl Drop for StagedWeightLoader<'_> {
     }
 }
 
+/// Load a whole BF16 tensor as one flat vector. `shape` is the config-derived
+/// shape the header must match, which may have more than one axis.
 pub fn load_tensor_1d(
     ctx: &DeviceContext,
     shards: &[SafeTensors],
     weight_map: &HashMap<String, usize>,
     name: &str,
+    shape: &[usize],
 ) -> Result<DeviceVec> {
     let tensor = find_tensor(shards, weight_map, name)?;
-    DeviceVec::from_safetensors(ctx, tensor.data())
+    ensure_shape(&tensor, name, shape)?;
+    DeviceVec::from_host(ctx, &tensor_bf16_cow(&tensor, name)?)
 }
 
 pub fn load_tensor_2d(
@@ -953,15 +966,19 @@ pub fn load_tensor_2d_row_stitch(
 }
 
 /// Load a 1D BF16 tensor assembled from multiple element ranges of one source
-/// tensor, stitched in `ranges` order: each entry is (offset, len).
+/// tensor, stitched in `ranges` order: each entry is (offset, len) into the
+/// flattened tensor. `shape` is the config-derived shape of the full source
+/// tensor; the header must match it before any range is taken.
 pub fn load_tensor_1d_stitch(
     ctx: &DeviceContext,
     shards: &[SafeTensors],
     weight_map: &HashMap<String, usize>,
     name: &str,
     ranges: &[(usize, usize)],
+    shape: &[usize],
 ) -> Result<DeviceVec> {
     let tensor = find_tensor(shards, weight_map, name)?;
+    ensure_shape(&tensor, name, shape)?;
     let elems = tensor_bf16_cow(&tensor, name)?;
     let mut total = 0usize;
     for &(offset, len) in ranges {
@@ -984,6 +1001,7 @@ pub fn load_tensor_1d_stitch(
 }
 
 /// Load a 1D F32 element range to GPU (tensor-parallel shard of a 1D weight).
+/// `global_len` is the config-derived length of the full unsharded tensor.
 pub fn load_tensor_1d_f32_shard(
     ctx: &DeviceContext,
     shards: &[SafeTensors],
@@ -991,8 +1009,10 @@ pub fn load_tensor_1d_f32_shard(
     name: &str,
     offset: usize,
     len: usize,
+    global_len: usize,
 ) -> Result<CudaSlice<f32>> {
     let tensor = find_tensor(shards, weight_map, name)?;
+    ensure_shape(&tensor, name, &[global_len])?;
     let elems = tensor_f32_cow(&tensor, name)?;
     if offset + len > elems.len() {
         return Err(anyhow::anyhow!(
@@ -1014,8 +1034,10 @@ pub fn load_tensor_1d_f32(
     shards: &[SafeTensors],
     weight_map: &HashMap<String, usize>,
     name: &str,
+    len: usize,
 ) -> Result<CudaSlice<f32>> {
     let tensor = find_tensor(shards, weight_map, name)?;
+    ensure_shape(&tensor, name, &[len])?;
     let elems = tensor_f32_cow(&tensor, name)?;
     upload_f32(ctx, name, elems.as_ref())
 }
@@ -1134,12 +1156,18 @@ pub fn load_shard_info_fixed(model_path: &str) -> Result<(Vec<String>, HashMap<S
 #[cfg(test)]
 mod tests {
     use std::borrow::Cow;
+    use std::collections::HashMap;
 
     use safetensors::Dtype;
+    use safetensors::SafeTensors;
     use safetensors::tensor::TensorView;
 
     use super::ByteWeightStager;
     use super::DeviceContext;
+    use super::load_tensor_1d;
+    use super::load_tensor_1d_f32;
+    use super::load_tensor_1d_f32_shard;
+    use super::load_tensor_1d_stitch;
     use super::tensor_bf16_cow;
     use super::tensor_f32_cow;
 
@@ -1167,6 +1195,54 @@ mod tests {
             host == expected,
             "staged bytes differ from the expected layout"
         );
+    }
+
+    #[test]
+    fn vector_loads_name_the_tensor_that_disagrees_with_the_config() {
+        let bytes = [0u8; 32];
+        let tensors = [
+            ("norm", Dtype::BF16, vec![4], 8),
+            ("half", Dtype::F16, vec![4], 8),
+            ("conv", Dtype::BF16, vec![2, 1, 4], 16),
+            ("a_log", Dtype::F32, vec![4], 16),
+        ]
+        .map(|(name, dtype, shape, len)| {
+            (name, TensorView::new(dtype, shape, &bytes[..len]).unwrap())
+        });
+        let file = safetensors::serialize(tensors, None).unwrap();
+        let shards = [SafeTensors::deserialize(&file).unwrap()];
+        let map = HashMap::new();
+        let ctx = DeviceContext::new().expect("GPU required for vector load tests");
+
+        let vector = |name, shape: &[usize]| {
+            load_tensor_1d(&ctx, &shards, &map, name, shape).map(|loaded| loaded.len)
+        };
+        assert_eq!(vector("norm", &[4]).unwrap(), 4);
+        assert_eq!(vector("conv", &[2, 1, 4]).unwrap(), 8);
+        let stitch = |shape: &[usize]| {
+            load_tensor_1d_stitch(&ctx, &shards, &map, "conv", &[(0, 2), (4, 2)], shape)
+                .map(|loaded| loaded.len)
+        };
+        assert_eq!(stitch(&[2, 1, 4]).unwrap(), 4);
+        let floats = |len| load_tensor_1d_f32(&ctx, &shards, &map, "a_log", len).map(|v| v.len());
+        assert_eq!(floats(4).unwrap(), 4);
+        let float_shard = |global_len| {
+            load_tensor_1d_f32_shard(&ctx, &shards, &map, "a_log", 2, 2, global_len)
+                .map(|v| v.len())
+        };
+        assert_eq!(float_shard(4).unwrap(), 2);
+
+        for (name, result) in [
+            ("norm", vector("norm", &[8])),
+            ("half", vector("half", &[4])),
+            ("conv", vector("conv", &[4, 1, 2])),
+            ("conv", stitch(&[4, 1, 4])),
+            ("a_log", floats(2)),
+            ("a_log", float_shard(8)),
+        ] {
+            let error = result.expect_err("mismatch must be refused").to_string();
+            assert!(error.contains(&format!("'{name}'")), "{error}");
+        }
     }
 
     #[test]

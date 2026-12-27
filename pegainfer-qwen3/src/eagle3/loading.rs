@@ -5,7 +5,6 @@ use pegainfer_core::rope::RopeTableSpec;
 use pegainfer_core::rope::precompute_rope;
 use pegainfer_core::tensor::DeviceContext;
 use pegainfer_core::tensor::DeviceMatrix;
-use pegainfer_core::tensor::DeviceVec;
 use pegainfer_core::weight_loader::deserialize_shards;
 use pegainfer_core::weight_loader::load_shard_info;
 use pegainfer_core::weight_loader::load_tensor_1d;
@@ -44,14 +43,7 @@ impl Eagle3DraftModel {
         let q_dim = config.num_attention_heads * config.head_dim;
         let kv_dim = config.num_key_value_heads * config.head_dim;
         let inter = config.intermediate_size;
-        let check1d = |v: &DeviceVec, name: &str, len: usize| -> Result<()> {
-            anyhow::ensure!(
-                v.len == len,
-                "EAGLE-3 {name} must be [{len}], got [{}]",
-                v.len
-            );
-            Ok(())
-        };
+        let hidden_vector = |name: &str| load_tensor_1d(ctx, &shards, &weight_map, name, &[hidden]);
 
         // ---- the single "midlayer" decoder block ----
         // q/k/v share `2 * hidden_size` input columns (embed ++ hidden concat).
@@ -121,29 +113,12 @@ impl Eagle3DraftModel {
             inter,
         )?;
 
-        let input_layernorm =
-            load_tensor_1d(ctx, &shards, &weight_map, "midlayer.input_layernorm.weight")?;
-        check1d(&input_layernorm, "input_layernorm", hidden)?;
-        let hidden_norm = load_tensor_1d(ctx, &shards, &weight_map, "midlayer.hidden_norm.weight")?;
-        check1d(&hidden_norm, "hidden_norm", hidden)?;
-        let post_attention_layernorm = load_tensor_1d(
-            ctx,
-            &shards,
-            &weight_map,
-            "midlayer.post_attention_layernorm.weight",
-        )?;
-        check1d(
-            &post_attention_layernorm,
-            "post_attention_layernorm",
-            hidden,
-        )?;
-
         let midlayer = Eagle3Layer {
-            input_layernorm,
-            hidden_norm,
+            input_layernorm: hidden_vector("midlayer.input_layernorm.weight")?,
+            hidden_norm: hidden_vector("midlayer.hidden_norm.weight")?,
             qkv_proj,
             o_proj,
-            post_attention_layernorm,
+            post_attention_layernorm: hidden_vector("midlayer.post_attention_layernorm.weight")?,
             gate_up_proj,
             down_proj,
             q_dim,
@@ -154,8 +129,7 @@ impl Eagle3DraftModel {
         // Capture-compatibility invariant: EAGLE-3 fuses exactly THREE captured
         // target layers (low/mid/high) — `fc` maps `[3 * hidden] -> [hidden]`.
         let fc = load_tensor_2d(ctx, &shards, &weight_map, "fc.weight", hidden, 3 * hidden)?;
-        let norm = load_tensor_1d(ctx, &shards, &weight_map, "norm.weight")?;
-        check1d(&norm, "norm", hidden)?;
+        let norm = hidden_vector("norm.weight")?;
         let lm_head = load_tensor_2d(
             ctx,
             &shards,

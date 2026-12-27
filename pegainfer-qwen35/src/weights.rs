@@ -337,7 +337,7 @@ impl Qwen35Model {
             );
         }
 
-        let norm = src.tensor_1d(&format!("{}.norm.weight", wp))?;
+        let norm = src.tensor_1d(&format!("{}.norm.weight", wp), config.hidden_size)?;
 
         debug!(
             "Precomputing partial RoPE cache (rotary_dim={}, max_position_embeddings={})",

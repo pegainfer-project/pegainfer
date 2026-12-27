@@ -130,7 +130,8 @@ impl DriverRankModel {
                 hidden,
             )?;
             let norm_host = load_tensor_1d_host(shards, weight_map, "model.norm.weight")?;
-            let norm_device = load_tensor_1d(&ctx, shards, weight_map, "model.norm.weight")?;
+            let norm_device =
+                load_tensor_1d(&ctx, shards, weight_map, "model.norm.weight", &[hidden])?;
 
             let mut layers = Vec::with_capacity(config.num_hidden_layers);
             for layer_idx in 0..config.num_hidden_layers {
@@ -139,17 +140,28 @@ impl DriverRankModel {
                 let input_layernorm_host =
                     load_tensor_1d_host(shards, weight_map, &input_layernorm_name)?;
                 let input_layernorm_device =
-                    load_tensor_1d(&ctx, shards, weight_map, &input_layernorm_name)?;
+                    load_tensor_1d(&ctx, shards, weight_map, &input_layernorm_name, &[hidden])?;
                 let post_attention_layernorm_name =
                     format!("{prefix}.post_attention_layernorm.weight");
                 let post_attention_layernorm_host =
                     load_tensor_1d_host(shards, weight_map, &post_attention_layernorm_name)?;
-                let post_attention_layernorm_device =
-                    load_tensor_1d(&ctx, shards, weight_map, &post_attention_layernorm_name)?;
+                let post_attention_layernorm_device = load_tensor_1d(
+                    &ctx,
+                    shards,
+                    weight_map,
+                    &post_attention_layernorm_name,
+                    &[hidden],
+                )?;
                 let attn = format!("{prefix}.self_attn");
                 let kv_a_norm_name = format!("{attn}.kv_a_layernorm.weight");
                 let kv_a_norm_host = load_tensor_1d_host(shards, weight_map, &kv_a_norm_name)?;
-                let kv_a_norm_device = load_tensor_1d(&ctx, shards, weight_map, &kv_a_norm_name)?;
+                let kv_a_norm_device = load_tensor_1d(
+                    &ctx,
+                    shards,
+                    weight_map,
+                    &kv_a_norm_name,
+                    &[config.kv_lora_rank],
+                )?;
                 let attention = AttentionWeights {
                     q_proj: load_tensor_2d(
                         &ctx,
