@@ -4,13 +4,13 @@ use anyhow::Result;
 use cudarc::driver::CudaSlice;
 use log::info;
 use pegainfer_core::cuda_graph::CudaGraphState;
+use pegainfer_core::kv_buffer::KvView;
 use pegainfer_core::ops::build_split_kv_csr;
 use pegainfer_core::tensor::DeviceContext;
 use pegainfer_core::tensor::HiddenStates;
 use pegainfer_kernels::ops::NumericPolicy;
 use pegainfer_kernels::ops::gemm_lt_pin_warmup;
 use pegainfer_kernels::ops::numeric_policy;
-use pegainfer_kv_cache::KvView;
 
 use crate::split_kv::SplitKvConfig;
 
@@ -472,8 +472,8 @@ impl BatchDecodeBuffers {
 
 #[cfg(test)]
 mod tests {
+    use pegainfer_core::kv_buffer::KvView;
     use pegainfer_core::tensor::DeviceContext;
-    use pegainfer_kv_cache::KvView;
 
     use super::BatchDecodeBuffers;
     use super::build_split_kv_csr;

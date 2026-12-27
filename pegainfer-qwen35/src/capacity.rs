@@ -198,12 +198,12 @@ impl ServingCapacity {
             })?;
 
         let num_full_layers = config.num_full_attention_layers();
-        let kv_layout = pegainfer_kv_cache::KvLayout::new(
+        let kv_layout = pegainfer_core::kv_pool::KvLayout::new(
             num_full_layers,
             geometry.local_num_key_value_heads(),
             config.head_dim,
             KV_PAGE_SIZE,
-        );
+        )?;
         let bytes_per_page = kv_layout
             .page_stride
             .checked_mul(std::mem::size_of::<half::bf16>())

@@ -3,6 +3,7 @@
 pub mod cpu_topology;
 pub mod cuda_graph;
 pub mod ffi;
+pub mod kv_buffer;
 pub mod kv_pool;
 pub mod ops;
 pub mod page_pool;

@@ -242,7 +242,7 @@ impl LocalQwen3Lane {
     pub(super) fn record_prefill_dflash_context(
         &mut self,
         requests: &[PrefillStepItem],
-        kv_views: &[pegainfer_kv_cache::KvView],
+        kv_views: &[pegainfer_core::kv_buffer::KvView],
         capture_requested: bool,
         captured_hidden: Option<&HiddenStates>,
     ) -> Result<Vec<RequestId>> {
@@ -331,7 +331,7 @@ impl LocalQwen3Lane {
     pub(super) fn record_verify_dflash_context(
         &mut self,
         requests: &[VerifyStepItem],
-        kv_views: &[pegainfer_kv_cache::KvView],
+        kv_views: &[pegainfer_core::kv_buffer::KvView],
         results: &[VerifyRequestResult],
         captured_hidden: Option<&HiddenStates>,
         verify_round: u64,

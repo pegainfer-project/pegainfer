@@ -22,13 +22,13 @@
 use anyhow::Result;
 use cudarc::driver::CudaSlice;
 use pegainfer_core::cuda_graph::CudaGraphState;
+use pegainfer_core::kv_buffer::KvView;
 use pegainfer_core::kv_pool::KvLayout;
 use pegainfer_core::ops;
 use pegainfer_core::ops::PrefillPagedPlan;
 use pegainfer_core::tensor::HiddenStates;
 use pegainfer_kernels::ops::NumericPolicy;
 use pegainfer_kernels::ops::numeric_policy;
-use pegainfer_kv_cache::KvView;
 
 use crate::batch_decode_buffers::BATCH_BUCKETS;
 use crate::config::PREFILL_ATTENTION_CTA_TILE_Q;
@@ -339,10 +339,7 @@ impl Qwen3Model {
         // Refill the paged plan in place (same host math as the allocating path).
         let page_indices: Vec<Vec<i32>> =
             kv_views.iter().map(|v| v.page_indices().to_vec()).collect();
-        let last_page_lens: Vec<usize> = kv_views
-            .iter()
-            .map(pegainfer_kv_cache::KvView::last_page_len)
-            .collect();
+        let last_page_lens: Vec<usize> = kv_views.iter().map(KvView::last_page_len).collect();
         bufs.plan.update_batch_with_cta_tile_q(
             ctx,
             &page_indices,

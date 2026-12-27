@@ -21,7 +21,7 @@ version = "0.1.0"
 cudarc = { workspace = true }
 half = { workspace = true }
 log = { workspace = true }
-pegainfer-kv-cache = { workspace = true }
+pegainfer-core = { workspace = true }
 pegaflow-core = { git = "https://github.com/novitalabs/pegaflow.git", rev = "14112403bc1d0ed5b44717c0a93743fb0de66fee", default-features = false, features = [
   "rdma",
 ] }

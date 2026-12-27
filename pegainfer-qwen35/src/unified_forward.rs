@@ -13,11 +13,11 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use cudarc::driver::CudaStream;
+use pegainfer_core::kv_buffer::KvBuffer;
+use pegainfer_core::kv_buffer::KvView;
 use pegainfer_core::tensor::HiddenStates;
 use pegainfer_frontend::engine::panic_message;
 use pegainfer_kernels::tensor::StreamOverrideGuard;
-use pegainfer_kv_cache::KvBuffer;
-use pegainfer_kv_cache::KvView;
 
 #[cfg(test)]
 use super::batch_decode_graph::BatchDecodeGraphState;

@@ -261,7 +261,7 @@ jobs:
           ROWS: |
             [
               {"key": "qwen3", "model_name": "Qwen3", "package": "pegainfer-qwen3",
-               "extra_packages": "-p pegainfer-server -p pegainfer-core -p pegainfer-kernels -p pegainfer-kv-cache -p pegainfer-kv-offload -p pegainfer-kv-store -p pegainfer-sample -p pegainfer-bench",
+               "extra_packages": "-p pegainfer-server -p pegainfer-core -p pegainfer-kernels -p pegainfer-kv-offload -p pegainfer-kv-store -p pegainfer-sample -p pegainfer-bench",
                "feature": "", "cuda_sm": "80", "needs_triton": false, "triton_python": "", "needs_nccl": false},
               {"key": "gemma4", "model_name": "Gemma 4", "package": "pegainfer-gemma4",
                "extra_packages": "", "feature": "gemma4", "cuda_sm": "80",

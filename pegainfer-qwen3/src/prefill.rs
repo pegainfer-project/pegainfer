@@ -74,9 +74,9 @@ impl Drop for PrefillTempBin {
         self.synchronize();
     }
 }
+use pegainfer_core::kv_buffer::KvView;
 use pegainfer_core::tensor::DeviceContext;
 use pegainfer_core::tensor::HiddenStates;
-use pegainfer_kv_cache::KvView;
 
 /// Pre-allocated scratch buffers for one prefill forward pass.
 /// Created once per prefill pass, eliminating
@@ -519,10 +519,7 @@ impl Qwen3Model {
         // failure can't strand an in-flight embedding the early return would skip.
         let page_indices: Vec<Vec<i32>> =
             kv_views.iter().map(|v| v.page_indices().to_vec()).collect();
-        let last_page_lens: Vec<usize> = kv_views
-            .iter()
-            .map(pegainfer_kv_cache::KvView::last_page_len)
-            .collect();
+        let last_page_lens: Vec<usize> = kv_views.iter().map(KvView::last_page_len).collect();
         let plan = PrefillPagedPlan::from_raw_batch_with_cta_tile_q(
             &self.ctx,
             &page_indices,

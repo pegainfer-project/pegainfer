@@ -180,7 +180,7 @@ The diagram shows ownership layers. Model engines select the components they nee
 | **Per-model crates** | Weights, scheduler, prefill/decode execution, state layout, and parallel strategy |
 | [`pegainfer-core`](pegainfer-core) / [`pegainfer-sample`](pegainfer-sample) | Shared GPU and weight-loading primitives; batched token selection |
 | [`pegainfer-kernels`](pegainfer-kernels) | Native kernels, FFI, GPU-library integration, and feature-gated AOT builds |
-| **KV infrastructure** | [`pegainfer-kv-store`](pegainfer-kv-store) and the existing [`pegainfer-kv-cache`](pegainfer-kv-cache) / [`pegainfer-kv-offload`](pegainfer-kv-offload) paths; PegaFlow supplies host, SSD, and RDMA storage/transfer |
+| **KV infrastructure** | [`pegainfer-kv-store`](pegainfer-kv-store) and the [`pegainfer-kv-offload`](pegainfer-kv-offload) path Qwen3 uses; PegaFlow supplies host, SSD, and RDMA storage/transfer |
 
 The step-based contract and legacy `EngineHandle` contract currently coexist. See the [frontend architecture](docs/subsystems/frontend/frontend-architecture.md) for the migration boundary and [design direction](docs/roadmap/direction.md) for the reasoning behind model-owned engines.
 

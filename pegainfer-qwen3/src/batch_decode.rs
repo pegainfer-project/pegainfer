@@ -3,12 +3,12 @@
 use anyhow::Result;
 use cudarc::driver::CudaSlice;
 use half::bf16;
+use pegainfer_core::kv_buffer::KvView;
 use pegainfer_core::kv_pool::KvLayout;
 use pegainfer_core::ops;
 use pegainfer_kernels::ops::NumericPolicy;
 use pegainfer_kernels::tensor::KvDim;
 use pegainfer_kernels::tensor::QDim;
-use pegainfer_kv_cache::KvView;
 
 use super::batch_decode_buffers::BATCH_BUCKETS;
 use super::batch_decode_buffers::BatchDecodeBuffers;

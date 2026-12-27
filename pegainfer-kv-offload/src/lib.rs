@@ -1,6 +1,6 @@
 //! In-process KV cache offload bridge between pegainfer and pegaflow.
 //!
-//! pegainfer owns the GPU paged-KV (`pegainfer-kv-cache::KvBuffer`, page-first
+//! pegainfer owns the GPU paged-KV (`pegainfer_core::kv_buffer::KvBuffer`, page-first
 //! layout) and the logical prefix cache (kvbm `BlockPool`). pegaflow owns the
 //! deeper tiers (host pinned memory, SSD, RDMA). [`OffloadEngine`] is the
 //! connector "brain" that moves blocks between them and decides when.

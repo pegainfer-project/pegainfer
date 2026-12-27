@@ -20,7 +20,7 @@ use pegaflow_core::EngineError;
 use pegaflow_core::LayerSave;
 use pegaflow_core::PrefetchStatus;
 use pegaflow_core::QueryLeaseId;
-use pegainfer_kv_cache::KvBuffer;
+use pegainfer_core::kv_buffer::KvBuffer;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 

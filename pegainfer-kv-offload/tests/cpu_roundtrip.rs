@@ -14,7 +14,7 @@
 use cudarc::driver::CudaContext;
 use cudarc::driver::result;
 use half::bf16;
-use pegainfer_kv_cache::KvBuffer;
+use pegainfer_core::kv_buffer::KvBuffer;
 use pegainfer_kv_offload::OffloadConfig;
 use pegainfer_kv_offload::OffloadEngine;
 use pegainfer_kv_offload::QueryOutcome;
