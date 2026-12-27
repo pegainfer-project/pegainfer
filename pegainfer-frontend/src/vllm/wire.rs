@@ -181,6 +181,41 @@ pub(crate) fn unsupported_request_params(params: &EngineCoreSamplingParams) -> O
             params.repetition_penalty
         ));
     }
+    let unserved = [
+        (
+            "structured output (response_format, structured_outputs)",
+            params.structured_outputs.is_some(),
+        ),
+        (
+            "logit_bias",
+            params
+                .logit_bias
+                .as_ref()
+                .is_some_and(|biases| biases.values().any(|&bias| bias != 0.0)),
+        ),
+        ("allowed_token_ids", params.allowed_token_ids.is_some()),
+        ("bad_words", params.bad_words_token_ids.is_some()),
+        (
+            "thinking_token_budget",
+            params.thinking_token_budget.is_some(),
+        ),
+        (
+            "repetition_detection",
+            params.repetition_detection.is_some(),
+        ),
+        ("logprob_token_ids", params.logprob_token_ids.is_some()),
+        (
+            "prompt_logprob_token_ids",
+            params.prompt_logprob_token_ids.is_some(),
+        ),
+        (
+            "prompt_logprob_start",
+            params.prompt_logprob_start.is_some_and(|start| start != 0),
+        ),
+    ];
+    if let Some((name, _)) = unserved.iter().find(|(_, requested)| *requested) {
+        return Some(format!("{name} is not supported yet"));
+    }
     // The server lowers the client's ec_transfer_params into extra_args, and
     // this engine has no encoder cache connector to hand it to.
     if let Some(ec) = params
@@ -426,6 +461,46 @@ mod tests {
         params.presence_penalty = 0.0;
         params.repetition_penalty = 1.2;
         assert!(unsupported_request_params(&params).is_some());
+        params.repetition_penalty = 1.0;
+
+        // Zero biases and a scoring start at the first row ask for nothing.
+        params.logit_bias = Some(HashMap::from([(7, 0.0)]));
+        params.prompt_logprob_start = Some(0);
+        assert_eq!(unsupported_request_params(&params), None);
+
+        let refused = |set: fn(&mut EngineCoreSamplingParams)| {
+            let mut params = EngineCoreSamplingParams::for_test();
+            set(&mut params);
+            unsupported_request_params(&params).expect("must refuse")
+        };
+        for (name, message) in [
+            (
+                "logit_bias",
+                refused(|p| p.logit_bias = Some(HashMap::from([(7, -100.0)]))),
+            ),
+            (
+                "allowed_token_ids",
+                refused(|p| p.allowed_token_ids = Some(vec![7])),
+            ),
+            (
+                "bad_words",
+                refused(|p| p.bad_words_token_ids = Some(vec![vec![7]])),
+            ),
+            (
+                "thinking_token_budget",
+                refused(|p| p.thinking_token_budget = Some(0)),
+            ),
+            (
+                "logprob_token_ids",
+                refused(|p| p.logprob_token_ids = Some(vec![7])),
+            ),
+            (
+                "prompt_logprob_start",
+                refused(|p| p.prompt_logprob_start = Some(1)),
+            ),
+        ] {
+            assert!(message.contains(name), "{message}");
+        }
     }
 
     #[test]

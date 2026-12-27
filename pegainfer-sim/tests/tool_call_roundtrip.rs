@@ -24,6 +24,7 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use anyhow::bail;
+use pegainfer_frontend::engine::RequestFeatures;
 use pegainfer_frontend::vllm::ParserSelection;
 use pegainfer_sim::SimulatedEngineConfig;
 use pegainfer_sim::start_engine;
@@ -148,6 +149,56 @@ async fn streaming_tool_call_reassembles_across_chunks() -> Result<()> {
     })?;
     if parsed["location"] != json!("SF") {
         bail!("streamed arguments location != SF: {parsed}");
+    }
+
+    server.shutdown().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_output_constraints_are_refused_while_tool_requests_are_served() -> Result<()> {
+    let server = ToolCallSimServer::spawn().await?;
+    let client = test_client()?;
+    let post = |body: Value| {
+        client
+            .post(format!("{}/v1/chat/completions", server.base_url))
+            .json(&body)
+            .send()
+    };
+
+    // vllm-chat builds a grammar of its own for both of these.
+    let mut required = chat_request(false);
+    required["tool_choice"] = json!("required");
+    let mut strict = chat_request(false);
+    strict["tools"][0]["function"]["strict"] = json!(true);
+    for body in [required, strict] {
+        let response: Value = post(body).await?.error_for_status()?.json().await?;
+        let tool_call = &response["choices"][0]["message"]["tool_calls"][0];
+        assert_tool_call_is_get_weather_sf(tool_call, &response)?;
+    }
+
+    let schema = json!({"type": "object", "properties": {"city": {"type": "string"}}});
+    for (field, value) in [
+        ("response_format", json!({"type": "json_object"})),
+        (
+            "response_format",
+            json!({"type": "json_schema", "json_schema": {"name": "city", "schema": schema}}),
+        ),
+        ("structured_outputs", json!({"regex": "[a-z]+"})),
+    ] {
+        for with_tools in [false, true] {
+            let mut body = chat_request(false);
+            if !with_tools {
+                let fields = body.as_object_mut().expect("chat request is an object");
+                fields.remove("tools");
+                fields.remove("tool_choice");
+            }
+            body[field] = value.clone();
+            let response = post(body).await?;
+            assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+            let payload: Value = response.json().await?;
+            let message = payload["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("structured output"), "{payload}");
+        }
     }
 
     server.shutdown().await
@@ -303,7 +354,9 @@ impl ToolCallSimServer {
         let shutdown = CancellationToken::new();
         let server_shutdown = shutdown.clone();
         let engine = start_engine(
-            &SimulatedEngineConfig::new(0.0, 1000.0, 0.0, 0)?.with_scripted_completion(script),
+            &SimulatedEngineConfig::new(0.0, 1000.0, 0.0, 0)?
+                .with_scripted_completion(script)
+                .with_features(RequestFeatures::ALL),
         );
         let model_path = model_dir.path().to_path_buf();
         let mut task = tokio::spawn(async move {
