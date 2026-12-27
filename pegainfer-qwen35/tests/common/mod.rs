@@ -25,7 +25,10 @@ use vllm_text::tokenizer::TiktokenTokenizer;
 
 pub(crate) mod model_fixture;
 
+#[allow(unused_imports)]
 pub(crate) use model_fixture::model_path_or_skip;
+#[allow(unused_imports)]
+pub(crate) use model_fixture::required_model_path;
 
 #[allow(dead_code)]
 pub(crate) fn request(

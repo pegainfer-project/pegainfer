@@ -15,6 +15,7 @@ pub(crate) use crate::test_fixture_common::RequestGuard;
 pub(crate) use crate::test_fixture_common::load_tokenizer;
 pub(crate) use crate::test_fixture_common::model_path_or_skip;
 pub(crate) use crate::test_fixture_common::request;
+pub(crate) use crate::test_fixture_common::required_model_path;
 pub(crate) use crate::test_fixture_common::tp2_device_ordinals;
 use crate::weights::ModelRuntimeConfig;
 use crate::weights::Qwen35Model;

@@ -405,14 +405,12 @@ fn warm_hinted_turn_still_stops_at_history_boundary() {
 }
 
 fn restore_during_live_decode(
+    model_path: &str,
     tp_size: usize,
     cuda_graph: bool,
     overlap: pegainfer_qwen35::Qwen35DecodeOverlap,
 ) {
-    let Some(model_path) = model_path_or_skip() else {
-        return;
-    };
-    let tokenizer = common::load_tokenizer(&model_path);
+    let tokenizer = common::load_tokenizer(model_path);
     let prompt = prompt_tokens(
         &tokenizer,
         "Joint prefix restore must preserve logits while another request decodes. ",
@@ -420,7 +418,7 @@ fn restore_during_live_decode(
     );
     let start_engine = || {
         pegainfer_qwen35::launch_with_options(
-            Path::new(&model_path),
+            Path::new(model_path),
             Qwen35LaunchOptions::new(0, tp_size, cuda_graph, 2, 2, 1024, 128),
             overlap,
         )
@@ -473,27 +471,43 @@ fn restore_during_live_decode(
 
 #[test]
 fn async_prefill_prefix_restore_during_live_decode() {
-    restore_during_live_decode(1, true, pegainfer_qwen35::Qwen35DecodeOverlap::SharedSm);
+    let Some(model_path) = model_path_or_skip() else {
+        return;
+    };
+    restore_during_live_decode(
+        &model_path,
+        1,
+        true,
+        pegainfer_qwen35::Qwen35DecodeOverlap::SharedSm,
+    );
 }
 
 #[test]
 #[ignore = "requires two CUDA devices and Qwen3.5 weights"]
 fn tp2_prefix_restore_during_mixed_step() {
-    restore_during_live_decode(2, false, pegainfer_qwen35::Qwen35DecodeOverlap::Off);
+    restore_during_live_decode(
+        &common::required_model_path(),
+        2,
+        false,
+        pegainfer_qwen35::Qwen35DecodeOverlap::Off,
+    );
 }
 
 #[test]
 #[ignore = "requires two CUDA devices and Qwen3.5 weights"]
 fn tp2_graph_prefix_restore_during_mixed_step() {
-    restore_during_live_decode(2, true, pegainfer_qwen35::Qwen35DecodeOverlap::Off);
+    restore_during_live_decode(
+        &common::required_model_path(),
+        2,
+        true,
+        pegainfer_qwen35::Qwen35DecodeOverlap::Off,
+    );
 }
 
 #[test]
 #[ignore = "requires one CUDA device and Qwen3.5 weights"]
 fn single_gpu_host_snapshot_spill_and_hit() {
-    let Some(model_path) = model_path_or_skip() else {
-        return;
-    };
+    let model_path = common::required_model_path();
     // 64 MiB is one 4B GPU snapshot; 64 MiB of host is one host slot. A second
     // distinct prefix spills the first, and the third request restores it.
     let mut handle = start_engine_with_host(&model_path, 64, 64);

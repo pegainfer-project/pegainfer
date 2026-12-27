@@ -714,10 +714,10 @@ fn build_tp2_executor(model_path: &str) -> Qwen35TpExecutor {
         .expect("build Qwen3.5 TP2 logits executor")
 }
 
-/// TP2 executor with CUDA Graph requested. Returns `None` when the loaded
-/// model's TP-local decode GQA group has no compiled kernel — the P2c gate
-/// keeps that path eager, so there is no graph to gate on.
-fn build_tp2_graph_executor(model_path: &str, label: &str) -> Option<Qwen35TpExecutor> {
+/// TP2 executor with CUDA Graph requested. Fails when the loaded model's
+/// TP-local decode GQA group has no compiled kernel: that path stays eager, so
+/// the graph gate would check nothing.
+fn build_tp2_graph_executor(model_path: &str) -> Qwen35TpExecutor {
     let devices = common::tp2_device_ordinals();
     let ex = Qwen35TpExecutor::from_runtime_with_capacity(
         model_path,
@@ -726,13 +726,11 @@ fn build_tp2_graph_executor(model_path: &str, label: &str) -> Option<Qwen35TpExe
         MAX_EXECUTOR_BATCH,
     )
     .expect("build Qwen3.5 TP2 graph logits executor");
-    if !ex.graph_enabled() {
-        eprintln!(
-            "qwen35 hf_golden_gate [{label}]: CUDA Graph gated off (uncompiled TP-local decode GQA group); skipping"
-        );
-        return None;
-    }
-    Some(ex)
+    assert!(
+        ex.graph_enabled(),
+        "this model's TP2 decode GQA group has no compiled graph kernel"
+    );
+    ex
 }
 
 /// Mid-batch drop with slot compaction under TP: prefill `seqs`, decode one
@@ -1168,9 +1166,7 @@ fn run_long_golden(acceptance: &common::GdnAcceptance) {
 #[test]
 #[ignore = "requires two CUDA devices, NCCL, and Qwen3.5 weights"]
 fn pega_logprobs_match_hf_golden_within_qwen35_tolerance_tp2() {
-    let Some(model_path) = common::model_path_or_skip("pega_logprobs_match_hf_golden_tp2") else {
-        return;
-    };
+    let model_path = common::required_model_path();
     let golden = Golden::load_for(&model_path, false).expect("golden prerequisite");
     check_fixture_metadata(
         &model_path,
@@ -1198,10 +1194,7 @@ fn pega_logprobs_match_hf_golden_within_qwen35_tolerance_tp2() {
 #[test]
 #[ignore = "requires two CUDA devices, NCCL, and Qwen3.5 weights"]
 fn pega_logprobs_match_hf_long_golden_within_qwen35_tolerance_tp2() {
-    let Some(model_path) = common::model_path_or_skip("pega_logprobs_match_hf_long_golden_tp2")
-    else {
-        return;
-    };
+    let model_path = common::required_model_path();
     let golden = Golden::load_for(&model_path, true).expect("golden prerequisite");
     check_fixture_metadata(
         &model_path,
@@ -1228,10 +1221,7 @@ fn pega_logprobs_match_hf_long_golden_within_qwen35_tolerance_tp2() {
 #[test]
 #[ignore = "requires two CUDA devices, NCCL, and Qwen3.5 weights"]
 fn pega_logprobs_match_hf_golden_within_qwen35_tolerance_tp2_graph() {
-    let Some(model_path) = common::model_path_or_skip("pega_logprobs_match_hf_golden_tp2_graph")
-    else {
-        return;
-    };
+    let model_path = common::required_model_path();
     let golden = Golden::load_for(&model_path, false).expect("golden prerequisite");
     check_fixture_metadata(
         &model_path,
@@ -1242,9 +1232,7 @@ fn pega_logprobs_match_hf_golden_within_qwen35_tolerance_tp2_graph() {
     report_fixture_shape(&golden);
     let all: Vec<usize> = (0..golden.num_seqs).collect();
 
-    let Some(mut ex) = build_tp2_graph_executor(&model_path, "TP2 graph") else {
-        return;
-    };
+    let mut ex = build_tp2_graph_executor(&model_path);
     let (stats, fp1) = run_tp(&golden, &mut ex, &all, false);
     report_and_assert("TP2 sequential graph", &stats);
     let (_, fp2) = run_tp(&golden, &mut ex, &all, false);

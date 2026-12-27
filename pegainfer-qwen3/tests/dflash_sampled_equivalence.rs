@@ -27,8 +27,7 @@
 //!
 //! Requires a CUDA GPU, Qwen3-4B weights, and the DFlash drafter. Set
 //! `PEGAINFER_TEST_MODEL_PATH` (target) and `PEGAINFER_DFLASH_TEST_MODEL_PATH`
-//! (drafter, including native DFlash2). Explicit paths must load successfully;
-//! an unconfigured local run skips when the default weights are absent. Knobs:
+//! (drafter, including native DFlash2); missing weights fail the gates. Knobs:
 //! `PEGAINFER_EQ_RUNS` (default 256 per arm), `PEGAINFER_EQ_BATCH` (default
 //! 16 concurrent identical requests per wave — the arms see the same batch
 //! shapes), `PEGAINFER_EQ_OUT` (optional JSON dump of every token matrix, for
@@ -108,34 +107,21 @@ type ConfigTokens = Vec<Vec<Vec<u32>>>;
 /// Serialize engine-holding test bodies — one engine resident at a time.
 static GPU: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn target_path_or_skip() -> Option<String> {
-    match std::env::var("PEGAINFER_TEST_MODEL_PATH") {
-        Ok(path) => Some(path),
-        Err(_) if Path::new(MODEL_PATH).join("config.json").exists() => {
-            Some(MODEL_PATH.to_string())
-        }
-        Err(_) => {
-            eprintln!(
-                "skipping sampled-equivalence gate: {MODEL_PATH}/config.json missing; set PEGAINFER_TEST_MODEL_PATH"
-            );
-            None
-        }
-    }
-}
-
-fn draft_path_or_skip() -> Option<String> {
-    match std::env::var("PEGAINFER_DFLASH_TEST_MODEL_PATH") {
-        Ok(path) => Some(path),
-        Err(_) if Path::new(DRAFT_PATH).join("config.json").exists() => {
-            Some(DRAFT_PATH.to_string())
-        }
-        Err(_) => {
-            eprintln!(
-                "skipping sampled-equivalence gate: {DRAFT_PATH}/config.json missing; set PEGAINFER_DFLASH_TEST_MODEL_PATH"
-            );
-            None
-        }
-    }
+/// Target and drafter paths. Every gate here is `#[ignore]`, so it runs only
+/// when someone asks for it, and missing weights fail it.
+fn required_paths() -> (String, String) {
+    let required = |env: &str, default: &str| {
+        let path = std::env::var(env).unwrap_or_else(|_| default.to_string());
+        assert!(
+            Path::new(&path).join("config.json").is_file(),
+            "{path}/config.json is missing; set {env}"
+        );
+        path
+    };
+    (
+        required("PEGAINFER_TEST_MODEL_PATH", MODEL_PATH),
+        required("PEGAINFER_DFLASH_TEST_MODEL_PATH", DRAFT_PATH),
+    )
 }
 
 fn env_knob(name: &str, default: usize) -> usize {
@@ -500,9 +486,7 @@ fn dump_json(path: &str, arms: [(&str, &[ConfigTokens]); 2]) {
 #[ignore = "GPU equivalence gate — needs Qwen3-4B + DFlash weights and ~20 GiB VRAM headroom"]
 fn dflash_sampled_equivalence_gate() {
     let _gpu = GPU.lock().unwrap();
-    let (Some(model_path), Some(draft_path)) = (target_path_or_skip(), draft_path_or_skip()) else {
-        return;
-    };
+    let (model_path, draft_path) = required_paths();
     let runs = env_knob("PEGAINFER_EQ_RUNS", 256);
     let batch = env_knob("PEGAINFER_EQ_BATCH", 16);
 
@@ -557,9 +541,7 @@ fn dflash_sampled_equivalence_gate() {
 #[ignore = "GPU null check — needs Qwen3-4B + DFlash weights"]
 fn dflash_sampled_equivalence_null_check() {
     let _gpu = GPU.lock().unwrap();
-    let (Some(model_path), Some(draft_path)) = (target_path_or_skip(), draft_path_or_skip()) else {
-        return;
-    };
+    let (model_path, draft_path) = required_paths();
     let runs = env_knob("PEGAINFER_EQ_RUNS", 256);
     let batch = env_knob("PEGAINFER_EQ_BATCH", 16);
 
@@ -589,9 +571,7 @@ fn dflash_sampled_equivalence_null_check() {
 #[ignore = "GPU seeded-determinism gate — needs Qwen3-4B + DFlash weights"]
 fn dflash_sampled_seeded_determinism() {
     let _gpu = GPU.lock().unwrap();
-    let (Some(model_path), Some(draft_path)) = (target_path_or_skip(), draft_path_or_skip()) else {
-        return;
-    };
+    let (model_path, draft_path) = required_paths();
     let tokenizer = common::load_tokenizer(&model_path);
     let engine = EngineHarness::new(
         pegainfer_qwen3::launch(

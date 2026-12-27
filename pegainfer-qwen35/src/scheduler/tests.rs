@@ -779,11 +779,7 @@ fn finish_one(
 #[test]
 #[ignore = "requires two CUDA devices and Qwen3.5 weights"]
 fn tp2_scheduler_runs_forced_mixed_steps() {
-    let Some(model_path) =
-        crate::test_fixture::model_path_or_skip("tp2_scheduler_runs_forced_mixed_steps")
-    else {
-        return;
-    };
+    let model_path = crate::test_fixture::required_model_path();
     let mut engine = start_tp_with_capacity(
         &model_path,
         42,
@@ -845,11 +841,7 @@ fn tp2_scheduler_runs_forced_mixed_steps() {
 #[test]
 #[ignore = "requires two CUDA devices and Qwen3.5 weights"]
 fn tp2_host_snapshot_spill_and_hit() {
-    let Some(model_path) =
-        crate::test_fixture::model_path_or_skip("tp2_host_snapshot_spill_and_hit")
-    else {
-        return;
-    };
+    let model_path = crate::test_fixture::required_model_path();
     // 64 MiB is two GPU snapshots for Qwen3.5-4B TP2. Three distinct
     // prefixes force one GPU snapshot into the host slab; re-requesting the
     // first prefix then has to restore from host.
