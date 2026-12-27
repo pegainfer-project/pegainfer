@@ -2074,11 +2074,7 @@ mod tests {
     #[test]
     #[ignore = "requires two CUDA devices and Qwen3.5 weights"]
     fn tp2_drop_expectations_detect_rank_lifecycle_divergence() {
-        let Some(model_path) = crate::test_fixture::model_path_or_skip(
-            "tp2_drop_expectations_detect_rank_lifecycle_divergence",
-        ) else {
-            return;
-        };
+        let model_path = crate::test_fixture::required_model_path();
         let mut executor =
             Qwen35TpExecutor::from_runtime_with_capacity(&model_path, false, &[0, 1], 1)
                 .expect("start TP2 executor");
@@ -2129,11 +2125,7 @@ mod tests {
     #[test]
     #[ignore = "requires two CUDA devices and Qwen3.5 weights"]
     fn tp2_partial_dispatch_gate_prevents_rank_local_mutation() {
-        let Some(model_path) = crate::test_fixture::model_path_or_skip(
-            "tp2_partial_dispatch_gate_prevents_rank_local_mutation",
-        ) else {
-            return;
-        };
+        let model_path = crate::test_fixture::required_model_path();
         let executor = Qwen35TpExecutor::from_runtime_with_capacity(&model_path, false, &[0, 1], 1)
             .expect("start TP2 executor");
         let chunk = TpPrefillChunkItem::new(RequestId::new(410), vec![151_646, 9707], None, true);
@@ -2153,11 +2145,7 @@ mod tests {
     #[test]
     #[ignore = "requires two CUDA devices and Qwen3.5 weights"]
     fn tp2_worker_receiver_disconnect_poisons_without_snapshot_claim() {
-        let Some(model_path) = crate::test_fixture::model_path_or_skip(
-            "tp2_worker_receiver_disconnect_poisons_without_snapshot_claim",
-        ) else {
-            return;
-        };
+        let model_path = crate::test_fixture::required_model_path();
         let mut executor =
             Qwen35TpExecutor::from_runtime_with_capacity(&model_path, false, &[0, 1], 1)
                 .expect("start TP2 executor");
@@ -2189,11 +2177,7 @@ mod tests {
     #[test]
     #[ignore = "requires two CUDA devices and Qwen3.5 weights"]
     fn tp2_invalid_prefill_plan_does_not_begin_earlier_requests() {
-        let Some(model_path) = crate::test_fixture::model_path_or_skip(
-            "tp2_invalid_prefill_plan_does_not_begin_earlier_requests",
-        ) else {
-            return;
-        };
+        let model_path = crate::test_fixture::required_model_path();
         let mut executor =
             Qwen35TpExecutor::from_runtime_with_capacity(&model_path, false, &[0, 1], 2)
                 .expect("start TP2 executor");
@@ -2228,11 +2212,7 @@ mod tests {
     #[test]
     #[ignore = "requires two CUDA devices and Qwen3.5 weights"]
     fn tp2_unified_step_advances_prefill_and_decode_together() {
-        let Some(model_path) = crate::test_fixture::model_path_or_skip(
-            "tp2_unified_step_advances_prefill_and_decode_together",
-        ) else {
-            return;
-        };
+        let model_path = crate::test_fixture::required_model_path();
         let mut executor =
             Qwen35TpExecutor::from_runtime_with_capacity(&model_path, false, &[0, 1], 2)
                 .expect("start TP2 executor");
@@ -2298,11 +2278,7 @@ mod tests {
     fn tp2_drop_all_restores_complete_request_capacity() {
         const CONFIGURED_MAX_BATCH: usize = 2;
 
-        let Some(model_path) = crate::test_fixture::model_path_or_skip(
-            "tp2_drop_all_restores_complete_request_capacity",
-        ) else {
-            return;
-        };
+        let model_path = crate::test_fixture::required_model_path();
         let mut executor = Qwen35TpExecutor::from_runtime_with_capacity(
             &model_path,
             false,
@@ -2393,11 +2369,7 @@ mod tests {
     fn tp2_readmission_matches_clean_first_token_artifact() {
         const REQUESTED_LOGPROBS: usize = 5;
 
-        let Some(model_path) = crate::test_fixture::model_path_or_skip(
-            "tp2_readmission_matches_clean_first_token_artifact",
-        ) else {
-            return;
-        };
+        let model_path = crate::test_fixture::required_model_path();
         let mut executor =
             Qwen35TpExecutor::from_runtime_with_capacity(&model_path, false, &[0, 1], 1)
                 .expect("start TP2 executor");

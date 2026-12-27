@@ -155,9 +155,9 @@ The tests exercise different ownership boundaries:
   concurrency and logprobs. Historical dependent multi-turn evidence is
   retained in the [TP2 serving benchmark](../../benchmarks/qwen35-tp2-phase2a-multiturn.md).
 
-The shared model-fixture resolver uses `PEGAINFER_TEST_MODEL_PATH`; an absent or invalid
-fixture emits `SKIP`, which is not a GPU pass. TP2 tests are ignored by
-default and use `PEGAINFER_TEST_TP_DEVICES` (two distinct ordinals, default
+The shared model-fixture resolver uses `PEGAINFER_TEST_MODEL_PATH`. With an absent or
+invalid fixture, tests in the default run emit `SKIP`, which is not a GPU pass,
+and ignored tests fail. TP2 tests are ignored by default and use `PEGAINFER_TEST_TP_DEVICES` (two distinct ordinals, default
 `0,1`). `PEGAINFER_TEST_FRONTEND_MODEL_PATH` optionally selects frontend
 metadata; otherwise it uses the engine fixture. Hand-downloaded HF fixtures
 need a resolvable revision or `PEGAINFER_TEST_MODEL_REVISION`.

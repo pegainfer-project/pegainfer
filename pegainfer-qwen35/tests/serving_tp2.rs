@@ -37,19 +37,11 @@ impl Qwen35Tp2Server {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires two CUDA devices, CUDA-12 NCCL, Qwen3.5 weights, and real HTTP frontend startup"]
 async fn qwen35_tp2_serves_openai_completions_over_http() -> Result<()> {
-    let Some(engine_model_path) =
-        common::model_path_or_skip("qwen35_tp2_serves_openai_completions_over_http")
-    else {
-        return Ok(());
-    };
-    let engine_model_path = PathBuf::from(engine_model_path);
-    let Some(frontend_model_path) = common::model_fixture::frontend_model_path_or_skip(
-        &engine_model_path,
-        "qwen35_tp2_serves_openai_completions_over_http",
-    ) else {
-        return Ok(());
-    };
-    let frontend_model_path = PathBuf::from(frontend_model_path);
+    let model_path = common::required_model_path();
+    let frontend_model_path = PathBuf::from(common::model_fixture::required_frontend_model_path(
+        &model_path,
+    ));
+    let engine_model_path = PathBuf::from(model_path);
     // P2c graph acceptance smoke: CUDA Graph requested at TP2. Models with a
     // compiled TP-local decode GQA group replay pre-captured decode graphs;
     // uncompiled groups stay on the batched eager path under the same serving

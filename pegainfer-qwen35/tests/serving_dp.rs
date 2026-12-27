@@ -38,29 +38,23 @@ impl Qwen35DpServer {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires two CUDA devices, Qwen3.5 weights, and real HTTP frontend startup"]
 async fn qwen35_tp1_dp2_serves_openai_completions_over_http() -> Result<()> {
-    run_dp_serving_smoke("qwen35_tp1_dp2_serves_openai_completions_over_http", 1, 2).await
+    run_dp_serving_smoke(1, 2).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires four CUDA devices, NCCL, Qwen3.5 weights, and real HTTP frontend startup"]
 async fn qwen35_tp2_dp2_serves_openai_completions_over_http() -> Result<()> {
-    run_dp_serving_smoke("qwen35_tp2_dp2_serves_openai_completions_over_http", 2, 2).await
+    run_dp_serving_smoke(2, 2).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires one CUDA device, Qwen3.5 weights, and real HTTP frontend startup"]
 async fn qwen35_prefix_cache_exports_prometheus_and_replica_metrics() -> Result<()> {
-    let test_name = "qwen35_prefix_cache_exports_prometheus_and_replica_metrics";
-    let Some(engine_model_path) = common::model_path_or_skip(test_name) else {
-        return Ok(());
-    };
-    let engine_model_path = PathBuf::from(engine_model_path);
-    let Some(frontend_model_path) =
-        common::model_fixture::frontend_model_path_or_skip(&engine_model_path, test_name)
-    else {
-        return Ok(());
-    };
-    let frontend_model_path = PathBuf::from(frontend_model_path);
+    let model_path = common::required_model_path();
+    let frontend_model_path = PathBuf::from(common::model_fixture::required_frontend_model_path(
+        &model_path,
+    ));
+    let engine_model_path = PathBuf::from(model_path);
 
     let server =
         spawn_ready_server_with_prefix_cache(engine_model_path, frontend_model_path, 1, 1, 128)
@@ -130,17 +124,12 @@ async fn qwen35_prefix_cache_exports_prometheus_and_replica_metrics() -> Result<
     server.shutdown().await
 }
 
-async fn run_dp_serving_smoke(test_name: &str, tp_size: usize, dp_size: usize) -> Result<()> {
-    let Some(engine_model_path) = common::model_path_or_skip(test_name) else {
-        return Ok(());
-    };
-    let engine_model_path = PathBuf::from(engine_model_path);
-    let Some(frontend_model_path) =
-        common::model_fixture::frontend_model_path_or_skip(&engine_model_path, test_name)
-    else {
-        return Ok(());
-    };
-    let frontend_model_path = PathBuf::from(frontend_model_path);
+async fn run_dp_serving_smoke(tp_size: usize, dp_size: usize) -> Result<()> {
+    let model_path = common::required_model_path();
+    let frontend_model_path = PathBuf::from(common::model_fixture::required_frontend_model_path(
+        &model_path,
+    ));
+    let engine_model_path = PathBuf::from(model_path);
 
     let server =
         spawn_ready_server(engine_model_path, frontend_model_path, tp_size, dp_size).await?;

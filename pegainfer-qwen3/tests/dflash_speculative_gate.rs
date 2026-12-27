@@ -1540,9 +1540,8 @@ fn dflash_shared_prefix_batch_stays_bounded() {
     const PROMPT_TOKENS: usize = 4000;
     const REQUESTS: usize = 64;
     common::harness::init_capture_logging();
-    let (Some(model_path), Some(draft_path)) = (target_path_or_skip(), draft_path_or_skip()) else {
-        return;
-    };
+    let model_path = target_path_or_skip().expect("this gate needs the target weights");
+    let draft_path = draft_path_or_skip().expect("this gate needs the drafter weights");
     let _gpu = GPU
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

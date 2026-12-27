@@ -8,45 +8,38 @@ const MODEL_PATH_ENV: &str = "PEGAINFER_TEST_MODEL_PATH";
 #[allow(dead_code)]
 const FRONTEND_MODEL_PATH_ENV: &str = "PEGAINFER_TEST_FRONTEND_MODEL_PATH";
 
-pub(crate) fn model_path_or_skip(test_name: &str) -> Option<String> {
-    fixture_path_from_env_or_skip(MODEL_PATH_ENV, test_name)
-}
-
+/// For tests in the default run, which must pass on machines without weights.
 #[allow(dead_code)]
-pub(crate) fn frontend_model_path_or_skip(
-    engine_model_path: &Path,
-    test_name: &str,
-) -> Option<String> {
-    match std::env::var(FRONTEND_MODEL_PATH_ENV) {
-        Ok(path) => validated_fixture_path_or_skip(FRONTEND_MODEL_PATH_ENV, path, test_name),
-        Err(std::env::VarError::NotPresent) => {
-            Some(engine_model_path.to_string_lossy().into_owned())
-        }
-        Err(std::env::VarError::NotUnicode(_)) => skip(
-            test_name,
-            &format!("{FRONTEND_MODEL_PATH_ENV} is not valid UTF-8"),
-        ),
-    }
-}
-
-fn fixture_path_from_env_or_skip(env: &str, test_name: &str) -> Option<String> {
-    match std::env::var(env) {
-        Ok(path) => validated_fixture_path_or_skip(env, path, test_name),
-        Err(std::env::VarError::NotPresent) => skip(
-            test_name,
-            &format!("{env} is not set; point it at a public Qwen3.5 model fixture"),
-        ),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            skip(test_name, &format!("{env} is not valid UTF-8"))
-        }
-    }
-}
-
-fn validated_fixture_path_or_skip(env: &str, path: String, test_name: &str) -> Option<String> {
-    match validated_fixture_path(env, path) {
+pub(crate) fn model_path_or_skip(test_name: &str) -> Option<String> {
+    match fixture_path(MODEL_PATH_ENV) {
         Ok(path) => Some(path),
-        Err(error) => skip(test_name, &format!("{error:#}")),
+        Err(error) => {
+            eprintln!("SKIP {test_name}: {error:#}");
+            None
+        }
     }
+}
+
+/// For `#[ignore]` gates, which run only when someone asks for them: a missing
+/// fixture fails the gate.
+#[allow(dead_code)]
+pub(crate) fn required_model_path() -> String {
+    fixture_path(MODEL_PATH_ENV).unwrap_or_else(|error| panic!("{error:#}"))
+}
+
+/// The frontend's model path, which defaults to the engine's.
+#[allow(dead_code)]
+pub(crate) fn required_frontend_model_path(engine_model_path: &str) -> String {
+    if std::env::var_os(FRONTEND_MODEL_PATH_ENV).is_none() {
+        return engine_model_path.to_owned();
+    }
+    fixture_path(FRONTEND_MODEL_PATH_ENV).unwrap_or_else(|error| panic!("{error:#}"))
+}
+
+fn fixture_path(env: &str) -> Result<String> {
+    let path = std::env::var(env)
+        .with_context(|| format!("{env} must point at a public Qwen3.5 model fixture"))?;
+    validated_fixture_path(env, path)
 }
 
 pub(crate) fn validated_fixture_path(env: &str, path: String) -> Result<String> {
@@ -66,9 +59,4 @@ pub(crate) fn validated_fixture_path(env: &str, path: String) -> Result<String> 
         config_path.display()
     );
     Ok(path)
-}
-
-fn skip<T>(test_name: &str, reason: &str) -> Option<T> {
-    eprintln!("SKIP {test_name}: {reason}");
-    None
 }

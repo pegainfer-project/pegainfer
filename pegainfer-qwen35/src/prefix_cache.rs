@@ -1405,11 +1405,7 @@ mod tests {
     #[test]
     #[ignore = "requires a CUDA device and a Qwen3.5 model directory (PEGAINFER_TEST_MODEL_PATH)"]
     fn host_slab_round_trips_every_layer() {
-        let Some(model_path) =
-            crate::test_fixture::model_path_or_skip("host_slab_round_trips_every_layer")
-        else {
-            return;
-        };
+        let model_path = crate::test_fixture::required_model_path();
         let ctx = DeviceContext::new_with_device(0).expect("create CUDA context");
         let config = Config35::from_file(&model_path).expect("load Qwen3.5 config");
         let geometry =

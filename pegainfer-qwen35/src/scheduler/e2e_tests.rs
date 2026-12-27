@@ -848,9 +848,7 @@ fn run_shared_sm_last_decoder(acceptance: &GdnAcceptance) {
 #[test]
 #[ignore = "requires two CUDA devices, NCCL, and Qwen3.5 weights"]
 fn test_e2e_qwen35_scheduler_tp2() {
-    let Some(model_path) = common::model_path_or_skip("test_e2e_qwen35_scheduler_tp2") else {
-        return;
-    };
+    let model_path = common::required_model_path();
 
     info!("Loading Qwen3.5 TP2 model for scheduler test...");
     let start = Instant::now();
@@ -878,9 +876,7 @@ fn test_e2e_qwen35_scheduler_tp2() {
 #[test]
 #[ignore = "requires two CUDA devices, NCCL, and Qwen3.5 weights"]
 fn test_e2e_qwen35_scheduler_tp2_graph() {
-    let Some(model_path) = common::model_path_or_skip("test_e2e_qwen35_scheduler_tp2_graph") else {
-        return;
-    };
+    let model_path = common::required_model_path();
 
     info!("Loading Qwen3.5 TP2 model with CUDA Graph for scheduler test...");
     let start = Instant::now();

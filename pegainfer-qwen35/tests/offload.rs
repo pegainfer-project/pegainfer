@@ -176,9 +176,7 @@ fn single_gpu_offload_restores_hybrid_state_without_gpu_snapshot_cache() {
 #[test]
 #[ignore = "requires two CUDA devices and Qwen3.5 weights"]
 fn dp2_cross_gpu_offload_restores_gpu0_checkpoint_on_cold_gpu1() {
-    let Some(model_path) = model_path_or_skip() else {
-        return;
-    };
+    let model_path = common::required_model_path();
 
     let engine = pegainfer_qwen35::launch_with_options(
         Path::new(&model_path),
