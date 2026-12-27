@@ -221,7 +221,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
 
       - name: Run simulated frontend E2E tests
-        run: cargo test --release --locked -p pegainfer-sim --test frontend_e2e
+        run: cargo test --release --locked -p pegainfer-sim --test frontend_e2e --test tool_call_roundtrip
 
   cuda-clippy-rows:
     name: Select CUDA Clippy rows

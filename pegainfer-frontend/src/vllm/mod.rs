@@ -592,7 +592,10 @@ where
         tool_call_parser,
         reasoning_parser: ParserSelection::default(),
         tool_strict_level: None,
-        structured_outputs_backend: StructuredOutputBackend::default(),
+        // No engine compiles grammars. With xgrammar selected, vllm-chat adds
+        // its own grammar to tool requests, which the bridge would then refuse;
+        // any other backend leaves only the constraints a client asked for.
+        structured_outputs_backend: StructuredOutputBackend::Guidance,
         renderer: RendererSelection::default(),
         chat_template,
         default_chat_template_kwargs: None,
