@@ -17,7 +17,7 @@
 - `pegainfer-qwen35/src/unified_forward.rs` returns batched prefill logits and leaves decode logits in the graph buffer.
 - `pegainfer-qwen35/src/batch_decode.rs`, `src/scheduler.rs`, and `src/executor.rs` sample from batched logits.
 - `pegainfer-qwen35/src/logprobs.rs` is the single helper for requested-logprobs snapshots and CPU logprob formatting.
-- `pegainfer-qwen35/tests/e2e_scheduler.rs` checks greedy `logprobs=0/1` token parity, logprob payload shape, and mixed concurrent logprob/no-logprob requests.
+- `pegainfer-qwen35/src/scheduler/e2e_tests.rs` checks greedy `logprobs=0/1` token parity, logprob payload shape, and mixed concurrent logprob/no-logprob requests.
 
 ## Verification
 
@@ -28,10 +28,10 @@ PEGAINFER_CUDA_SM=120 PEGAINFER_TRITON_PYTHON=<python-with-triton> \
   cargo check --release -p pegainfer-qwen35 --features qwen35 --tests
 PEGAINFER_CUDA_SM=120 PEGAINFER_TRITON_PYTHON=<python-with-triton> \
   PEGAINFER_TEST_MODEL_PATH=<Qwen3.5-4B> \
-  cargo test --release -p pegainfer-qwen35 --features qwen35 --test hf_golden_gate -- --nocapture
+  cargo test --release -p pegainfer-qwen35 --features qwen35 --lib executor::hf_golden_gate -- --nocapture --test-threads=1
 PEGAINFER_CUDA_SM=120 PEGAINFER_TRITON_PYTHON=<python-with-triton> \
   PEGAINFER_TEST_MODEL_PATH=<Qwen3.5-4B> \
-  cargo test --release -p pegainfer-qwen35 --features qwen35 --test e2e_scheduler -- --nocapture
+  cargo test --release -p pegainfer-qwen35 --features qwen35 --lib scheduler::e2e_tests -- --nocapture --test-threads=1
 ```
 
 Results:
