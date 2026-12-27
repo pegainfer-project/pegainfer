@@ -18,6 +18,17 @@ mod common;
 
 const MODEL_NAME: &str = "qwen35-dp-serving-smoke";
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+/// Prompts the reliability gate runs beside the faults, each with the text that
+/// must follow. The patterns leave no near ties, so the output is the same at
+/// every batch size, and they differ enough that damaged state changes it.
+const PATTERNS: [(&str, &str); 4] = [
+    ("100, 101, 102, 103, 104,", " 105, 106"),
+    ("red green blue red green blue red green blue", " red green"),
+    ("999 998 997 996 995", " 994 993"),
+    ("A-B-C-D-A-B-C-D-A-B-C-D", "-A-B"),
+];
+/// Dozens of prefill chunks at the 1024-token budget the server is launched with.
+const LONG_PROMPT_TOKENS: usize = 32_768;
 
 struct Qwen35DpServer {
     base_url: String,
@@ -122,6 +133,210 @@ async fn qwen35_prefix_cache_exports_prometheus_and_replica_metrics() -> Result<
     );
 
     server.shutdown().await
+}
+
+/// Clients that hang up mid-prefill or mid-decode, a request over the context
+/// window and a burst beyond the decode slots must leave the other requests'
+/// output and the engine's capacity intact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires one CUDA device, Qwen3.5 weights, and real HTTP frontend startup"]
+async fn qwen35_survives_disconnects_rejection_and_overload_over_http() -> Result<()> {
+    let model_path = common::required_model_path();
+    let frontend_model_path = PathBuf::from(common::model_fixture::required_frontend_model_path(
+        &model_path,
+    ));
+    let server = spawn_ready_server(PathBuf::from(model_path), frontend_model_path, 1, 1).await?;
+    let base_url = server.base_url.as_str();
+    let client = test_client()?;
+
+    let mut references = Vec::new();
+    for (prompt, next) in PATTERNS {
+        let text = continue_pattern(&client, base_url, prompt).await?;
+        anyhow::ensure!(
+            text.starts_with(next),
+            "the model must continue {prompt:?} with {next:?}: {text}"
+        );
+        references.push(text);
+    }
+
+    // Hang up mid-decode. The victim decodes first, so it holds the first batch
+    // row and its retirement moves a neighbour into that row.
+    let mut victim = client
+        .post(format!("{base_url}/v1/completions"))
+        .json(&completion_body(true, 4096))
+        .send()
+        .await?
+        .error_for_status()?;
+    anyhow::ensure!(
+        victim.chunk().await?.is_some(),
+        "the victim stream ended before its first token"
+    );
+    let mut neighbours = spawn_patterns(&client, base_url, PATTERNS.len());
+    wait_for_engine(&client, base_url, "all five decoding", |engine| {
+        engine["num_running_reqs"] == 5
+    })
+    .await?;
+    drop(victim);
+    wait_for_retirement(&client, base_url, &mut neighbours).await?;
+    assert_patterns(neighbours, &references).await?;
+    wait_for_clean_metrics(&client, base_url).await?;
+
+    // Hang up mid-prefill, with the same neighbours decoding between chunks. An
+    // uninterrupted run first times the whole prompt.
+    let mut long_prompt = completion_body(false, 4);
+    long_prompt["prompt"] = json!(vec![9707; LONG_PROMPT_TOKENS]);
+    let started = tokio::time::Instant::now();
+    post_completion(&client, base_url, long_prompt.clone()).await?;
+    let uninterrupted = started.elapsed();
+    let mut neighbours = spawn_patterns(&client, base_url, PATTERNS.len());
+    wait_for_engine(&client, base_url, "four decoding", |engine| {
+        engine["num_running_reqs"] == 4
+    })
+    .await?;
+    tokio::select! {
+        answer = post_completion(&client, base_url, long_prompt) => {
+            bail!("the long prompt answered before the hang up: {answer:?}")
+        }
+        admitted = wait_for_engine(&client, base_url, "the long prompt prefilling", |engine| {
+            engine["num_running_reqs"] == 5
+        }) => admitted?,
+    }
+    let hung_up = tokio::time::Instant::now();
+    wait_for_retirement(&client, base_url, &mut neighbours).await?;
+    let retired = hung_up.elapsed();
+    eprintln!("long prompt: {uninterrupted:?} uninterrupted, retired {retired:?} after hang up");
+    anyhow::ensure!(
+        retired < uninterrupted / 2,
+        "the hang up must stop the prefill: retired after {retired:?} of {uninterrupted:?}"
+    );
+    assert_patterns(neighbours, &references).await?;
+    wait_for_clean_metrics(&client, base_url).await?;
+
+    // Over the context window: a client error, and the engine keeps serving.
+    let rejected = client
+        .post(format!("{base_url}/v1/completions"))
+        .json(&completion_body(false, 100_000_000))
+        .send()
+        .await?;
+    let status = rejected.status();
+    let message = rejected.text().await?;
+    anyhow::ensure!(
+        status == reqwest::StatusCode::BAD_REQUEST,
+        "an over-context request must answer 400, got {status}: {message}"
+    );
+
+    // Three times the decode slots: all eight fill, so no hang up leaked one,
+    // the excess waits and every request finishes.
+    let burst = spawn_patterns(&client, base_url, 24);
+    wait_for_engine(&client, base_url, "full slots and a queue", |engine| {
+        engine["num_running_reqs"] == 8 && engine["num_waiting_reqs"].as_u64() > Some(0)
+    })
+    .await?;
+    assert_patterns(burst, &references).await?;
+    wait_for_clean_metrics(&client, base_url).await?;
+    assert_health_and_ready(&client, base_url).await?;
+
+    server.shutdown().await
+}
+
+async fn continue_pattern(client: &Client, base_url: &str, prompt: &str) -> Result<String> {
+    let body = json!({
+        "model": MODEL_NAME,
+        "prompt": prompt,
+        "max_tokens": 256,
+        "temperature": 0.0,
+        "ignore_eos": true
+    });
+    let completion = post_completion(client, base_url, body).await?;
+    completion["choices"][0]["text"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("completion has no text: {completion}"))
+}
+
+fn spawn_patterns(
+    client: &Client,
+    base_url: &str,
+    count: usize,
+) -> tokio::task::JoinSet<(usize, Result<String>)> {
+    let mut tasks = tokio::task::JoinSet::new();
+    for index in 0..count {
+        let case = index % PATTERNS.len();
+        let client = client.clone();
+        let base_url = base_url.to_string();
+        tasks.spawn(async move {
+            let text = continue_pattern(&client, &base_url, PATTERNS[case].0).await;
+            (case, text)
+        });
+    }
+    tasks
+}
+
+async fn assert_patterns(
+    mut tasks: tokio::task::JoinSet<(usize, Result<String>)>,
+    references: &[String],
+) -> Result<()> {
+    while let Some(joined) = tasks.join_next().await {
+        let (case, text) = joined.context("completion task panicked")?;
+        let text = text?;
+        anyhow::ensure!(
+            text == references[case],
+            "the output for {:?} changed:\n{text}\nexpected:\n{}",
+            PATTERNS[case].0,
+            references[case]
+        );
+    }
+    Ok(())
+}
+
+/// Waits until only the neighbours run. If one ends first, either it failed or
+/// the request that hung up is still holding its slot.
+async fn wait_for_retirement(
+    client: &Client,
+    base_url: &str,
+    neighbours: &mut tokio::task::JoinSet<(usize, Result<String>)>,
+) -> Result<()> {
+    tokio::select! {
+        ended = neighbours.join_next() => bail!("a neighbour ended before the hang up retired: {ended:?}"),
+        retired = wait_for_engine(client, base_url, "the hang up to retire", |engine| {
+            engine["num_running_reqs"] == PATTERNS.len()
+        }) => retired,
+    }
+}
+
+async fn wait_for_engine(
+    client: &Client,
+    base_url: &str,
+    state: &str,
+    reached: impl Fn(&Value) -> bool,
+) -> Result<()> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let metrics: Value = client
+            .get(format!("{base_url}/pegainfer/metrics"))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if reached(&metrics["engines"][0]) {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for {state}: {metrics}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// The last response can arrive just before the engine publishes its idle state.
+async fn wait_for_clean_metrics(client: &Client, base_url: &str) -> Result<()> {
+    wait_for_engine(client, base_url, "an idle engine", |engine| {
+        engine["num_running_reqs"] == 0 && engine["kv_used_blocks"] == 0
+    })
+    .await?;
+    assert_clean_metrics(client, base_url, 1).await
 }
 
 async fn run_dp_serving_smoke(tp_size: usize, dp_size: usize) -> Result<()> {
