@@ -34,7 +34,7 @@ use pegainfer_kernels::ops::KIMI_K2_TOPK;
 use pegainfer_kernels::ops::KIMI_K2_V_HEAD_DIM;
 use pegainfer_kernels::ops::marlin_padded_route_capacity;
 use pegainfer_kernels::ops::marlin_pre_expanded_route_capacity;
-use pegainfer_kv_cache::BlockPool;
+use pegainfer_kv_store::BlockPool;
 
 use crate::config::KIMI_K2_LAYERS;
 use crate::config::KIMI_K2_VOCAB;
@@ -390,7 +390,7 @@ fn start_engine_tp8_dp1(
     let stop_token_ids = pegainfer_frontend::eos::eos_token_ids(model_path, KIMI_K2_VOCAB)?;
     info!("stop tokens: {stop_token_ids:?}");
     let (executor, kv_pool_pages) = build_tp8_dp1_executor(&config)?;
-    let pool = BlockPool::new(KIMI_KV_PAGE_SIZE, kv_pool_pages)?;
+    let pool = BlockPool::new(KIMI_KV_PAGE_SIZE, kv_pool_pages);
     let total_blocks = pool.total_blocks();
     let scheduler = KimiK2Scheduler::new(
         executor,
@@ -442,7 +442,7 @@ fn start_engine_tp1_dp8(
     let (executors, kv_pool_pages) = build_tp1_dp8_executors(&config, max_prompt_tokens)?;
     let pools = (0..dp_world)
         .map(|_| BlockPool::new(KIMI_KV_PAGE_SIZE, kv_pool_pages))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Vec<_>>();
     // Aggregate capacity across ranks: requests are routed to one rank, so a
     // single request stays bounded by that rank's `max_request_blocks`.
     let total_blocks = dp_world * pools[0].total_blocks();
@@ -798,20 +798,13 @@ mod tests {
         }
     }
 
-    fn accepts_prompt(
-        pages: usize,
-        prompt_tokens: usize,
-        max_prompt_tokens: Option<usize>,
-    ) -> bool {
-        let pool = BlockPool::new(KIMI_KV_PAGE_SIZE, pages).expect("block pool");
-        let req = request(vec![0u32; prompt_tokens], 1);
-        validate_kv_capacity(
-            &req,
-            pool.block_size(),
-            pool.max_request_blocks(),
-            max_prompt_tokens,
-        )
-        .is_ok()
+    /// Whether a pool admits a request that writes `kv_tokens` of KV. Two
+    /// output tokens make it draw the final dangling block, which a single
+    /// token completion never does.
+    fn accepts_request(pages: usize, kv_tokens: usize, max_prompt_tokens: Option<usize>) -> bool {
+        let pool = BlockPool::new(KIMI_KV_PAGE_SIZE, pages);
+        let req = request(vec![0u32; kv_tokens - 1], 2);
+        validate_kv_capacity(&req, &pool, max_prompt_tokens).is_ok()
     }
 
     #[test]
@@ -822,24 +815,24 @@ mod tests {
     #[test]
     fn min_kv_pool_pages_covers_the_tp8_request_ceiling() {
         assert_eq!(kimi_min_kv_pool_pages(KIMI_MAX_REQUEST_TOKENS), 514);
-        assert!(accepts_prompt(514, KIMI_MAX_REQUEST_TOKENS, None));
-        assert!(!accepts_prompt(513, KIMI_MAX_REQUEST_TOKENS, None));
+        assert!(accepts_request(514, KIMI_MAX_REQUEST_TOKENS, None));
+        assert!(!accepts_request(513, KIMI_MAX_REQUEST_TOKENS, None));
     }
 
     #[test]
     fn min_kv_pool_pages_covers_the_dp8_prompt_ceilings() {
         assert_eq!(kimi_min_kv_pool_pages(DEEPEP_MAX_DISPATCH_TOKENS), 130);
-        assert!(accepts_prompt(
+        assert!(accepts_request(
             130,
             DEEPEP_MAX_DISPATCH_TOKENS,
             Some(DEEPEP_MAX_DISPATCH_TOKENS)
         ));
-        assert!(!accepts_prompt(
+        assert!(!accepts_request(
             129,
             DEEPEP_MAX_DISPATCH_TOKENS,
             Some(DEEPEP_MAX_DISPATCH_TOKENS)
         ));
-        assert!(accepts_prompt(
+        assert!(accepts_request(
             514,
             KIMI_MAX_REQUEST_TOKENS,
             Some(KIMI_MAX_REQUEST_TOKENS)

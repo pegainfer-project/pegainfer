@@ -39,17 +39,17 @@ threads explicit `positions_d`, so the fix shape is cleaner than qwen3's was.
 
 ## Design (as landed)
 
-### Logical/physical split: `BlockPool` in `pegainfer-kv-cache`
+### Logical/physical split: `BlockPool` in `pegainfer-kv-store`
 
-The qwen3 `KvCacheManager` was split so MLA models reuse the logical layer
-without inheriting the full-attention physical layout:
+MLA models reuse the logical layer without inheriting the full-attention
+physical layout:
 
-- **`BlockPool`** (`pegainfer-kv-cache/src/pool.rs`): kvbm `BlockManager` +
+- **`BlockPool`** (`pegainfer-kv-store/src/pool.rs`): kvbm `BlockManager` +
   the reserved padding block + `RequestKv` (the `SchedulableSequence` wrapper:
   `schedule_prefill/apply_prefill/schedule_decode/apply_decode`, RAII release).
+  It also counts the blocks promised to admitted requests.
   Owns **no GPU memory** — it hands out block IDs.
-- **`KvCacheManager`** is now a thin facade `{ pool: BlockPool, buffer: KvBuffer }`
-  for full-attention models (qwen3). Kimi consumes `BlockPool` directly and
+- Kimi consumes `BlockPool` directly and
   owns its MLA physical layout: per rank, one `ckv` + `kpe` buffer pair per
   layer (`KimiWorkerKvPool`), indexed by the pool's block IDs. The dual
   ckv/kpe segment never crosses the logical layer — kimi's kernels take
@@ -86,7 +86,7 @@ it within 16 decode steps). Handing that raw list to the worker trips the
 exact-match check above. Every page row given to a forward pass must come
 from `RequestKv::step_page_indices(new_tokens)`, which trims to
 `ceil((kv_position + new_tokens)/16)`; a regression test in
-`pegainfer-kv-cache/src/pool.rs` sweeps prompt lengths × decode steps and
+`pegainfer-kv-store/src/pool.rs` sweeps prompt lengths × decode steps and
 self-retires if kvbm stops over-allocating.
 
 Why it surfaced as a *hang*, not an error: on DP the owning rank's
@@ -109,30 +109,28 @@ in review:
   returned but never fed back, so its KV is never written — qwen3's
   dangling-token contract). Checked against `KIMI_MAX_REQUEST_TOKENS = 8192`
   (RoPE table / position bounds).
-- **Pool blocks drawn**: `request_lifetime_blocks = ceil((prompt +
+- **Pool blocks drawn**: `BlockPool::lifetime_blocks = ceil((prompt +
   max_tokens)/16)` — one token *more*, because kvbm appends the final
   dangling token to the sequence and provisions its block even though its
   KV is never written (probed empirically: prompt=16/max=17 peaks at 3
   blocks, not 2). Reservation must use this, or requests die mid-decode at
-  boundary alignments. (qwen3's admission has the same latent off-by-one —
-  follow-up issue.)
+  boundary alignments. A one-token completion finishes after prefill and
+  never provisions that block, so it draws only `ceil(prompt/16)`.
 
 `validate_kv_capacity` (`scheduler/lifecycle.rs`) rejects at admission with
 the limit spelled out when a request **can never fit**: per-request cap or
 pool capacity. A request that fits but not *right now* is **deferred**, never
 rejected:
 
-- **TP8** (`scheduler.rs`): wave model — budget = `available_blocks` at batch
-  start, deferred requests go back to the queue *front* (the wave drains
-  fully, so the next wave starts from a full pool; FCFS preserved; the first
-  valid request always fits ⇒ no livelock).
-- **DP** (`scheduler/dp.rs`): live budget per rank — `rank_kv_budget =
-  available − Σ future_blocks` over active slots (both `SlotState::Prefilling`
-  and `SlotState::Decoding`), where `future_blocks` is `lifetime blocks −
-  ceil(committed_tokens / 16)` (a lower bound on blocks already drawn,
-  computed from request fields — kvbm's own counters only see tokens already
-  appended, never the future). `round_reserved` covers queued-but-not-installed
-  admissions in the same scheduling round.
+Admission claims the whole lifetime with `RequestKv::try_admit`, and the pool
+tracks the part not yet drawn, so the budget is `BlockPool::unpromised_blocks`
+(free blocks minus promised ones) with no scheduler-side ledger. Dropping the
+`RequestKv` returns both. The queue stays FCFS: a head that does not fit waits
+at the front until active requests release blocks.
+
+- **TP8** (`scheduler.rs`): one pool, one budget.
+- **DP** (`scheduler/dp.rs`): one budget per rank. Requests admitted earlier in
+  the same round already count, because the claim happens at admission.
 
 Decode-time block exhaustion is impossible by construction; a
 `schedule_decode` failure is an accounting bug and fails loudly

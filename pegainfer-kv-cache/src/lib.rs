@@ -12,6 +12,5 @@ pub use pool::BlockPool;
 pub use pool::KvBlockGuard;
 pub use pool::LoadReservation;
 pub use pool::PrefixProbe;
-pub use pool::PromptPrefixHashes;
 pub use pool::RequestKv;
 pub use view::KvView;

@@ -18,16 +18,16 @@ use pegainfer_frontend::engine::RequestLedger;
 use pegainfer_frontend::engine::Scheduler;
 use pegainfer_frontend::engine::SchedulerMetrics;
 use pegainfer_frontend::engine::StopPolicy;
-use pegainfer_kv_cache::BlockPool;
-use pegainfer_kv_cache::RequestKv;
+use pegainfer_kv_store::BlockPool;
+use pegainfer_kv_store::RequestKv;
 use rand::rngs::StdRng;
 
 use super::lifecycle::PreflightVerdict;
+use super::lifecycle::admit_kv;
 use super::lifecycle::emit_generated_token;
 use super::lifecycle::fail_or_retire;
 use super::lifecycle::finish_or_retire;
 use super::lifecycle::preflight_request;
-use super::lifecycle::request_lifetime_blocks;
 use super::lifecycle::validate_kv_capacity;
 use super::row_options;
 use crate::runner::executor::DP_MAX_BATCH_PER_RANK;
@@ -97,13 +97,6 @@ impl SlotState {
             Self::Decoding(state) => state.id,
         }
     }
-
-    fn future_blocks(&self, block_size: usize) -> usize {
-        match self {
-            Self::Prefilling(state) => state.future_blocks(block_size),
-            Self::Decoding(state) => state.future_blocks(block_size),
-        }
-    }
 }
 
 struct PrefillState {
@@ -115,13 +108,6 @@ struct PrefillState {
 impl PrefillState {
     fn remaining_tokens(&self) -> usize {
         self.req.prompt_tokens.len() - self.kv.kv_position()
-    }
-
-    /// Blocks this in-flight prefill may still pull from the pool over the
-    /// remainder of its lifetime (remaining prompt chunks plus decode).
-    fn future_blocks(&self, block_size: usize) -> usize {
-        request_lifetime_blocks(&self.req, block_size)
-            .saturating_sub(self.kv.kv_position().div_ceil(block_size))
     }
 }
 
@@ -136,20 +122,6 @@ struct RequestState {
     /// Pool pages backing this request's KV; dropping the state (retire,
     /// disconnect, failure) releases them back to the rank's pool.
     kv: RequestKv,
-}
-
-impl RequestState {
-    /// Blocks this request may still pull from the pool: peak lifetime draw
-    /// (`prompt + max_tokens`, because kvbm provisions the final dangling
-    /// token's block even though its KV is never written) minus a lower bound
-    /// on blocks already drawn (`ceil((prompt + completion - 1)/bs)`).
-    fn future_blocks(&self, block_size: usize) -> usize {
-        let lifetime_tokens = self.prompt_len + self.max_tokens;
-        let current_tokens = self.prompt_len + self.completion_tokens.saturating_sub(1);
-        lifetime_tokens
-            .div_ceil(block_size)
-            .saturating_sub(current_tokens.div_ceil(block_size))
-    }
 }
 
 struct DecodeAdmission {
@@ -344,21 +316,12 @@ impl DpCoordinator {
             .any(|rank| rank.prefilling_slot().is_some())
     }
 
-    /// Blocks the rank's pool can still promise to new requests: free blocks
-    /// minus what active requests may still allocate over their lifetimes
-    /// (full-lifetime reservation — admitted requests can never run out of
-    /// pages mid-decode).
-    fn rank_kv_budget(&self, dp_rank: usize) -> usize {
-        let block_size = self.pools[dp_rank].block_size();
-        let future: usize = self.ranks[dp_rank]
-            .slots
+    /// Blocks each rank's pool can still promise to new requests.
+    fn kv_budgets(&self) -> Vec<usize> {
+        self.pools
             .iter()
-            .flatten()
-            .map(|state| state.future_blocks(block_size))
-            .sum();
-        self.pools[dp_rank]
-            .available_blocks()
-            .saturating_sub(future)
+            .map(BlockPool::unpromised_blocks)
+            .collect()
     }
 
     fn prune_aborted_slots(&mut self, ledger: &mut RequestLedger) {
@@ -404,8 +367,7 @@ impl DpCoordinator {
 
             if let Err(reason) = validate_kv_capacity(
                 &queued.request,
-                self.pools[0].block_size(),
-                self.pools[0].max_request_blocks(),
+                &self.pools[0],
                 Some(self.max_prompt_tokens),
             ) {
                 ledger.reject(id, reason);
@@ -428,12 +390,7 @@ impl DpCoordinator {
             return Ok(false);
         }
 
-        let block_size = self.pools[0].block_size();
         let mut free_slots = self.free_slot_lists();
-        let kv_budgets = (0..self.dp_world)
-            .map(|rank| self.rank_kv_budget(rank))
-            .collect::<Vec<_>>();
-        let mut round_reserved = vec![0usize; self.dp_world];
         let mut admissions: Vec<Vec<DecodeAdmission>> =
             (0..self.dp_world).map(|_| Vec::new()).collect();
 
@@ -441,9 +398,8 @@ impl DpCoordinator {
             if front.request.prompt_tokens.len() != 1 {
                 break;
             }
-            let blocks_needed = request_lifetime_blocks(&front.request, block_size);
-            let Some(rank) =
-                pick_decode_rank(&free_slots, &kv_budgets, &round_reserved, blocks_needed)
+            let blocks_needed = self.pools[0].lifetime_blocks(1, front.request.max_tokens);
+            let Some(rank) = pick_decode_rank(&free_slots, &self.kv_budgets(), blocks_needed)
             else {
                 break;
             };
@@ -458,20 +414,27 @@ impl DpCoordinator {
             ledger.admit(id);
             ledger.set_cached_tokens(id, 0);
             self.prefix_cache.queries += 1;
-            let mut kv =
-                self.pools[rank].new_request(req.prompt_tokens.clone(), req.max_tokens, None);
-            if let Err(err) = kv.schedule_prefill(1, &self.pools[rank]) {
-                fail_or_retire(
-                    id,
-                    format!(
-                        "Kimi-K2 admission KV block accounting violated full-lifetime reservation: {err}"
-                    ),
-                    ledger,
-                );
-                continue;
-            }
+            let pool = &self.pools[rank];
+            let scheduled = admit_kv(&req, pool)
+                .map_err(anyhow::Error::from)
+                .and_then(|mut kv| {
+                    kv.schedule_prefill(1, pool)?;
+                    Ok(kv)
+                });
+            let kv = match scheduled {
+                Ok(kv) => kv,
+                Err(err) => {
+                    fail_or_retire(
+                        id,
+                        format!(
+                            "Kimi-K2 admission KV block accounting violated full-lifetime reservation: {err}"
+                        ),
+                        ledger,
+                    );
+                    continue;
+                }
+            };
 
-            round_reserved[rank] += blocks_needed;
             let options = row_options(&req);
             admissions[rank].push(DecodeAdmission {
                 slot,
@@ -502,9 +465,7 @@ impl DpCoordinator {
     /// logits and yield between chunks so active decode requests make progress.
     fn admit_prefill_batch(&mut self, ledger: &mut RequestLedger) -> Result<()> {
         let block_size = self.pools[0].block_size();
-        let kv_budgets = (0..self.dp_world)
-            .map(|rank| self.rank_kv_budget(rank))
-            .collect::<Vec<_>>();
+        let kv_budgets = self.kv_budgets();
         let mut assigned = vec![false; self.dp_world];
         let mut planned: Vec<Option<PlannedPrefill>> = (0..self.dp_world).map(|_| None).collect();
         // Every unassigned rank dispatches one dummy padding token in the step.
@@ -589,7 +550,8 @@ impl DpCoordinator {
             if max_rank_tokens == 0 {
                 break;
             }
-            let blocks_needed = request_lifetime_blocks(&front.request, block_size);
+            let blocks_needed = self.pools[0]
+                .lifetime_blocks(front.request.prompt_tokens.len(), front.request.max_tokens);
             let prefix_hashes =
                 self.pools[0].prompt_prefix_hashes(&front.request.prompt_tokens, None);
             let prefix_hits = (0..self.dp_world)
@@ -636,14 +598,19 @@ impl DpCoordinator {
             ledger.admit(id);
 
             let prompt_len = req.prompt_tokens.len();
-            let mut kv =
-                self.pools[dp_rank].new_request(req.prompt_tokens.clone(), req.max_tokens, None);
-            let cached_tokens = match kv.match_and_add_prefix(&self.pools[dp_rank]) {
-                Ok(cached) => cached,
+            let pool = &self.pools[dp_rank];
+            let matched = admit_kv(&req, pool)
+                .map_err(anyhow::Error::from)
+                .and_then(|mut kv| {
+                    let cached = kv.match_and_add_prefix(pool)?;
+                    Ok((kv, cached))
+                });
+            let (mut kv, cached_tokens) = match matched {
+                Ok(matched) => matched,
                 Err(err) => {
                     fail_or_retire(
                         id,
-                        format!("Kimi-K2 prefix cache matching failed: {err:#}"),
+                        format!("Kimi-K2 prefill admission failed: {err:#}"),
                         ledger,
                     );
                     continue;
@@ -1334,20 +1301,11 @@ fn new_request_chunk_tokens(
 fn pick_decode_rank(
     free_slots: &[Vec<usize>],
     kv_budgets: &[usize],
-    round_reserved: &[usize],
     blocks_needed: usize,
 ) -> Option<usize> {
     (0..free_slots.len())
-        .filter(|&rank| {
-            !free_slots[rank].is_empty()
-                && kv_budgets[rank].saturating_sub(round_reserved[rank]) >= blocks_needed
-        })
-        .max_by_key(|&rank| {
-            (
-                free_slots[rank].len(),
-                kv_budgets[rank].saturating_sub(round_reserved[rank]),
-            )
-        })
+        .filter(|&rank| !free_slots[rank].is_empty() && kv_budgets[rank] >= blocks_needed)
+        .max_by_key(|&rank| (free_slots[rank].len(), kv_budgets[rank]))
 }
 
 /// Padding command for idle ranks: one dummy token so the rank participates
@@ -1652,7 +1610,7 @@ mod tests {
     }
 
     fn test_pool() -> BlockPool {
-        BlockPool::new(16, 32).expect("test pool")
+        BlockPool::new(16, 32)
     }
 
     fn dummy_kv(
@@ -1662,7 +1620,8 @@ mod tests {
         max_tokens: usize,
         last_token: u32,
     ) -> RequestKv {
-        let mut kv = pool.new_request(vec![last_token; prompt_len], max_tokens, None);
+        let req = request(vec![last_token; prompt_len], max_tokens);
+        let mut kv = admit_kv(&req, pool).expect("admit");
         kv.schedule_prefill(prompt_len, pool)
             .expect("prefill blocks");
         kv.apply_prefill(last_token, pool).expect("apply prefill");
@@ -2122,10 +2081,7 @@ mod tests {
             Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
         ];
         // 300 blocks * 16 tokens = 4800 tokens per rank, plenty for 2048-token prompts.
-        let pools = vec![
-            BlockPool::new(16, 300).expect("pool 0"),
-            BlockPool::new(16, 300).expect("pool 1"),
-        ];
+        let pools = vec![BlockPool::new(16, 300), BlockPool::new(16, 300)];
         let coordinator = DpCoordinator::new(
             executors,
             Vec::new(),
@@ -2327,7 +2283,7 @@ mod tests {
     }
 
     #[test]
-    fn rank_kv_budget_reserves_remaining_lifetime_of_active_requests() {
+    fn kv_budgets_reserve_remaining_lifetime_of_active_requests() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let executors: Vec<Box<dyn ForwardExecutor + Send>> =
             vec![Box::new(TestExecutor::new(0, Arc::clone(&calls)))];
@@ -2341,37 +2297,29 @@ mod tests {
             DEEPEP_MAX_DISPATCH_TOKENS,
         );
         let baseline_available = coordinator.pools[0].available_blocks();
-        let baseline_budget = coordinator.rank_kv_budget(0);
+        let baseline_budget = coordinator.kv_budgets()[0];
         assert_eq!(baseline_budget, baseline_available);
 
         // prompt 16, max_tokens 100: peak lifetime draw is ceil(116/16) = 8 blocks.
         let lifetime = (16usize + 100).div_ceil(16);
         for completion in [1usize, 10, 16, 17, 99] {
-            let mut state = dummy_state(
+            let state = dummy_state(
                 &coordinator.pools[0],
                 16,
                 completion,
                 100,
                 completion as u32,
             );
-            state.max_tokens = 100;
             coordinator.ranks[0].slots[0] = Some(SlotState::Decoding(Box::new(state)));
 
-            let reserved = baseline_budget - coordinator.rank_kv_budget(0);
-            let held = baseline_available - coordinator.pools[0].available_blocks();
-            assert!(
-                reserved >= lifetime,
-                "completion={completion}: held {held} + future only covers \
-                 {reserved} of the {lifetime}-block lifetime"
-            );
-            assert!(
-                reserved <= lifetime + 2,
-                "completion={completion}: reserving {reserved} blocks for a \
-                 {lifetime}-block lifetime wastes the pool"
+            assert_eq!(
+                baseline_budget - coordinator.kv_budgets()[0],
+                lifetime,
+                "completion={completion}: held and promised blocks must add up to the lifetime"
             );
             coordinator.ranks[0].slots[0] = None;
         }
-        assert_eq!(coordinator.rank_kv_budget(0), baseline_budget);
+        assert_eq!(coordinator.kv_budgets()[0], baseline_budget);
     }
 
     #[test]
@@ -2382,7 +2330,7 @@ mod tests {
             TestExecutor::new(0, Arc::clone(&calls)).with_gate(Arc::clone(&gate)),
         )];
         // 5 pages total: 1 padding block leaves 4 usable blocks (64 lifetime tokens).
-        let pool = BlockPool::new(16, 5).expect("tiny dp pool");
+        let pool = BlockPool::new(16, 5);
         let baseline = (pool.total_blocks() - pool.available_blocks()) as u64;
         let coordinator = DpCoordinator::new(
             executors,
@@ -2412,15 +2360,15 @@ mod tests {
             }
         ));
 
-        // Page boundary: 64-token prompt + 1 output = 65 tokens -> ceil(65/16) = 5 > 4 blocks.
-        let (_c_over, over) = harness.submit(request((0..64).collect(), 1));
+        // Page boundary: 63-token prompt + 2 outputs = 65 tokens -> ceil(65/16) = 5 > 4 blocks.
+        let (_c_over, over) = harness.submit(request((0..63).collect(), 2));
         let (tokens, terminal) = harness.collect(over);
         assert!(tokens.is_empty());
         assert!(matches!(
             terminal,
             Terminal::Rejected {
                 reason: RejectReason::KvBudget {
-                    prompt_tokens: 64,
+                    prompt_tokens: 63,
                     worst_case_tokens: 64,
                 },
                 ..
@@ -2435,7 +2383,7 @@ mod tests {
         let (_a_control, a) = harness.submit(request((100..133).collect(), 4));
         wait_until(|| decode_call_count(&calls) >= 1);
 
-        // Request B: 17 prompt + 1 output = 18 tokens -> ceil(18/16) = 2 blocks > 1 left.
+        // Request B: 17 prompt + 1 output draws only its prompt -> ceil(17/16) = 2 blocks > 1 left.
         // Advance two decode steps so step 1 drains B into `pending`, defers it, and
         // publishes `num_waiting_reqs == 1` while A still holds its lifetime reservation.
         let (_b_control, b) = harness.submit(request((200..217).collect(), 1));
@@ -2490,10 +2438,7 @@ mod tests {
             Box::new(TestExecutor::new(0, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
             Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
         ];
-        let pools = vec![
-            BlockPool::new(16, 32).expect("pool 0"),
-            BlockPool::new(16, 32).expect("pool 1"),
-        ];
+        let pools = vec![BlockPool::new(16, 32), BlockPool::new(16, 32)];
         let baseline = pools
             .iter()
             .map(|pool| (pool.total_blocks() - pool.available_blocks()) as u64)
@@ -2667,10 +2612,7 @@ mod tests {
             Box::new(TestExecutor::new(1, Arc::clone(&calls))),
         ];
         // 600 pages * 16 = 9600 tokens/rank, enough for 8192-token requests.
-        let pools = vec![
-            BlockPool::new(16, 600).expect("pool 0"),
-            BlockPool::new(16, 600).expect("pool 1"),
-        ];
+        let pools = vec![BlockPool::new(16, 600), BlockPool::new(16, 600)];
         let coordinator = DpCoordinator::new(
             executors,
             Vec::new(),
@@ -2796,10 +2738,7 @@ mod tests {
             Box::new(TestExecutor::new(0, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
             Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
         ];
-        let pools = vec![
-            BlockPool::new(16, 600).expect("pool 0"),
-            BlockPool::new(16, 600).expect("pool 1"),
-        ];
+        let pools = vec![BlockPool::new(16, 600), BlockPool::new(16, 600)];
         let coordinator = DpCoordinator::new(
             executors,
             Vec::new(),
@@ -2876,10 +2815,7 @@ mod tests {
                     .with_prefill_gate(Arc::clone(&prefill_gate)),
             ),
         ];
-        let pools = vec![
-            BlockPool::new(16, 600).expect("pool 0"),
-            BlockPool::new(16, 600).expect("pool 1"),
-        ];
+        let pools = vec![BlockPool::new(16, 600), BlockPool::new(16, 600)];
         let baseline: u64 = pools
             .iter()
             .map(|p| (p.total_blocks() - p.available_blocks()) as u64)
@@ -2937,10 +2873,7 @@ mod tests {
             Box::new(TestExecutor::new(0, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
             Box::new(TestExecutor::new(1, Arc::clone(&calls)).with_gate(Arc::clone(&gate))),
         ];
-        let pools = vec![
-            BlockPool::new(16, 600).expect("pool 0"),
-            BlockPool::new(16, 600).expect("pool 1"),
-        ];
+        let pools = vec![BlockPool::new(16, 600), BlockPool::new(16, 600)];
         let coordinator = DpCoordinator::new(
             executors,
             Vec::new(),
@@ -3032,10 +2965,7 @@ mod tests {
                     .with_gate(Arc::clone(&decode_gate)),
             ),
         ];
-        let pools = vec![
-            BlockPool::new(16, 600).expect("pool 0"),
-            BlockPool::new(16, 600).expect("pool 1"),
-        ];
+        let pools = vec![BlockPool::new(16, 600), BlockPool::new(16, 600)];
         let coordinator = DpCoordinator::new(
             executors,
             Vec::new(),
