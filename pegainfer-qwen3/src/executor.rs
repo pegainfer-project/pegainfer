@@ -268,14 +268,14 @@ fn build_batch_decode_request_results(
     lane.steps_buf.clear();
     lane.steps_buf
         .extend(requests.iter().map(|req| req.sample_step));
-    let grammars: Vec<_> = requests.iter().map(|r| r.grammar.clone()).collect();
+    let grammars = requests.iter().map(|r| r.grammar.as_ref());
     let tokens = pegainfer_sample::select_batch_request_grammar(
         lane.model.device_ctx(),
         &mut lane.bufs.logits,
         &params,
         &lane.steps_buf,
         sample_seed,
-        &grammars,
+        grammars,
         &mut lane.guided_scratch,
         &mut lane.sample_scratch,
     )?;
@@ -353,22 +353,19 @@ fn execute_step_on_lane(
             if collect_result {
                 let params: Vec<&SamplingParams> = requests.iter().map(|r| &r.params).collect();
                 let steps = std::iter::repeat_n(0, params.len());
-                let grammars: Vec<_> = requests
-                    .iter()
-                    .map(|r| {
-                        if r.is_final_chunk() {
-                            r.grammar.clone()
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
+                let grammars = requests.iter().map(|r| {
+                    if r.is_final_chunk() {
+                        r.grammar.as_ref()
+                    } else {
+                        None
+                    }
+                });
                 let tokens = lane.select_step_tokens_with_grammar(
                     &mut logits,
                     &params,
                     steps,
                     *sample_seed,
-                    &grammars,
+                    grammars,
                 )?;
                 if log::log_enabled!(target: COMMIT_TRACE_TARGET, log::Level::Trace) {
                     let rows: Vec<_> = requests
@@ -467,23 +464,22 @@ fn execute_step_on_lane(
                     .collect();
                 let steps = std::iter::repeat_n(0, prefill_requests.len())
                     .chain(decode_requests.iter().map(|r| r.sample_step));
-                let grammars: Vec<_> = prefill_requests
+                let grammars = prefill_requests
                     .iter()
                     .map(|r| {
                         if r.is_final_chunk() {
-                            r.grammar.clone()
+                            r.grammar.as_ref()
                         } else {
                             None
                         }
                     })
-                    .chain(decode_requests.iter().map(|r| r.grammar.clone()))
-                    .collect();
+                    .chain(decode_requests.iter().map(|r| r.grammar.as_ref()));
                 let tokens = lane.select_step_tokens_with_grammar(
                     &mut logits,
                     &params,
                     steps,
                     *sample_seed,
-                    &grammars,
+                    grammars,
                 )?;
                 if log::log_enabled!(target: COMMIT_TRACE_TARGET, log::Level::Trace) {
                     let prefill = prefill_requests
@@ -3914,13 +3910,13 @@ impl LocalQwen3Lane {
         )
     }
 
-    fn select_step_tokens_with_grammar(
+    fn select_step_tokens_with_grammar<'a>(
         &mut self,
         logits: &mut HiddenStates,
         params: &[&SamplingParams],
         steps: impl Iterator<Item = u64>,
         sample_seed: u64,
-        grammars: &[Option<pegainfer_sample::grammar::GrammarState>],
+        grammars: impl Iterator<Item = Option<&'a pegainfer_sample::grammar::GrammarState>> + Clone,
     ) -> Result<Vec<u32>> {
         self.ensure_sample_scratch_rows(params.len())?;
         self.steps_buf.clear();
@@ -4358,8 +4354,12 @@ impl LocalQwen3Lane {
         // and context record (`&mut self.dflash` / `&mut self.eagle3`) don't
         // alias a `self` borrow.
         let mut bufs = self.verify_bufs.take().expect("verify buffers just set");
-        let grammar_states: Vec<Option<&pegainfer_sample::grammar::GrammarState>> =
-            requests.iter().map(|req| req.grammar.as_ref()).collect();
+        let grammar_states = requests.iter().any(|r| r.grammar.is_some()).then(|| {
+            requests
+                .iter()
+                .map(|r| r.grammar.as_ref())
+                .collect::<Vec<_>>()
+        });
         let result = (|| -> Result<VerifyResult> {
             if self.dflash.as_ref().is_some_and(|d| d.hedge_cap() > 0) {
                 if let Some(result) = self.try_execute_hedged_verify(
@@ -4393,25 +4393,27 @@ impl LocalQwen3Lane {
             if gated && let Some(dflash) = self.dflash.as_mut() {
                 dflash.proposal_rows.clear();
             }
-            // Structured outputs: constrain every row by the grammar state at
-            // its position in the draft chain, in place, before any selection
-            // (greedy argmax, per-row sampling and DFlash2 probability-ratio
-            // acceptance all read these logits). Constrained sessions stay in
-            // an open speculation until settled below.
-            let grammar_spans: Vec<pegainfer_sample::grammar::VerifySpan<'_>> = requests
-                .iter()
-                .map(|req| pegainfer_sample::grammar::VerifySpan {
-                    state: req.grammar.as_ref(),
-                    tokens: req.as_slice(),
-                })
-                .collect();
-            pegainfer_sample::grammar::mask_verify_request_grammar(
-                self.model.device_ctx(),
-                bufs.all_logits_mut(),
-                &grammar_spans,
-                &mut self.guided_scratch,
-                &self.sample_scratch,
-            )?;
+            if grammar_states.is_some() {
+                // Structured outputs: constrain every row by the grammar state at
+                // its position in the draft chain, in place, before any selection
+                // (greedy argmax, per-row sampling and DFlash2 probability-ratio
+                // acceptance all read these logits). Constrained sessions stay in
+                // an open speculation until settled below.
+                let grammar_spans: Vec<pegainfer_sample::grammar::VerifySpan<'_>> = requests
+                    .iter()
+                    .map(|req| pegainfer_sample::grammar::VerifySpan {
+                        state: req.grammar.as_ref(),
+                        tokens: req.as_slice(),
+                    })
+                    .collect();
+                pegainfer_sample::grammar::mask_verify_request_grammar(
+                    self.model.device_ctx(),
+                    bufs.all_logits_mut(),
+                    &grammar_spans,
+                    &mut self.guided_scratch,
+                    &self.sample_scratch,
+                )?;
+            }
             let mut request_results =
                 if let Some(results) = self.sample_selector_verify(requests, bufs.all_logits())? {
                     results
@@ -4435,13 +4437,6 @@ impl LocalQwen3Lane {
                     &self.model.config().stop_token_ids,
                 );
             }
-            // Advance each grammar by exactly the tokens this verify emitted
-            // (after terminal truncation), never by rejected drafts.
-            let emitted: Vec<&[u32]> = request_results
-                .iter()
-                .map(|result| result.accepted_tokens.as_slice())
-                .collect();
-            pegainfer_sample::grammar::settle_verify_request_grammar(&grammar_states, &emitted)?;
             if log::log_enabled!(target: COMMIT_TRACE_TARGET, log::Level::Trace) {
                 let mut first_row = 0;
                 let mut rows = Vec::new();
@@ -4472,14 +4467,26 @@ impl LocalQwen3Lane {
                     gated,
                 )?;
             }
+            // Leave speculation open until tracing and context recording succeed.
+            if let Some(states) = &grammar_states {
+                // Advance each grammar by exactly the tokens this verify emitted
+                // (after terminal truncation), never by rejected drafts.
+                let emitted: Vec<&[u32]> = request_results
+                    .iter()
+                    .map(|result| result.accepted_tokens.as_slice())
+                    .collect();
+                pegainfer_sample::grammar::settle_verify_request_grammar(states, &emitted)?;
+            }
             Ok(VerifyResult {
                 requests: request_results,
             })
         })();
-        if result.is_err() {
+        if result.is_err()
+            && let Some(states) = &grammar_states
+        {
             // A failed verify emitted nothing: close any speculation the mask
             // pass left open so the sessions stay at their committed state.
-            let _ = pegainfer_sample::grammar::abort_verify_request_grammar(&grammar_states);
+            let _ = pegainfer_sample::grammar::abort_verify_request_grammar(states);
         }
         self.verify_bufs = Some(bufs);
         result

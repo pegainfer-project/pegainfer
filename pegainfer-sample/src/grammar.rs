@@ -287,43 +287,25 @@ pub fn select_batch_guided(
 /// Production request adapter: lock request-owned states, reuse arenas, and
 /// keep parser lifetime independent of CUDA graph buckets and row positions.
 #[allow(clippy::too_many_arguments)]
-pub fn select_batch_request_grammar(
+pub fn select_batch_request_grammar<'a>(
     ctx: &DeviceContext,
     logits: &mut HiddenStates,
     params: &[&crate::SamplingParams],
     steps: &[u64],
     seed: u64,
-    states: &[Option<GrammarState>],
+    states: impl Iterator<Item = Option<&'a GrammarState>> + Clone,
     guided: &mut Option<GuidedSampleScratch>,
     sample: &mut crate::SampleScratch,
 ) -> Result<Vec<u32>> {
+    // Keep the unconstrained path free of temporary session vectors.
     ensure!(
-        params.len() == states.len(),
+        params.len() == states.clone().count(),
         "grammar request/row count mismatch"
     );
-    if states.iter().all(Option::is_none) {
+    if states.clone().all(|state| state.is_none()) {
         return crate::select_batch(ctx, logits, params, steps, seed, sample);
     }
-    let mut identities = std::collections::HashSet::new();
-    for state in states.iter().flatten() {
-        ensure!(
-            identities.insert(std::sync::Arc::as_ptr(state)),
-            "each live request must own an independent grammar session"
-        );
-    }
-    let mut guards = states
-        .iter()
-        .map(|state| {
-            state
-                .as_ref()
-                .map(|state| {
-                    state
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("grammar state poisoned"))
-                })
-                .transpose()
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut guards = lock_states(states)?;
     let vocab = guards
         .iter()
         .flatten()
