@@ -1,11 +1,8 @@
-#![allow(clippy::float_cmp)] // Masks preserve exact logits or write exact -infinity.
-
 use anyhow::Result;
 use llguidance::toktrie::ApproximateTokEnv;
 use pegainfer_sample::grammar::BatchMasker;
 use pegainfer_sample::grammar::Grammar;
 use pegainfer_sample::grammar::GrammarEngine;
-use pegainfer_sample::grammar::apply_mask;
 
 fn engine() -> GrammarEngine {
     GrammarEngine::new(&ApproximateTokEnv::single_byte_env(), 2).unwrap()
@@ -67,58 +64,25 @@ fn cache_is_bounded_and_request_state_is_independent() -> Result<()> {
 }
 
 #[test]
-fn batch_rows_follow_sessions_after_compaction_and_match_serial() -> Result<()> {
+fn batch_rows_follow_sessions_after_compaction() -> Result<()> {
     let mut engine = engine();
     let vocab = engine.vocab_size();
-    let stride = vocab + 7;
+    let stride = vocab.div_ceil(32);
     let mut a = engine.session(&Grammar::Choice(vec!["ab".into()]))?;
     let mut b = engine.session(&Grammar::Choice(vec!["xy".into()]))?;
-    let mut serial = BatchMasker::new(vocab, 3, 1)?;
-    let mut parallel = BatchMasker::new(vocab, 3, 2)?;
-    let expected = serial
-        .compute(&mut [Some(&mut a), None, Some(&mut b)])?
-        .to_vec();
-    assert_eq!(
-        parallel.compute(&mut [Some(&mut a), None, Some(&mut b)])?,
-        expected
-    );
-    let mut logits = vec![1.0; 3 * stride];
-    parallel.mask_logits(&mut logits, stride)?;
-    assert_eq!(logits[b'a' as usize], 1.0);
-    assert_eq!(logits[b'x' as usize], f32::NEG_INFINITY);
-    assert!(logits[stride..stride + vocab].iter().all(|&x| x == 1.0));
-    for row in logits.chunks(stride) {
-        assert!(row[vocab..].iter().all(|&x| x == f32::NEG_INFINITY));
+    let mut masker = BatchMasker::new(vocab, 3)?;
+    let words = masker.compute(&mut [Some(&mut a), None, Some(&mut b)])?;
+    assert_eq!(&words[..stride], a.mask()?.as_slice());
+    assert_eq!(&words[2 * stride..], b.mask()?.as_slice());
+    for id in 0..stride * 32 {
+        let allowed = words[stride + id / 32] & (1 << (id % 32)) != 0;
+        assert_eq!(allowed, id < vocab);
     }
     a.commit(b'a' as u32)?;
     b.commit(b'x' as u32)?;
-    parallel.compute(&mut [Some(&mut b), Some(&mut a)])?;
-    let mut reordered = vec![0.0; 2 * stride];
-    parallel.mask_logits(&mut reordered, stride)?;
-    assert_eq!(reordered[b'y' as usize], 0.0);
-    assert_eq!(reordered[stride + b'b' as usize], 0.0);
-    assert_eq!(reordered[b'b' as usize], f32::NEG_INFINITY);
-    parallel.compute(&mut [])?;
-    assert!(parallel.words().is_empty());
-    Ok(())
-}
-
-#[test]
-fn word_mask_matches_bit_reference_including_partial_words() -> Result<()> {
-    for vocab in [1usize, 31, 32, 33, 65, 262] {
-        let words: Vec<_> = (0..vocab.div_ceil(32))
-            .map(|i| match i % 3 {
-                0 => 0,
-                1 => u32::MAX,
-                _ => 0xa55a_33cc,
-            })
-            .collect();
-        let mut actual = vec![5.0; vocab + 3];
-        apply_mask(&mut actual, vocab, &words)?;
-        for (id, &value) in actual.iter().enumerate() {
-            let allowed = id < vocab && words[id / 32] & (1 << (id % 32)) != 0;
-            assert_eq!(value, if allowed { 5.0 } else { f32::NEG_INFINITY });
-        }
-    }
+    let words = masker.compute(&mut [Some(&mut b), Some(&mut a)])?;
+    assert_eq!(&words[..stride], b.mask()?.as_slice());
+    assert_eq!(&words[stride..], a.mask()?.as_slice());
+    assert!(masker.compute(&mut [])?.is_empty());
     Ok(())
 }

@@ -18,7 +18,6 @@ use llguidance::toktrie::SimpleVob;
 use llguidance::toktrie::TokEnv;
 use llguidance::toktrie::TokRxInfo;
 use llguidance::toktrie::TokTrie;
-use rayon::prelude::*;
 use serde_json::Value;
 
 use super::Grammar;
@@ -319,177 +318,60 @@ impl GrammarSession {
     pub fn vocab_size(&self) -> usize {
         self.vocab
     }
-
-    pub fn mask_logits(&mut self, logits: &mut [f32]) -> Result<()> {
-        ensure!(
-            logits.len() >= self.vocab,
-            "logits narrower than grammar vocabulary"
-        );
-        let vocab = self.vocab;
-        apply_mask(logits, vocab, self.mask()?.as_slice())
-    }
 }
 
-/// Word-wise CPU path: skip fully allowed words, fill fully denied words,
-/// inspect only mixed words. Aligned GEMM padding is always denied.
-pub fn apply_mask(logits: &mut [f32], vocab: usize, words: &[u32]) -> Result<()> {
-    ensure!(
-        vocab > 0 && logits.len() >= vocab && words.len() == vocab.div_ceil(32),
-        "invalid mask/logits shape"
-    );
-    for (chunk, &word) in logits[..vocab].chunks_mut(32).zip(words) {
-        if word == u32::MAX {
-            continue;
-        }
-        if word == 0 {
-            chunk.fill(f32::NEG_INFINITY);
-            continue;
-        }
-        for (bit, value) in chunk.iter_mut().enumerate() {
-            if word & (1 << bit) == 0 {
-                *value = f32::NEG_INFINITY;
-            }
-        }
-    }
-    logits[vocab..].fill(f32::NEG_INFINITY);
-    Ok(())
-}
-
-/// Reusable packed row-major mask arena. `None` rows are unconstrained;
-/// explicit session references follow scheduler compaction/reordering.
-/// One private bounded worker pool avoids per-token thread creation and avoids
-/// changing the process-wide Rayon configuration. One worker runs serially.
+/// Reusable packed mask arena. Each row follows its request through compaction.
 pub struct BatchMasker {
     vocab: usize,
     words: Vec<u32>,
-    pool: Option<rayon::ThreadPool>,
-    rows: usize,
 }
 
 impl BatchMasker {
-    pub fn new(vocab: usize, capacity: usize, workers: usize) -> Result<Self> {
-        ensure!(
-            vocab > 0 && workers > 0,
-            "vocab and workers must be positive"
-        );
+    pub fn new(vocab: usize, capacity: usize) -> Result<Self> {
+        ensure!(vocab > 0, "grammar vocabulary must be positive");
         let size = capacity
             .checked_mul(vocab.div_ceil(32))
             .context("mask capacity overflow")?;
-        let pool = if workers > 1 {
-            Some(
-                rayon::ThreadPoolBuilder::new()
-                    .num_threads(workers)
-                    .build()?,
-            )
-        } else {
-            None
-        };
         Ok(Self {
             vocab,
             words: Vec::with_capacity(size),
-            pool,
-            rows: 0,
         })
     }
 
     pub fn compute(&mut self, sessions: &mut [Option<&mut GrammarSession>]) -> Result<&[u32]> {
-        self.rows = 0; // A failed computation must never expose a previous batch.
-        for session in sessions.iter().flatten() {
-            ensure!(
-                session.vocab_size() == self.vocab,
-                "mixed grammar vocabularies"
-            );
-        }
+        self.pack(
+            sessions
+                .iter_mut()
+                .map(|s| s.as_deref_mut().map(GrammarSession::mask).transpose()),
+        )
+    }
+
+    /// Speculative verify supplies a distinct mask for each draft position.
+    pub(super) fn compute_rows(&mut self, rows: &[Option<&SimpleVob>]) -> Result<&[u32]> {
+        self.pack(rows.iter().copied().map(Ok))
+    }
+
+    fn pack<'a>(
+        &mut self,
+        masks: impl ExactSizeIterator<Item = Result<Option<&'a SimpleVob>>>,
+    ) -> Result<&[u32]> {
         let stride = self.vocab.div_ceil(32);
-        let size = sessions
+        let size = masks
             .len()
             .checked_mul(stride)
             .context("mask batch overflow")?;
         self.words.resize(size, 0);
-        let vocab = self.vocab;
-        let compute_row =
-            |(row, session): (&mut [u32], &mut Option<&mut GrammarSession>)| -> Result<()> {
-                if let Some(session) = session {
-                    row.copy_from_slice(session.mask()?.as_slice());
-                } else {
-                    row.fill(u32::MAX);
-                }
-                if !vocab.is_multiple_of(32) {
-                    row[stride - 1] &= (1u32 << (vocab % 32)) - 1;
-                }
-                Ok(())
-            };
-        if let Some(pool) = &self.pool {
-            pool.install(|| {
-                self.words
-                    .par_chunks_mut(stride)
-                    .zip(sessions.par_iter_mut())
-                    .try_for_each(compute_row)
-            })?;
-        } else {
-            self.words
-                .chunks_mut(stride)
-                .zip(sessions.iter_mut())
-                .try_for_each(compute_row)?;
-        }
-        self.rows = sessions.len();
-        Ok(&self.words)
-    }
-
-    /// Pack explicit per-row masks (speculative chains, where several rows
-    /// belong to one request). `Some` rows copy that mask; `None` rows are
-    /// unconstrained. Row order is the logits row order.
-    pub fn compute_rows(&mut self, rows: &[Option<&SimpleVob>]) -> Result<&[u32]> {
-        self.rows = 0; // A failed computation must never expose a previous batch.
-        let stride = self.vocab.div_ceil(32);
-        let size = rows
-            .len()
-            .checked_mul(stride)
-            .context("mask batch overflow")?;
-        self.words.resize(size, 0);
-        let vocab = self.vocab;
-        for (row, source) in self.words.chunks_mut(stride).zip(rows) {
-            match source {
-                Some(mask) => {
-                    ensure!(mask.len() == vocab, "mixed grammar vocabularies");
-                    row.copy_from_slice(mask.as_slice());
-                }
-                None => row.fill(u32::MAX),
+        for (row, mask) in self.words.chunks_mut(stride).zip(masks) {
+            if let Some(mask) = mask? {
+                ensure!(mask.len() == self.vocab, "mixed grammar vocabularies");
+                row.copy_from_slice(mask.as_slice());
+            } else {
+                row.fill(u32::MAX);
             }
-            if !vocab.is_multiple_of(32) {
-                row[stride - 1] &= (1u32 << (vocab % 32)) - 1;
+            if !self.vocab.is_multiple_of(32) {
+                row[stride - 1] &= (1u32 << (self.vocab % 32)) - 1;
             }
         }
-        self.rows = rows.len();
         Ok(&self.words)
-    }
-
-    pub fn words(&self) -> &[u32] {
-        &self.words[..self.rows * self.words_per_row()]
-    }
-    pub fn words_per_row(&self) -> usize {
-        self.vocab.div_ceil(32)
-    }
-    pub fn rows(&self) -> usize {
-        self.rows
-    }
-
-    pub fn mask_logits(&self, logits: &mut [f32], row_stride: usize) -> Result<()> {
-        ensure!(
-            row_stride >= self.vocab
-                && logits.len()
-                    == self
-                        .rows
-                        .checked_mul(row_stride)
-                        .context("logits size overflow")?,
-            "invalid batch logits shape"
-        );
-        for (row, mask) in logits
-            .chunks_mut(row_stride)
-            .zip(self.words().chunks(self.words_per_row()))
-        {
-            apply_mask(row, self.vocab, mask)?;
-        }
-        Ok(())
     }
 }

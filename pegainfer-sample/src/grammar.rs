@@ -5,7 +5,6 @@ mod structural;
 pub use engine::BatchMasker;
 pub use engine::GrammarEngine;
 pub use engine::GrammarSession;
-pub use engine::apply_mask;
 pub use pegainfer_frontend::sampler::GrammarConstraint as Grammar;
 pub type GrammarState = std::sync::Arc<std::sync::Mutex<GrammarSession>>;
 
@@ -24,9 +23,9 @@ pub struct GuidedSampleScratch {
 }
 
 impl GuidedSampleScratch {
-    pub fn new(ctx: &DeviceContext, vocab: usize, max_rows: usize, workers: usize) -> Result<Self> {
+    pub fn new(ctx: &DeviceContext, vocab: usize, max_rows: usize) -> Result<Self> {
         Ok(Self {
-            cpu: BatchMasker::new(vocab, max_rows, workers)?,
+            cpu: BatchMasker::new(vocab, max_rows)?,
             gpu: GrammarMaskScratch::new(ctx, vocab, max_rows)?,
             max_rows,
         })
@@ -44,15 +43,7 @@ impl GuidedSampleScratch {
             sessions.len() <= self.max_rows,
             "guided sample scratch too small"
         );
-        let started = std::time::Instant::now();
         let masks = self.cpu.compute(sessions)?;
-        if profile_enabled() {
-            log::info!(
-                "grammar_cpu rows={} mask_ms={:.6}",
-                sessions.len(),
-                started.elapsed().as_secs_f64() * 1000.0
-            );
-        }
         self.gpu.apply(ctx, logits, sessions.len(), masks)
     }
 
@@ -154,7 +145,6 @@ pub fn mask_verify_request_grammar(
             ctx,
             vocab,
             total_rows.max(sample.max_rows()),
-            1,
         )?);
     }
     for (index, span) in spans.iter().enumerate() {
@@ -234,8 +224,7 @@ pub fn abort_verify_request_grammar(states: &[Option<&GrammarState>]) -> Result<
     outcome
 }
 
-/// Single-request PoC (`n=1`) and mixed batches use the same path. `None` rows
-/// are unconstrained. Rebuild the session-reference list after row compaction.
+/// Rebuild session references after row compaction. `None` rows are unconstrained.
 /// Selected tokens are committed exactly once. Only call this when each row's
 /// token will be emitted; intermediate prefill chunks and speculative proposals
 /// must not advance grammar state. Finished/cancelled requests must be removed.
@@ -267,15 +256,7 @@ pub fn select_batch_guided(
     if sessions.iter().any(Option::is_some) {
         guided.mask_logits(ctx, logits, sessions)?;
     }
-    let started = std::time::Instant::now();
     let tokens = crate::select_batch(ctx, logits, params, steps, seed, sample)?;
-    if profile_enabled() {
-        log::info!(
-            "grammar_sample rows={} sample_wall_ms={:.6}",
-            sessions.len(),
-            started.elapsed().as_secs_f64() * 1000.0
-        );
-    }
     for (session, &token) in sessions.iter_mut().zip(&tokens) {
         if let Some(session) = session {
             session.commit(token)?;
@@ -318,7 +299,7 @@ pub fn select_batch_request_grammar<'a>(
         sample.selection_width
     );
     if guided.as_ref().is_none_or(|g| g.max_rows < params.len()) {
-        *guided = Some(GuidedSampleScratch::new(ctx, vocab, sample.max_rows(), 1)?);
+        *guided = Some(GuidedSampleScratch::new(ctx, vocab, sample.max_rows())?);
     }
     let mut sessions: Vec<_> = guards
         .iter_mut()
@@ -334,11 +315,6 @@ pub fn select_batch_request_grammar<'a>(
         guided.as_mut().expect("grammar scratch allocated"),
         sample,
     )
-}
-
-fn profile_enabled() -> bool {
-    static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *PROFILE.get_or_init(|| std::env::var("PEGAINFER_GRAMMAR_PROFILE").is_ok_and(|v| v == "1"))
 }
 
 /// Lazy tokenizer import and bounded compiled-template cache, owned per engine.
@@ -366,9 +342,7 @@ impl GrammarCompiler {
     }
 
     pub fn compile(&mut self, grammar: &Grammar) -> Result<GrammarState> {
-        let started = std::time::Instant::now();
-        let cold = self.engine.is_none();
-        if cold {
+        if self.engine.is_none() {
             let engine = GrammarEngine::from_tokenizer_json(&self.tokenizer, self.eos, 64)?;
             ensure!(
                 engine.vocab_size() == self.vocab,
@@ -376,24 +350,11 @@ impl GrammarCompiler {
             );
             self.engine = Some(engine);
         }
-        if profile_enabled() {
-            log::info!(
-                "grammar_compile cold={cold} tokenizer_ms={:.6}",
-                started.elapsed().as_secs_f64() * 1000.0
-            );
-        }
-        let started = std::time::Instant::now();
         let session = self
             .engine
             .as_mut()
             .expect("grammar compiler initialized")
             .session(grammar)?;
-        if profile_enabled() {
-            log::info!(
-                "grammar_compile session_ms={:.6}",
-                started.elapsed().as_secs_f64() * 1000.0
-            );
-        }
         Ok(std::sync::Arc::new(std::sync::Mutex::new(session)))
     }
 }

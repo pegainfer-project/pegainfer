@@ -9,8 +9,6 @@ use cudarc::driver::DevicePtrMut;
 use crate::tensor::DeviceContext;
 use crate::tensor::HiddenStates;
 
-static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-
 pub struct GrammarMaskScratch {
     masks: CudaSlice<u32>,
     vocab: usize,
@@ -78,27 +76,8 @@ impl GrammarMaskScratch {
         }
         let width = i32::try_from(logits.hidden_dim)?;
         let vocab = i32::try_from(self.vocab)?;
-        // Diagnostic timing synchronizes CUDA events; leave disabled for serving benchmarks.
-        let profile = *PROFILE
-            .get_or_init(|| std::env::var("PEGAINFER_GRAMMAR_PROFILE").is_ok_and(|v| v == "1"));
-        let events = if profile {
-            let flags = Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT);
-            Some((
-                ctx.ctx.new_event(flags)?,
-                ctx.ctx.new_event(flags)?,
-                ctx.ctx.new_event(flags)?,
-            ))
-        } else {
-            None
-        };
-        if let Some((start, _, _)) = &events {
-            start.record(&ctx.stream)?;
-        }
         let mut active = self.masks.slice_mut(..masks.len());
         ctx.stream.memcpy_htod(masks, &mut active)?;
-        if let Some((_, upload, _)) = &events {
-            upload.record(&ctx.stream)?;
-        }
         let (mask_ptr, _mask_guard) = self.masks.device_ptr(&ctx.stream);
         let (logit_ptr, _logit_guard) = logits.data.device_ptr_mut(&ctx.stream);
         let result = unsafe {
@@ -112,15 +91,6 @@ impl GrammarMaskScratch {
             )
         };
         ensure!(result == 0, "grammar mask CUDA launch failed: {result}");
-        if let Some((start, upload, end)) = &events {
-            end.record(&ctx.stream)?;
-            log::info!(
-                "grammar_gpu rows={rows} bytes={} h2d_ms={:.6} mask_ms={:.6}",
-                masks.len() * 4,
-                start.elapsed_ms(upload)?,
-                upload.elapsed_ms(end)?
-            );
-        }
         Ok(())
     }
 }

@@ -2,7 +2,7 @@
 
 **TL;DR:** `pegainfer-sample` is the crate qwen3, qwen35 and Gemma 4 route through to turn a logits arena into next-token ids (`select_batch`) and into logprobs (`token_logprob_from_row`, or the batched `token_logprobs_batch`). Its optional `grammar` module also owns llguidance compilation, cached templates, request sessions and batched grammar masking. It replaces `pegainfer-core::ops::select_batch_tokens_into` (deleted) and the three copies of `compute_logprobs_from_cpu`/`host_token_logprob`. Kimi keeps its sharded-vocab greedy argmax (a DP concern the crate can't express) but routes non-greedy sampling and logprobs through here. GLM5.2 keeps its own greedy path too, takes only the re-exported `gpu_sample_batch_into` for non-greedy rows, and refuses logprob requests. DeepSeek-V2-Lite does **not** route through: it is greedy-only and picks with a bare GPU argmax via `core::ops::argmax`, so it needs no batched sampling policy.
 
-Last touched: 2026-11
+Last touched: 2026-12
 
 ## Why a crate
 
@@ -23,11 +23,7 @@ It deliberately does **not** depend on `pegainfer-core` (which would be a cycle 
 
 ## Guided decoding ownership
 
-With the optional `grammar` feature, `pegainfer-sample::grammar` owns `GrammarEngine`, the lazy model-tokenizer `GrammarCompiler`, request-local `GrammarSession`/`GrammarState`, `BatchMasker`, `GuidedSampleScratch`, and the guided sampler entry points. Pinned llguidance 1.9.1, Rayon and serde_json are optional direct dependencies. The frontend owns only the pure `GrammarConstraint` request contract; the sampler re-exports it as `Grammar`. This keeps compilation and token-selection policy together without introducing a frontend → sampler dependency cycle. The former standalone grammar crate has been removed.
-
-Qwen3 compiles descriptions once before KV admission. Invalid grammars reject their request, while ordinary serving never imports the tokenizer trie. Each request gets an independent parser cloned from the bounded template cache. The scheduler retains sessions across pending/prefill/decode transitions and drops them at cancellation or retirement. Ordered CPU masks are uploaded to the kernel-owned reusable buffers and applied before greedy selection or sampling filters; the selected committed token advances its parser exactly once. All-unconstrained batches take the existing sampler path. CUDA kernel/FFI/buffer ownership stays in `pegainfer-kernels`.
-
-See [grammar masking](../scheduler/grammar-masking.md) for lifecycle invariants, verified commands and real-model evidence. Current serving support is single-GPU Qwen3 without decode overlap, including speculative (DFlash/EAGLE-3) verify. Other model adapters are follow-up work.
+The frontend carries a `GrammarConstraint` descriptor. Enabling the sampler’s `grammar` feature adds llguidance and serde_json for compilation and request-local parsing. The sampler packs masks in logits row order, and `pegainfer-kernels` owns the device buffers and CUDA kernel. See [grammar masking](../scheduler/grammar-masking.md) for the scheduler lifecycle and speculative verify rules.
 
 ## Two decisions worth keeping
 
@@ -47,7 +43,7 @@ One engine seed at startup (`StdRng::seed_from_u64`), advanced to a fresh `u64` 
 
 - `pegainfer-sample` lib tests (CPU, no GPU): `token_logprob_from_row` over bf16 + f32 inputs, exact log-softmax, tie order, k>vocab, empty/out-of-range guards.
 - `pegainfer-sample/tests/select_batch.rs` (GPU, model-free): greedy/sampling/mixed routing, per-row placement, scratch reuse, the tiny-top_p-under-bf16-ties regression, and the capacity-rejection invariant.
-- Grammar component tests: five CPU parser/cache/batch tests, the structural descriptor/lowering unit test, and three GPU mask/sampler tests. Qwen3’s real `guided_decoding` gate submits pure descriptors and covers malformed compilation recovery.
+- Grammar component tests: parser and cache isolation, batch compaction, structural tags, speculative rollback and GPU sampling order. Qwen3’s real `guided_decoding` gate submits pure descriptors and covers malformed compilation recovery.
 - Model gates downstream: qwen3 `sampling_behavior` + `hf_golden_gate`, qwen35 `sampling_behavior` + `e2e_scheduler`.
 
 ## Next step

@@ -281,7 +281,7 @@ impl SteppedEngineBridge {
     }
 
     fn handle_message(
-        &mut self,
+        &self,
         message: ZmqMessage,
         streams: &mut HashMap<RequestId, SteppedStream>,
         names: &mut HashMap<String, RequestId>,
@@ -327,7 +327,7 @@ impl SteppedEngineBridge {
     }
 
     fn start_request(
-        &mut self,
+        &self,
         request: EngineCoreRequest,
         streams: &mut HashMap<RequestId, SteppedStream>,
         names: &mut HashMap<String, RequestId>,
@@ -875,7 +875,7 @@ mod tests {
     fn negative_engine_core_logprob_counts_are_rejected_before_submission() {
         for (completion, prompt) in [(Some(-2), None), (None, Some(-2))] {
             let (handle, backend) = scheduler_pair();
-            let mut bridge = bridge(handle);
+            let bridge = bridge(handle);
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let mut streams = HashMap::new();
             bridge
@@ -912,7 +912,7 @@ mod tests {
     #[test]
     fn prompt_only_flushes_and_malformed_prompt_aborts_its_request() {
         let (handle, mut backend) = scheduler_pair();
-        let mut bridge = bridge(handle);
+        let bridge = bridge(handle);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut streams = HashMap::new();
         bridge

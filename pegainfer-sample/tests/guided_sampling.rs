@@ -25,7 +25,7 @@ fn grammar_precedes_greedy_and_all_sampling_filters() -> Result<()> {
     let width = 320; // Last 63 columns simulate aligned GEMM padding.
     let mut first = engine.session(&Grammar::Choice(vec!["ab".into()]))?;
     let mut second = engine.session(&Grammar::Choice(vec!["xy".into()]))?;
-    let mut guided = GuidedSampleScratch::new(&ctx, vocab, 3, 2)?;
+    let mut guided = GuidedSampleScratch::new(&ctx, vocab, 3)?;
     let mut sample = SampleScratch::with_selection_width(&ctx, width, vocab, 3)?;
     let greedy = SamplingParams::default();
     let filtered = SamplingParams {
@@ -100,7 +100,7 @@ fn no_grammar_batch_keeps_original_sampler_behavior() -> Result<()> {
     let params = SamplingParams::default();
     let mut logits =
         HiddenStates::from_host(&ctx, &[bf16::from_f32(1.0), bf16::from_f32(4.0)], 2, 1)?;
-    let mut guided = GuidedSampleScratch::new(&ctx, 2, 1, 1)?;
+    let mut guided = GuidedSampleScratch::new(&ctx, 2, 1)?;
     let mut scratch = SampleScratch::new(&ctx, 2, 1)?;
     assert_eq!(
         select_batch_guided(
