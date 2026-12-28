@@ -257,24 +257,25 @@ python3 scripts/accuracy/qwen35_golden.py --model-path $D \
 
 # 2. the gates. Run each TP2 test by exact name: a `_tp2` substring filter also
 #    selects the graph variant, which fails on a model whose decode group has
-#    no compiled graph kernel.
+#    no compiled graph kernel. `--exact` needs the full module path; a bare
+#    test name selects nothing and still passes.
 PEGAINFER_TEST_MODEL_PATH=$D PEGAINFER_TEST_MODEL_REVISION=1d4bf0f2… \
   PEGAINFER_TEST_TP_DEVICES=2,6 \
-  cargo test -r --locked -p pegainfer-qwen35 --features qwen35 --test hf_golden_gate \
+  cargo test -r --locked -p pegainfer-qwen35 --features qwen35 --lib \
   -- --ignored --exact --nocapture --test-threads 1 \
-  pega_logprobs_match_hf_golden_within_qwen35_tolerance_tp2
+  executor::hf_golden_gate::pega_logprobs_match_hf_golden_within_qwen35_tolerance_tp2
 PEGAINFER_TEST_MODEL_PATH=$D PEGAINFER_TEST_MODEL_REVISION=1d4bf0f2… \
   PEGAINFER_TEST_TP_DEVICES=2,6 \
-  cargo test -r --locked -p pegainfer-qwen35 --features qwen35 --test hf_golden_gate \
+  cargo test -r --locked -p pegainfer-qwen35 --features qwen35 --lib \
   -- --ignored --exact --nocapture --test-threads 1 \
-  pega_logprobs_match_hf_long_golden_within_qwen35_tolerance_tp2
+  executor::hf_golden_gate::pega_logprobs_match_hf_long_golden_within_qwen35_tolerance_tp2
 
 # 3. the single-GPU Qwen3.5 rows (any one size; the fixture is picked by
 #    config_sha256, so point the path at whichever size's checkpoint)
 PEGAINFER_TEST_MODEL_PATH=models/Qwen3.5-4B \
   PEGAINFER_TEST_MODEL_REVISION=851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a \
-  cargo test -r --locked -p pegainfer-qwen35 --features qwen35 --test hf_golden_gate \
-  -- --nocapture
+  cargo test -r --locked -p pegainfer-qwen35 --features qwen35 --lib \
+  executor::hf_golden_gate -- --nocapture --test-threads 1
 ```
 
 Two oracle traps, both now guarded:
