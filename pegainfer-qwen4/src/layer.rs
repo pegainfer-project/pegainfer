@@ -40,7 +40,6 @@ use pegainfer_kernels::ops::qsa_sparse_attention_into;
 use pegainfer_kernels::ops::rms_norm_gated_batch_into;
 use pegainfer_kernels::paged_kv::PagedKvLayout;
 use pegainfer_kernels::tensor::DeviceContext;
-use pegainfer_kernels::tensor::DeviceMatrix;
 use pegainfer_kernels::tensor::DeviceVec;
 use pegainfer_kernels::tensor::HiddenStates;
 
@@ -255,7 +254,7 @@ impl LayerState {
     }
 
     /// `slots` must be distinct slots of this state.
-    fn check_slots(&self, slots: &[usize]) -> Result<()> {
+    pub(crate) fn check_slots(&self, slots: &[usize]) -> Result<()> {
         let held = self.mixer.slots();
         ensure!(
             slots.iter().all(|&slot| slot < held),
@@ -290,6 +289,19 @@ pub struct AttentionTrace {
     pub indexer_qk: HiddenStates,
 }
 
+impl AttentionTrace {
+    pub(crate) fn new(ctx: &DeviceContext, g: &Geometry, rows: usize) -> Result<Self> {
+        Ok(Self {
+            q_proj: HiddenStates::uninit(ctx, g.q_width(), rows)?,
+            k_proj: HiddenStates::uninit(ctx, g.kv_width(), rows)?,
+            v_proj: HiddenStates::uninit(ctx, g.kv_width(), rows)?,
+            q_prepped: HiddenStates::uninit(ctx, g.attn_width(), rows)?,
+            gated: HiddenStates::uninit(ctx, g.attn_width(), rows)?,
+            indexer_qk: HiddenStates::uninit(ctx, g.indexer_width(), rows)?,
+        })
+    }
+}
+
 pub enum MixerTrace {
     Linear(GdnTrace),
     Full(AttentionTrace),
@@ -320,7 +332,7 @@ pub struct LayerTrace {
     pub stream_out: HiddenStates,
 }
 
-fn mix(
+pub(crate) fn mix(
     ctx: &DeviceContext,
     g: &Geometry,
     hc: &HyperConnection,
@@ -475,6 +487,27 @@ fn ple_forward(
     })
 }
 
+/// The n-gram block of a decode step, on the layer that carries it: one token
+/// in each of `slots`.
+pub(crate) fn ple_decode(
+    ctx: &DeviceContext,
+    g: &Geometry,
+    w: &DecoderLayer,
+    state: &mut LayerState,
+    slots: &[usize],
+    ids: &[u32],
+    stream_in: &HiddenStates,
+) -> Result<Option<PleTrace>> {
+    match (&w.ple, state.ple.as_mut()) {
+        (Some(ple), Some(states)) => {
+            let runs: Vec<(usize, &[u32])> = slots.iter().copied().zip(ids.chunks(1)).collect();
+            ple_forward(ctx, g, ple, states, &runs, stream_in).map(Some)
+        }
+        (None, None) => Ok(None),
+        _ => bail!("the layer state was built for the other PLE shape"),
+    }
+}
+
 /// The four GDN projections of one block input.
 fn gdn_project(
     ctx: &DeviceContext,
@@ -572,34 +605,58 @@ fn gdn_prefill(
     ))
 }
 
-/// The Gated DeltaNet block for one token in each of `slots` on its carried
-/// state: the decode kernels take one row per request and reach its state
-/// through a pointer per request.
-fn gdn_decode(
+/// The addresses of a decode batch's GDN states, one row per slot, as the
+/// decode kernels read them.
+pub(crate) struct GdnPointers {
+    conv: CudaSlice<u64>,
+    recurrent: CudaSlice<u64>,
+}
+
+impl GdnPointers {
+    pub(crate) fn new(ctx: &DeviceContext, batch: usize) -> Result<Self> {
+        Ok(Self {
+            conv: ctx.alloc_uninit(batch)?,
+            recurrent: ctx.alloc_uninit(batch)?,
+        })
+    }
+
+    pub(crate) fn point_at(
+        &mut self,
+        ctx: &DeviceContext,
+        states: &mut [GdnState],
+        slots: &[usize],
+    ) -> Result<()> {
+        let mut conv = Vec::with_capacity(slots.len());
+        let mut recurrent = Vec::with_capacity(slots.len());
+        for &slot in slots {
+            let state = &mut states[slot];
+            conv.push(state.conv.data.device_ptr_mut(&ctx.stream).0);
+            recurrent.push(state.recurrent.device_ptr_mut(&ctx.stream).0);
+        }
+        ctx.stream.memcpy_htod(&conv, &mut self.conv)?;
+        ctx.stream.memcpy_htod(&recurrent, &mut self.recurrent)?;
+        Ok(())
+    }
+}
+
+/// The Gated DeltaNet block for one token in each slot `states` points at, on
+/// its carried state: the decode kernels take one row per request and reach its
+/// state through a pointer per request.
+pub(crate) fn gdn_decode(
     ctx: &DeviceContext,
     g: &Geometry,
     w: &GatedDeltaNet,
-    states: &mut [GdnState],
-    slots: &[usize],
+    states: &GdnPointers,
     mixed: &HiddenStates,
 ) -> Result<(GdnTrace, HiddenStates)> {
-    let batch = slots.len();
+    let batch = mixed.seq_len;
     let (qkv, z_proj, b_proj, a_proj) = gdn_project(ctx, g, w, mixed)?;
-    let mut conv = Vec::with_capacity(batch);
-    let mut recurrent = Vec::with_capacity(batch);
-    for &slot in slots {
-        let state = &mut states[slot];
-        conv.push(state.conv.data.device_ptr_mut(&ctx.stream).0);
-        recurrent.push(state.recurrent.device_ptr_mut(&ctx.stream).0);
-    }
-    let conv_ptrs: CudaSlice<u64> = ctx.stream.clone_htod(&conv)?;
-    let recurrent_ptrs: CudaSlice<u64> = ctx.stream.clone_htod(&recurrent)?;
     let mut qkv_conv = HiddenStates::uninit(ctx, g.qkv_width(), batch)?;
     conv1d_decode_batch_into(
         ctx,
         &qkv,
         &w.conv_weight,
-        &conv_ptrs,
+        &states.conv,
         &mut qkv_conv,
         g.conv_kernel,
     );
@@ -611,7 +668,7 @@ fn gdn_decode(
         &a_proj,
         &w.dt_bias,
         &w.a_log,
-        &recurrent_ptrs,
+        &states.recurrent,
         &mut core,
         batch,
         g.key_heads,
@@ -651,31 +708,28 @@ fn check_reach(g: &Geometry, kv: &KvPool, rope: &Rope, kv_len: usize) -> Result<
 }
 
 /// The attention's projections of `mixed`, and the indexer's fused one.
-struct Projections {
-    q: HiddenStates,
-    k: HiddenStates,
-    v: HiddenStates,
-    indexer: HiddenStates,
+fn attention_project(
+    ctx: &DeviceContext,
+    w: &FullAttention,
+    mixed: &HiddenStates,
+    out: &mut AttentionTrace,
+) -> Result<()> {
+    gemm_into_checked(ctx, &w.q_proj, mixed, &mut out.q_proj)?;
+    gemm_into_checked(ctx, &w.k_proj, mixed, &mut out.k_proj)?;
+    gemm_into_checked(ctx, &w.v_proj, mixed, &mut out.v_proj)?;
+    gemm_into_checked(ctx, &w.indexer.qk_proj, mixed, &mut out.indexer_qk)
 }
 
-fn attention_project(
+/// `o_proj` of the gated attention output, which closes the attention block.
+pub(crate) fn attention_finish(
     ctx: &DeviceContext,
     g: &Geometry,
     w: &FullAttention,
-    mixed: &HiddenStates,
-) -> Result<Projections> {
-    let rows = mixed.seq_len;
-    let project = |weight: &DeviceMatrix, width: usize| -> Result<HiddenStates> {
-        let mut out = HiddenStates::uninit(ctx, width, rows)?;
-        gemm_into_checked(ctx, weight, mixed, &mut out)?;
-        Ok(out)
-    };
-    Ok(Projections {
-        q: project(&w.q_proj, g.q_width())?,
-        k: project(&w.k_proj, g.kv_width())?,
-        v: project(&w.v_proj, g.kv_width())?,
-        indexer: project(&w.indexer.qk_proj, g.indexer_width())?,
-    })
+    gated: &HiddenStates,
+) -> Result<HiddenStates> {
+    let mut out = HiddenStates::uninit(ctx, g.hidden, gated.seq_len)?;
+    gemm_into_checked(ctx, &w.o_proj, gated, &mut out)?;
+    Ok(out)
 }
 
 /// Rows past the dense range whose selection runs at once, which bounds the
@@ -813,23 +867,22 @@ fn attention_prefill(
     let kv_len = start + rows;
     let dense_rows = g.dense_attention_rows().saturating_sub(start).min(rows);
     check_reach(g, kv, rope, kv_len)?;
-    let projections = attention_project(ctx, g, w, mixed)?;
+    let mut trace = AttentionTrace::new(ctx, g, rows)?;
+    attention_project(ctx, w, mixed, &mut trace)?;
     copy_hidden_token_range_into(
         ctx,
-        &projections.indexer,
+        &trace.indexer_qk,
         0,
         &mut kv.indexer[slot],
         start,
         rows,
     )?;
     let pages = kv.pages(slot, kv_len)?;
-    let mut q_prepped = HiddenStates::uninit(ctx, g.attn_width(), rows)?;
-    let mut gated = HiddenStates::uninit(ctx, g.attn_width(), rows)?;
     attention_prefill_hd256_into(
         ctx,
-        &projections.q,
-        &projections.k,
-        &projections.v,
+        &trace.q_proj,
+        &trace.k_proj,
+        &trace.v_proj,
         &w.q_norm,
         &w.k_norm,
         &rope.cos,
@@ -844,8 +897,8 @@ fn attention_prefill(
         start,
         g.rotary_dim,
         g.rms_eps,
-        &mut q_prepped,
-        &mut gated,
+        &mut trace.q_prepped,
+        &mut trace.gated,
     )?;
     kv.lens[slot] = kv_len;
     if dense_rows < rows {
@@ -858,40 +911,35 @@ fn attention_prefill(
             slot,
             dense_rows,
             (start + dense_rows, kv_len),
-            &projections.q,
-            &q_prepped,
-            &mut gated,
+            &trace.q_proj,
+            &trace.q_prepped,
+            &mut trace.gated,
         )?;
     }
-    let mut out = HiddenStates::uninit(ctx, g.hidden, rows)?;
-    gemm_into_checked(ctx, &w.o_proj, &gated, &mut out)?;
-    Ok((
-        AttentionTrace {
-            q_proj: projections.q,
-            k_proj: projections.k,
-            v_proj: projections.v,
-            q_prepped,
-            gated,
-            indexer_qk: projections.indexer,
-        },
-        out,
-    ))
+    let out = attention_finish(ctx, g, w, &trace.gated)?;
+    Ok((trace, out))
 }
 
-/// Gated full attention for one token in each of `slots`, appended at the
-/// slot's length: the batched hd256 decode entry, which runs FlashInfer's
-/// paged prefill with one query row per slot, the route Qwen3.5 takes for a GQA
-/// group the batch decode kernels do not compile. Returns the stages and the
-/// `o_proj` output.
-fn attention_decode(
+/// The paged plan of a decode step of `batch` slots, filled by [`plan_decode`].
+/// Every attention layer lays its slots out alike, so one plan serves them all.
+pub(crate) fn new_decode_plan(
+    ctx: &DeviceContext,
+    kv: &KvPool,
+    batch: usize,
+) -> Result<PrefillPagedPlan> {
+    let pages = batch * kv.first_page(1);
+    PrefillPagedPlan::new_preallocated(ctx, batch, pages, batch, batch)
+}
+
+/// Point `plan` at the next token of each of `slots`.
+pub(crate) fn plan_decode(
     ctx: &DeviceContext,
     g: &Geometry,
-    w: &FullAttention,
     rope: &Rope,
-    kv: &mut KvPool,
+    kv: &KvPool,
     slots: &[usize],
-    mixed: &HiddenStates,
-) -> Result<(AttentionTrace, HiddenStates)> {
+    plan: &mut PrefillPagedPlan,
+) -> Result<()> {
     let batch = slots.len();
     let mut pages = Vec::with_capacity(batch);
     let mut last_page_lens = Vec::with_capacity(batch);
@@ -905,18 +953,7 @@ fn attention_decode(
         pages.push(slot_pages);
         starts.push(start);
     }
-    let projections = attention_project(ctx, g, w, mixed)?;
-    for (row, (&slot, &start)) in slots.iter().zip(&starts).enumerate() {
-        copy_hidden_token_range_into(
-            ctx,
-            &projections.indexer,
-            row,
-            &mut kv.indexer[slot],
-            start,
-            1,
-        )?;
-    }
-    let plan = PrefillPagedPlan::new_batch_with_cta_tile_q(
+    plan.update_batch_with_cta_tile_q(
         ctx,
         &pages,
         &last_page_lens,
@@ -926,17 +963,35 @@ fn attention_decode(
         g.kv_heads,
         g.head_dim,
         0,
-    )?;
+    )
+}
+
+/// Gated full attention for one token in each slot of `plan`, appended at the
+/// slot's length: the batched hd256 decode entry, which runs FlashInfer's
+/// paged prefill with one query row per slot, the route Qwen3.5 takes for a GQA
+/// group the batch decode kernels do not compile. [`attention_decode_tail`]
+/// has to follow before the output is read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn attention_decode(
+    ctx: &DeviceContext,
+    g: &Geometry,
+    w: &FullAttention,
+    rope: &Rope,
+    kv: &KvPool,
+    plan: &PrefillPagedPlan,
+    mixed: &HiddenStates,
+    out: &mut AttentionTrace,
+) -> Result<()> {
+    let batch = mixed.seq_len;
+    attention_project(ctx, w, mixed, out)?;
     // The entry norms and rotates K in place; the trace keeps the projection.
     let mut k = HiddenStates::uninit(ctx, g.kv_width(), batch)?;
-    copy_hidden_token_range_into(ctx, &projections.k, 0, &mut k, 0, batch)?;
-    let mut q_prepped = HiddenStates::uninit(ctx, g.attn_width(), batch)?;
-    let mut gated = HiddenStates::uninit(ctx, g.attn_width(), batch)?;
+    copy_hidden_token_range_into(ctx, &out.k_proj, 0, &mut k, 0, batch)?;
     attention_decode_via_prefill_hd256_into(
         ctx,
-        &projections.q,
+        &out.q_proj,
         &mut k,
-        &projections.v,
+        &out.v_proj,
         &w.q_norm,
         &w.k_norm,
         &rope.cos,
@@ -944,16 +999,30 @@ fn attention_decode(
         &kv.pool,
         &kv.layout,
         0,
-        &plan,
+        plan,
         g.rotary_dim,
         g.rms_eps,
-        &mut q_prepped,
-        &mut gated,
-    )?;
-    for &slot in slots {
+        &mut out.q_prepped,
+        &mut out.gated,
+    )
+}
+
+/// The part of a decode step whose launches depend on each slot's length: the
+/// token's indexer projection goes into the slot's cache, the slot grows by the
+/// token, and QSA replaces the dense output of the rows past the dense range.
+pub(crate) fn attention_decode_tail(
+    ctx: &DeviceContext,
+    g: &Geometry,
+    w: &FullAttention,
+    rope: &Rope,
+    kv: &mut KvPool,
+    slots: &[usize],
+    out: &mut AttentionTrace,
+) -> Result<()> {
+    for (row, &slot) in slots.iter().enumerate() {
+        let start = kv.lens[slot];
+        copy_hidden_token_range_into(ctx, &out.indexer_qk, row, &mut kv.indexer[slot], start, 1)?;
         kv.lens[slot] += 1;
-    }
-    for (row, (&slot, &start)) in slots.iter().zip(&starts).enumerate() {
         if start >= g.dense_attention_rows() {
             attention_sparse(
                 ctx,
@@ -964,28 +1033,57 @@ fn attention_decode(
                 slot,
                 row,
                 (start, start + 1),
-                &projections.q,
-                &q_prepped,
-                &mut gated,
+                &out.q_proj,
+                &out.q_prepped,
+                &mut out.gated,
             )?;
         }
     }
-    let mut out = HiddenStates::uninit(ctx, g.hidden, batch)?;
-    gemm_into_checked(ctx, &w.o_proj, &gated, &mut out)?;
-    Ok((
-        AttentionTrace {
-            q_proj: projections.q,
-            k_proj: projections.k,
-            v_proj: projections.v,
-            q_prepped,
-            gated,
-            indexer_qk: projections.indexer,
-        },
-        out,
-    ))
+    Ok(())
 }
 
-/// The scatter after the mixer, the second mix, the MoE block and the scatter out.
+/// What a layer computes after its mixer.
+pub(crate) struct MlpStages {
+    stream_after_attn: HiddenStates,
+    mlp_mixed: HiddenStates,
+    mlp_inject: HiddenStates,
+    moe: MoeTrace,
+    pub(crate) stream_out: HiddenStates,
+}
+
+/// The scatter after the mixer, the second mix, the MoE block and the scatter
+/// out. `stream` is the stream the first mix read.
+pub(crate) fn mlp_stages(
+    ctx: &DeviceContext,
+    g: &Geometry,
+    w: &DecoderLayer,
+    stream: &HiddenStates,
+    attn_inject: &HiddenStates,
+    attn_out: &HiddenStates,
+) -> Result<MlpStages> {
+    let rows = stream.seq_len;
+    let mut stream_after_attn = HiddenStates::uninit(ctx, g.stream_width(), rows)?;
+    hc_scatter_add_into(ctx, attn_out, attn_inject, stream, &mut stream_after_attn)?;
+    let (mlp_mixed, mlp_inject) = mix(ctx, g, &w.mlp_hc, &stream_after_attn)?;
+    let moe = moe_prefill(ctx, g, &w.moe, &mlp_mixed)?;
+    let mut stream_out = HiddenStates::uninit(ctx, g.stream_width(), rows)?;
+    hc_scatter_add_into(
+        ctx,
+        &moe.out,
+        &mlp_inject,
+        &stream_after_attn,
+        &mut stream_out,
+    )?;
+    Ok(MlpStages {
+        stream_after_attn,
+        mlp_mixed,
+        mlp_inject,
+        moe,
+        stream_out,
+    })
+}
+
+/// [`mlp_stages`], with the layer's earlier stages gathered into its trace.
 #[allow(clippy::too_many_arguments)]
 fn finish_layer(
     ctx: &DeviceContext,
@@ -998,22 +1096,16 @@ fn finish_layer(
     mixer: MixerTrace,
     attn_out: HiddenStates,
 ) -> Result<LayerTrace> {
-    let rows = stream_in.seq_len;
     // The scatter adds onto the stream the mix read: with the n-gram block,
     // the stream with its output added.
     let base = ple.as_ref().map_or(stream_in, |p| &p.stream);
-    let mut stream_after_attn = HiddenStates::uninit(ctx, g.stream_width(), rows)?;
-    hc_scatter_add_into(ctx, &attn_out, &attn_inject, base, &mut stream_after_attn)?;
-    let (mlp_mixed, mlp_inject) = mix(ctx, g, &w.mlp_hc, &stream_after_attn)?;
-    let moe = moe_prefill(ctx, g, &w.moe, &mlp_mixed)?;
-    let mut stream_out = HiddenStates::uninit(ctx, g.stream_width(), rows)?;
-    hc_scatter_add_into(
-        ctx,
-        &moe.out,
-        &mlp_inject,
-        &stream_after_attn,
-        &mut stream_out,
-    )?;
+    let MlpStages {
+        stream_after_attn,
+        mlp_mixed,
+        mlp_inject,
+        moe,
+        stream_out,
+    } = mlp_stages(ctx, g, w, base, &attn_inject, &attn_out)?;
     Ok(LayerTrace {
         ple,
         attn_mixed,
@@ -1119,14 +1211,7 @@ pub fn layer_decode(
         ids.len()
     );
     state.check_slots(slots)?;
-    let ple = match (&w.ple, state.ple.as_mut()) {
-        (Some(ple), Some(states)) => {
-            let runs: Vec<(usize, &[u32])> = slots.iter().copied().zip(ids.chunks(1)).collect();
-            Some(ple_forward(ctx, g, ple, states, &runs, stream_in)?)
-        }
-        (None, None) => None,
-        _ => bail!("the layer state was built for the other PLE shape"),
-    };
+    let ple = ple_decode(ctx, g, w, state, slots, ids, stream_in)?;
     let (attn_mixed, attn_inject) = mix(
         ctx,
         g,
@@ -1135,11 +1220,18 @@ pub fn layer_decode(
     )?;
     let (mixer, attn_out) = match (&w.mixer, &mut state.mixer) {
         (Mixer::Linear(gdn), MixerState::Linear(states)) => {
-            let (trace, out) = gdn_decode(ctx, g, gdn, states, slots, &attn_mixed)?;
+            let mut pointers = GdnPointers::new(ctx, slots.len())?;
+            pointers.point_at(ctx, states, slots)?;
+            let (trace, out) = gdn_decode(ctx, g, gdn, &pointers, &attn_mixed)?;
             (MixerTrace::Linear(trace), out)
         }
         (Mixer::Full(attn), MixerState::Full(kv)) => {
-            let (trace, out) = attention_decode(ctx, g, attn, rope, kv, slots, &attn_mixed)?;
+            let mut plan = new_decode_plan(ctx, kv, slots.len())?;
+            plan_decode(ctx, g, rope, kv, slots, &mut plan)?;
+            let mut trace = AttentionTrace::new(ctx, g, slots.len())?;
+            attention_decode(ctx, g, attn, rope, kv, &plan, &attn_mixed, &mut trace)?;
+            attention_decode_tail(ctx, g, attn, rope, kv, slots, &mut trace)?;
+            let out = attention_finish(ctx, g, attn, &trace.gated)?;
             (MixerTrace::Full(trace), out)
         }
         _ => bail!("the mixer state was built for the other layer kind"),

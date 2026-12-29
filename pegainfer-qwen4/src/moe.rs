@@ -45,6 +45,17 @@ pub struct MoeTrace {
     pub out: HiddenStates,
 }
 
+impl RoutedExperts {
+    /// Whether the block over `tokens` rows runs without the host reading
+    /// anything back, which a CUDA Graph capture needs.
+    pub(crate) fn stays_on_device(&self, tokens: usize) -> bool {
+        match self {
+            Self::Fp8 { .. } => true,
+            Self::Bf16 { .. } => tokens >= GROUPED_MIN_TOKENS,
+        }
+    }
+}
+
 pub fn moe_prefill(
     ctx: &DeviceContext,
     g: &Geometry,
