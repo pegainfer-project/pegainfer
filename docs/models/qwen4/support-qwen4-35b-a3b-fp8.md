@@ -140,7 +140,7 @@ vLLM ran the **same weights natively** under its registered `Qwen4Exp*` identity
 
 What the table says:
 
-- **Single-stream**, vLLM is 2.4–2.6× faster on TTFT and 2.3× on TPOT. The gap is the engine's eager 40-layer path — one prompt admitted per step, decode through the prefill attention kernel, no graph capture — not the fp8 expert GEMM, whose per-shape A/B is above.
+- **Single-stream**, vLLM is 2.4–2.6× faster on TTFT and 2.3× on TPOT. The gap is the engine's eager 40-layer path — one prompt admitted per step, decode through the prefill attention kernel, no graph capture — not the fp8 expert GEMM, whose per-shape A/B is above. The table predates the decode step's CUDA Graphs.
 - **Batching does not pay yet in the engine.** At two or more slots the decode step costs ~244–263 ms instead of 16 ms, a ~15× jump that is flat in context (the same 244 ms at a 76-token prompt) and flat in batch (244/251/263 ms at 2/4/8 slots), so aggregate throughput stays below the single-stream rate. `ple_forward` re-runs each slot's whole history every step and decode attention goes through the prefill kernel; attributing the flat ~230 ms is the next engine-side task. vLLM scales the other way: 135 → 676 output tok/s from one to eight requests.
 - Both arms produced coherent greedy text. Their outputs differ (different MoE and attention accumulation orders), so this is a latency/throughput comparison; the accuracy evidence is the gate list above.
 

@@ -319,7 +319,7 @@ On the four GH200s of one node:
 | prompt logprobs of the 7 and 3000 token prompts, against the reference's log softmax of the row before each token | median 0.011 and 0.081; the 3000 token prompt, read out in six chunks, reaches 3.04 at a row inside the dense range, every chunk alike and the chunk edges no worse, so the distance is the logits' own after 48 layers |
 | prompt logprobs of a 30000 token prompt | 103 s in all, at most 70 to 75 GiB per card |
 
-The replay is `scripts/accuracy/qwen4_layer_golden.py --layers all --ids <prompt and served tokens but the last> --decode <served tokens − 1>`, which teacher forces the reference on the served sequence, so every step is compared on its own. None of the speed above is tuned: there is no captured step, the stream crosses host memory between cards, every routed expert is its own GEMM pair with a host sync per layer, and a prompt is prefilled alone.
+The replay is `scripts/accuracy/qwen4_layer_golden.py --layers all --ids <prompt and served tokens but the last> --decode <served tokens − 1>`, which teacher forces the reference on the served sequence, so every step is compared on its own. None of the speed above is tuned: it predates the captured decode step, the stream crosses host memory between cards, every routed expert is its own GEMM pair with a host sync per layer, and a prompt is prefilled alone.
 
 ## Layer 1 and the n-gram table
 
@@ -380,10 +380,10 @@ One of the 8 steps picks a different expert set, with the reference's logits for
 | Criterion | Blocked on |
 | --- | --- |
 | Tensor manifest enforced before the first H2D | slice B's loader, which must classify the headers it maps before any upload |
-| A captured decode step | the batched step allocates its buffers and builds its plan on every call; capture wants fixed buffers and a plan refilled in place, attention runs FlashInfer's prefill kernel because the compiled decode list has no GQA group 12, and a row past the dense range scores, selects and attends in launches of its own |
+| The rest of the decode step in CUDA Graphs | the layers replay as graphs cut at the n-gram block, whose rows the host gathers, and at each attention layer, where a row past the dense range scores, selects and attends in launches of its own; one to three rows on bf16 experts stay eager, because the per expert loop reads the routing back |
 | Routed experts in decode | batched decode (four or more rows) already runs the grouped GEMM through `moe_prefill`; the one-to-three-row pointer-batched form is still open (#1107) |
 | Sequences past 32768 tokens | every slot reserves its K/V and indexer rows up front; longer sequences want pages handed out as a sequence grows |
-| Serving speed | next: a captured step, prompts batched with the decode step, EP4 across the cards in place of the layer split, the routed experts above, and skipping redundant dense attention for sparse decode rows |
+| Serving speed | next: prompts batched with the decode step, EP4 across the cards in place of the layer split, the routed experts above, and skipping redundant dense attention for sparse decode rows |
 | Tokenizer / chat-template ID fixtures | transformers **5.16.0+** — the checkpoint's own tokenizer is `Qwen2Tokenizer`, which is older, but fixtures are compared against the reference implementation; nothing in the tree commits token-ID fixtures today |
 
 Note that `pegainfer-server` cannot be compiled on a CPU-only box, so the registration above is verifiable only where a CUDA build works.
