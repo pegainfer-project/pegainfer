@@ -74,6 +74,10 @@ struct Inner {
     /// Descriptors for ops submitted asynchronously and not synchronized
     /// yet. They stay alive until the forward boundary flushes them.
     deferred: Mutex<Vec<OwnedTensor>>,
+    /// `Descs` bundles (e.g. per-prefill-chunk attention descriptors) that must
+    /// outlive the stream but are not worth caching; freed at the same forward
+    /// boundary as `deferred`.
+    deferred_descs: Mutex<Vec<Arc<Descs>>>,
     /// Attention descriptors. Destroying them between IFA calls aborts on
     /// CANN 9.2.1, so they are cached and reused by address. Freed in `Drop`.
     descs: Mutex<HashMap<u64, Arc<Descs>>>,
@@ -412,6 +416,7 @@ impl Device {
                 scratch: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(HashMap::new()),
                 deferred: Mutex::new(Vec::new()),
+                deferred_descs: Mutex::new(Vec::new()),
                 descs: Mutex::new(HashMap::new()),
                 int_arrays: Mutex::new(HashMap::new()),
                 int_arrays_vec: Mutex::new(HashMap::new()),
@@ -591,6 +596,18 @@ impl Device {
         deferred.extend(tensors);
     }
 
+    /// Defer a `Descs` bundle so it is destroyed only after the next stream
+    /// synchronisation (the forward boundary). Used for descriptors built per
+    /// call that are not cached by address.
+    pub(crate) fn defer_descs(&self, descs: Arc<Descs>) {
+        let mut deferred = self
+            .inner
+            .deferred_descs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        deferred.push(descs);
+    }
+
     /// Synchronize the stream, then release descriptors deferred since the
     /// last call. Called at every `Buffer::read` boundary (and hence once per
     /// `Model::forward`), so a caller that reads after a deferring op — not only
@@ -605,6 +622,11 @@ impl Device {
         // Dropping the `OwnedTensor`s destroys the descriptors only after the
         // stream has synchronized.
         deferred.clear();
+        self.inner
+            .deferred_descs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
         Ok(())
     }
 

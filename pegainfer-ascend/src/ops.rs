@@ -1550,20 +1550,13 @@ pub fn attention_fia_prefill(
     let values_ptr = values.as_ptr() as usize;
     let bt_ptr = block_table.as_ptr() as usize;
     let mask_ptr = mask.as_ptr() as usize;
-    let cache_key = key(
-        "fiap",
-        &[
-            rows as i64,
-            heads as i64,
-            kv_heads as i64,
-            dim as i64,
-            block_size as i64,
-            blocks_per_slot as i64,
-            block_num as i64,
-        ],
-        &[q_ptr, out_ptr, keys_ptr, values_ptr, bt_ptr, mask_ptr],
-    );
-    let descs = d.cached_descs(cache_key, || {
+    // Prefill descriptors are keyed on the per-chunk row offset (`q_ptr`/
+    // `out_ptr`) in the address-based cache, so retaining them grows without
+    // bound as prompt lengths vary (`Device::descs` keeps every bundle until
+    // device destruction). Build them per call and defer to the forward
+    // boundary instead -- the previous prefill path's per-forward descriptor
+    // lifetime -- so the cache stays bounded.
+    let descs = std::sync::Arc::new({
         let tq = OwnedTensor::new(
             &[1, rows as i64, heads as i64, dim as i64],
             sys::ACL_BF16,
@@ -1604,12 +1597,13 @@ pub fn attention_fia_prefill(
         let tm = OwnedTensor::new(&[2048, 2048], sys::ACL_INT8, mask_ptr as *mut c_void)?;
         let klist = OwnedTensorList::adopt(std::slice::from_mut(&mut tk))?;
         let vlist = OwnedTensorList::adopt(std::slice::from_mut(&mut tv))?;
-        Ok(crate::device::Descs {
+        crate::device::Descs {
             lists: vec![klist, vlist],
             members: vec![tk, tv],
             tensors: vec![tq, to, tbt, tm],
-        })
-    })?;
+        }
+    });
+    d.defer_descs(std::sync::Arc::clone(&descs));
     let tq = descs.tensors[0].as_ptr();
     let to = descs.tensors[1].as_ptr();
     let tbt = descs.tensors[2].as_ptr();

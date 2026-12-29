@@ -751,16 +751,28 @@ impl Model {
                         )?;
                         r = e;
                     } else {
+                        // Batch single-token (Q_S=1) rows into one FIA decode
+                        // call, one row per distinct slot. Stop before a slot
+                        // that already appears in this batch -- interleaved
+                        // rows like [(0,0),(1,0),(0,1)] must not put slot 0 in
+                        // the same call twice -- and before a same-slot
+                        // consecutive run, which the outer loop handles as a
+                        // prefill chunk.
                         let start = r;
                         let mut batch = 0usize;
                         let mut seqs = Vec::new();
+                        let mut batch_slots: Vec<i32> = Vec::new();
                         while r < rows {
+                            if batch_slots.contains(&host_slots[r]) {
+                                break;
+                            }
                             if r + 1 < rows
                                 && host_slots[r + 1] == host_slots[r]
                                 && host_positions[r + 1] == host_positions[r] + 1
                             {
                                 break;
                             }
+                            batch_slots.push(host_slots[r]);
                             batch += 1;
                             seqs.push(i64::from(host_positions[r]) + 1);
                             r += 1;
@@ -928,20 +940,31 @@ impl Model {
         if let Err(err) = result {
             // A failed step may still have attention tasks queued that read the
             // per-run length arrays asynchronously (the aclIntArray handles are
-            // not guaranteed to be value-copied into the executor), so drain the
-            // stream before releasing them. Best effort: the model is poisoned
-            // either way, but the arrays must outlive any in-flight read.
-            let _ = self.device.synchronize();
-            for t in temps {
-                crate::device::destroy_int_array(t);
+            // not guaranteed to be value-copied into the executor). Only release
+            // them once the stream is known drained; if the drain fails we cannot
+            // rule out an in-flight read, so leak the arrays (the model is
+            // poisoned and will be reloaded) rather than risk a use-after-free.
+            if self.device.synchronize().is_ok() {
+                for t in temps {
+                    crate::device::destroy_int_array(t);
+                }
+            } else {
+                std::mem::forget(temps);
             }
             return Err(err);
         }
         // `prediction.read` synchronizes the stream and drains the descriptors
         // that the non-syncing ops deferred — one sync per forward.
         let ids = self.scratch.predictions.read(outputs.len());
-        for t in temps {
-            crate::device::destroy_int_array(t);
+        // Free the length arrays only if the read (and its implicit sync)
+        // succeeded; otherwise leak them so no queued attention read can touch
+        // freed handles.
+        if ids.is_ok() {
+            for t in temps {
+                crate::device::destroy_int_array(t);
+            }
+        } else {
+            std::mem::forget(temps);
         }
         let ids = ids?;
         self.lengths = next;
