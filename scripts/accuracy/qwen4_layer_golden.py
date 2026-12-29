@@ -203,7 +203,8 @@ def fuse_fp8_experts(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     e4m3 with a per-128x128-block f32 `weight_scale_inv`; the module declares
     `mlp.experts.gate_up_proj` `[experts, 2 * intermediate, hidden]` and
     `mlp.experts.down_proj` `[experts, hidden, intermediate]`. The
-    dequantization is upstream's own: both operands to bf16, then the product,
+    dequantization follows upstream's `Fp8Dequantize`: the e4m3 weight and the
+    f32 block scale are promoted to f32, their product rounded once to bf16,
     which is what `dequantize=True` would hand the model.
     """
     block = 128
@@ -212,8 +213,8 @@ def fuse_fp8_experts(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         return state
 
     def dequantized(key: str) -> torch.Tensor:
-        weight = state[key].to(torch.bfloat16)
-        scale = state[f"{key}_scale_inv"].to(torch.bfloat16)
+        weight = state[key].to(torch.float32)
+        scale = state[f"{key}_scale_inv"].to(torch.float32)
         rows, cols = weight.shape
         scale = scale.repeat_interleave(block, dim=0)[:rows, :]
         full, rem = divmod(cols, block)
@@ -222,7 +223,7 @@ def fuse_fp8_experts(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         )
         if rem:
             weight[:, full * block :] = weight[:, full * block :].mul_(scale[:, full:])
-        return weight
+        return weight.to(torch.bfloat16)
 
     gate_up = torch.stack(
         [
@@ -296,13 +297,14 @@ class Recorder:
     """Forward hooks on the submodules whose boundaries the engine reproduces."""
 
     @staticmethod
-    def indexer_mask(out: torch.Tensor) -> torch.Tensor:
+    def indexer_mask(out: torch.Tensor, kv_len: int) -> torch.Tensor:
         """The engine consumes a `[rows, kv_len]` additive kept-token mask.
 
         transformers 5.16 returns that mask directly; 5.27 returns the selected
-        token indices (`[rows, budget]`, padding -1). The incomplete tail is
-        unconditional, so the largest index is the newest key and therefore
-        fixes `kv_len`.
+        token indices (`[rows, budget]`, padding -1). `kv_len` is the pass's
+        known cache length — the past tokens plus this pass's rows — not
+        inferred from the selected indices, which top-k can keep below the
+        newest complete block (e.g. 2052 keys selecting only up to 2047).
         """
         if out.dtype not in (torch.int32, torch.int64):
             return out
@@ -312,8 +314,9 @@ class Recorder:
             batch, rows = 1, 1
         else:
             raise ValueError(f"indexer indices have unexpected shape {tuple(out.shape)}")
+        if kv_len <= 0:
+            raise ValueError(f"indexer mask needs a positive cache length, got {kv_len}")
         flat = out.reshape(batch * rows, -1)
-        kv_len = int(flat.max().item()) + 1
         # The gate's frozen convention is the additive mask: zero keeps a key,
         # the dtype's minimum drops it.
         mask = torch.full(
@@ -330,6 +333,7 @@ class Recorder:
     def __init__(self, layer):
         self.captured: dict[str, torch.Tensor] = {}
         self.handles = []
+        self.kv_len: int | None = None
         if layer.ple is not None:
             self.output(layer.ple.ple_embedding, lambda out: {"ple_embeds": out})
             self.output(layer.ple.key_proj, lambda out: {"ple_key": out})
@@ -353,7 +357,7 @@ class Recorder:
             self.output(sublayer.q_norm, lambda out: {"attn_q_normed": out})
             self.output(sublayer.k_norm, lambda out: {"attn_k_normed": out})
             self.output(sublayer.indexer.index_qk_proj, lambda out: {"attn_indexer_qk": out})
-            self.output(sublayer.indexer, lambda out: {"attn_indexer_mask": self.indexer_mask(out)})
+            self.output(sublayer.indexer, lambda out: {"attn_indexer_mask": self.indexer_mask(out, self.kv_len)})
             self.inputs(sublayer.o_proj, lambda args: {"attn_gated": args[0]})
             self.output(sublayer, lambda out: {"attn_out": out[0]})
         self.inputs(layer.mlp_hyper_connection, lambda args: {"stream_after_attn": args[0]})
@@ -476,7 +480,8 @@ class Chain:
                 module = self.layer(layer)
                 recorder = Recorder(module)
                 source = f"layer{layers[index - 1]}_stream_out" if index else "stream_in"
-                for p, (prefix, _, _) in enumerate(passes):
+                for p, (prefix, pass_ids, start) in enumerate(passes):
+                    recorder.kv_len = start + pass_ids.shape[1]
                     if feed is not None:
                         streams[p] = feed[prefix + source].to(self.device).view_as(streams[p])
                     streams[p] = module(streams[p], past_key_values=cache, conv_mask=None, **inputs[p])
