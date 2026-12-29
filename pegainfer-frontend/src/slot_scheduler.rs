@@ -326,7 +326,6 @@ mod tests {
             prompt_logprobs: None,
             trace_parent: None,
             client_label: None,
-            grammar: None,
         }
     }
     fn executor(

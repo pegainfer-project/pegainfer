@@ -188,7 +188,6 @@ fn request(prompt_len: usize, max_tokens: usize) -> Request {
         prompt_logprobs: None,
         trace_parent: None,
         client_label: None,
-        grammar: None,
     }
 }
 

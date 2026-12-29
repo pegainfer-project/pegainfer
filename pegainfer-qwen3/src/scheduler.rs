@@ -77,7 +77,7 @@ impl PendingRequest {
             lora_adapter: req.lora_adapter,
             prompt_tokens: req.prompt_tokens,
             params: req.params,
-            grammar_constraint: req.grammar,
+            grammar_constraint: None,
             grammar: None,
             stop_policy: req.stop_policy,
             max_tokens: req.max_tokens,

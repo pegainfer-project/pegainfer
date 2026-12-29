@@ -82,8 +82,6 @@ pub struct Request {
     /// External request name for scheduler-side logs only; never used for
     /// routing (that is [`RequestId`]).
     pub client_label: Option<std::sync::Arc<str>>,
-    /// Completion constraint description; compiled by the sampler before admission.
-    pub grammar: Option<crate::sampler::GrammarConstraint>,
 }
 
 /// One submitted request as the scheduler receives it: the id of its open

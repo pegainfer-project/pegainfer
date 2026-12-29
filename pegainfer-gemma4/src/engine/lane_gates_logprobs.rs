@@ -270,7 +270,6 @@ fn ceiling_probe(prompt_len: usize, prompt_logprobs: Option<usize>) -> Request {
         prompt_logprobs,
         trace_parent: None,
         client_label: None,
-        grammar: None,
     }
 }
 

@@ -61,7 +61,6 @@ pub(crate) fn request(
         prompt_logprobs: None,
         trace_parent: None,
         client_label: None,
-        grammar: None,
     }
 }
 
@@ -139,6 +138,23 @@ impl EngineHarness {
             .as_ref()
             .expect("harness handle lives until drop")
             .submit(request);
+        self.stream(control)
+    }
+
+    pub(crate) fn submit_with_grammar(
+        &self,
+        request: Request,
+        grammar: pegainfer_frontend::sampler::GrammarConstraint,
+    ) -> RequestStream {
+        let control = self
+            .handle
+            .as_ref()
+            .expect("harness handle lives until drop")
+            .submit_with_grammar(request, grammar);
+        self.stream(control)
+    }
+
+    fn stream(&self, control: RequestControl) -> RequestStream {
         RequestStream {
             id: control.id(),
             control,

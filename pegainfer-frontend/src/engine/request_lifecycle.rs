@@ -44,6 +44,7 @@ pub type StepReceiver = tokio::sync::mpsc::UnboundedReceiver<StepOutputs>;
 pub(crate) struct RequestEnvelope {
     /// `Some` until [`Self::consume`]; `Drop` fires on `Some`.
     inner: Option<EnvelopeInner>,
+    pub(crate) grammar: Option<crate::sampler::GrammarConstraint>,
 }
 
 pub(crate) struct EnvelopeInner {
@@ -63,10 +64,12 @@ impl RequestEnvelope {
         abort: Arc<AtomicBool>,
         tx: StepSender,
         request: Request,
+        grammar: Option<crate::sampler::GrammarConstraint>,
         queued_at: Instant,
         retire: Option<super::sink::RetireGuard>,
     ) -> Self {
         Self {
+            grammar,
             inner: Some(EnvelopeInner {
                 id,
                 abort,

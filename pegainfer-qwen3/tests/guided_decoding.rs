@@ -75,8 +75,7 @@ fn guided_requests_survive_mixed_batches_chunking_truncation_and_abort() {
             128,
         );
         req.logprobs = Some(3);
-        req.grammar = Some(grammar.clone());
-        streams.push(engine.submit(req));
+        streams.push(engine.submit_with_grammar(req, grammar.clone()));
     }
     let unconstrained = engine.submit(request(prompt[..16].to_vec(), SamplingParams::default(), 6));
     for (i, stream) in streams.into_iter().enumerate() {
@@ -112,25 +111,25 @@ fn guided_requests_survive_mixed_batches_chunking_truncation_and_abort() {
         eprintln!("guided case {i}: {text:?}");
     }
     unconstrained.expect_finished();
-    let mut req = request(prompt[..16].to_vec(), SamplingParams::default(), 1);
-    req.grammar = Some(Grammar::Regex("[a-z]{100}".into()));
+    let req = request(prompt[..16].to_vec(), SamplingParams::default(), 1);
     assert!(matches!(
-        engine.submit(req).expect_finished().terminal,
+        engine
+            .submit_with_grammar(req, Grammar::Regex("[a-z]{100}".into()))
+            .expect_finished()
+            .terminal,
         Terminal::Finished {
             reason: FinishReason::Length,
             ..
         }
     ));
-    let mut req = request(prompt.clone(), SamplingParams::default(), 1000);
-    req.grammar = Some(Grammar::Regex("[a-z]{100}".into()));
-    let mut stream = engine.submit(req);
+    let req = request(prompt.clone(), SamplingParams::default(), 1000);
+    let mut stream = engine.submit_with_grammar(req, Grammar::Regex("[a-z]{100}".into()));
     assert!(stream.recv().is_some());
     stream.control.abort();
     drop(stream);
     engine.generate(prompt[..16].to_vec(), SamplingParams::default(), 2);
-    let mut invalid = request(prompt[..16].to_vec(), SamplingParams::default(), 2);
-    invalid.grammar = Some(Grammar::Regex("[".into()));
-    let mut rejected = engine.submit(invalid);
+    let invalid = request(prompt[..16].to_vec(), SamplingParams::default(), 2);
+    let mut rejected = engine.submit_with_grammar(invalid, Grammar::Regex("[".into()));
     loop {
         let update = rejected.recv().expect("malformed grammar must terminate");
         if let Some(terminal) = update.terminal {

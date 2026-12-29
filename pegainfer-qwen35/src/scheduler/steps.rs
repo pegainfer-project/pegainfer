@@ -718,7 +718,6 @@ pub(super) fn promote_or_requeue(
         active_cohorts[target_cohort.index()].push(ActiveRequest35 {
             id: req.id,
             client_label: req.request.client_label,
-            grammar: None,
             backend_state: active_backend_state,
             last_token: first_token,
             max_tokens: req.request.max_tokens,

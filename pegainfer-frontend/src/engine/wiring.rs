@@ -109,6 +109,15 @@ impl SchedulerHandle {
         self.submit_with_retire_guard(request, None)
     }
 
+    /// Opt into constrained decoding. Ordinary [`Self::submit`] requests have no grammar.
+    pub fn submit_with_grammar(
+        &self,
+        request: Request,
+        grammar: crate::sampler::GrammarConstraint,
+    ) -> RequestControl {
+        self.submit_inner(request, Some(grammar), None)
+    }
+
     /// Submit with a resource that must survive until the scheduler retires
     /// the request — the frontend's engine-admission permit. The permit rides
     /// the request's ledger account, so a client that disconnects or cancels
@@ -116,6 +125,15 @@ impl SchedulerHandle {
     pub fn submit_with_retire_guard(
         &self,
         request: Request,
+        retire: Option<super::sink::RetireGuard>,
+    ) -> RequestControl {
+        self.submit_inner(request, None, retire)
+    }
+
+    pub(crate) fn submit_inner(
+        &self,
+        request: Request,
+        grammar: Option<crate::sampler::GrammarConstraint>,
         retire: Option<super::sink::RetireGuard>,
     ) -> RequestControl {
         let id = RequestId::new(self.next_id.fetch_add(1, Ordering::Relaxed));
@@ -142,6 +160,7 @@ impl SchedulerHandle {
             abort,
             self.step_tx.clone(),
             request,
+            grammar,
             Instant::now(),
             retire,
         );

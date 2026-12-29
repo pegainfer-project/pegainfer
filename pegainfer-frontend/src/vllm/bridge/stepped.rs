@@ -486,7 +486,7 @@ impl SteppedEngineBridge {
             }
         };
 
-        let control = self.scheduler.submit_with_retire_guard(
+        let control = self.scheduler.submit_inner(
             Request {
                 prompt_tokens,
                 // Keep the legacy SamplingParams lowering unchanged for stepped
@@ -503,8 +503,8 @@ impl SteppedEngineBridge {
                 prompt_logprobs: requested_prompt_logprobs(&sampling_params),
                 trace_parent,
                 client_label: Some(Arc::from(request_id.as_str())),
-                grammar,
             },
+            grammar,
             Some(RetireGuard::new(permit)),
         );
 
@@ -765,7 +765,6 @@ mod tests {
             prompt_logprobs: None,
             trace_parent: None,
             client_label: None,
-            grammar: None,
         }
     }
 

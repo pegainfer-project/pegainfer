@@ -30,13 +30,13 @@ pub trait Scheduler: Send {
         false
     }
 
-    /// Direct engine callers receive the same validation as protocol callers.
-    fn validate_grammar(&self, request: &super::Request) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            request.grammar.is_none() || self.supports_grammar(),
-            "structured outputs in this execution configuration"
-        );
-        Ok(())
+    /// A scheduler must explicitly accept constrained submissions.
+    fn submit_with_grammar(
+        &mut self,
+        _request: QueuedRequest,
+        _grammar: crate::sampler::GrammarConstraint,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("structured outputs in this execution configuration")
     }
 
     /// Take ownership of one submitted request. Ownership transfer only —
@@ -93,6 +93,29 @@ pub fn spawn_scheduler<S: Scheduler + 'static>(name: &str, scheduler: S) -> Live
     }
 }
 
+// Both a busy driver and one waking from an idle park must enforce constraints.
+fn dispatch(
+    scheduler: &mut impl Scheduler,
+    ledger: &mut RequestLedger,
+    mut envelope: super::request_lifecycle::RequestEnvelope,
+) {
+    let grammar = envelope.grammar.take();
+    let queued = ledger.register(envelope);
+    if let Some(grammar) = grammar {
+        let id = queued.id;
+        if let Err(error) = scheduler.submit_with_grammar(queued, grammar) {
+            ledger.reject(
+                id,
+                super::RejectReason::Unsupported {
+                    feature: error.to_string(),
+                },
+            );
+        }
+    } else {
+        scheduler.submit(queued);
+    }
+}
+
 /// The polling loop. Exits when the frontend is gone (submission channel
 /// disconnected) and the scheduler reports itself drained, or when `step`
 /// reports a fatal error. An idle iteration (nothing running or waiting) either
@@ -123,19 +146,7 @@ pub fn drive_with_health<S: Scheduler>(
         health.beat();
         loop {
             match submissions.try_recv() {
-                Ok(envelope) => {
-                    let queued = ledger.register(envelope);
-                    if let Err(error) = scheduler.validate_grammar(&queued.request) {
-                        ledger.reject(
-                            queued.id,
-                            super::RejectReason::Unsupported {
-                                feature: error.to_string(),
-                            },
-                        );
-                    } else {
-                        scheduler.submit(queued);
-                    }
-                }
+                Ok(envelope) => dispatch(&mut scheduler, &mut ledger, envelope),
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     submissions_open = false;
@@ -164,10 +175,7 @@ pub fn drive_with_health<S: Scheduler>(
             }
             if scheduler.may_park_when_idle() {
                 match submissions.recv_timeout(IDLE_PARK_TIMEOUT) {
-                    Ok(envelope) => {
-                        let queued = ledger.register(envelope);
-                        scheduler.submit(queued);
-                    }
+                    Ok(envelope) => dispatch(&mut scheduler, &mut ledger, envelope),
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                         submissions_open = false;
@@ -262,7 +270,6 @@ mod tests {
             prompt_logprobs: None,
             trace_parent: None,
             client_label: None,
-            grammar: None,
         }
     }
 
@@ -590,6 +597,21 @@ mod tests {
             "parked driver waited for timeout instead of waking immediately: {:?}",
             submit_started.elapsed()
         );
+
+        // The idle wake-up path must reject a constraint on an ordinary scheduler.
+        let guided = handle.submit_with_grammar(
+            request(1),
+            crate::sampler::GrammarConstraint::Choice(vec!["yes".into()]),
+        );
+        loop {
+            let step = steps
+                .blocking_recv()
+                .expect("guided request must terminate");
+            if let Some(update) = step.updates.iter().find(|u| u.id == guided.id()) {
+                assert!(matches!(update.terminal, Some(Terminal::Rejected { .. })));
+                break;
+            }
+        }
 
         // Dropping the handle disconnects the channel and wakes immediately.
         let close_started = Instant::now();

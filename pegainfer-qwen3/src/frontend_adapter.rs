@@ -304,6 +304,24 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
         }
     }
 
+    fn enqueue(
+        &mut self,
+        request: QueuedRequest,
+        grammar: Option<pegainfer_frontend::sampler::GrammarConstraint>,
+    ) {
+        // Already-aborted requests ride the normal path: admission re-checks
+        // the abort flag and retires them (`admit_or_retire`).
+        let QueuedRequest { id, request } = request;
+        self.tracker.enter_queue(id, request.trace_parent);
+        let mut pending = PendingRequest::from_request(id, request);
+        pending.grammar_constraint = grammar;
+        if self.pending_control.is_empty() {
+            self.deferred.push(pending);
+        } else {
+            self.post_control_deferred.push(pending);
+        }
+    }
+
     /// Compile once before KV admission; malformed constraints reject only
     /// their request and cannot poison the running engine.
     fn compile_pending_grammars(&mut self, ledger: &mut RequestLedger) {
@@ -681,35 +699,30 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
         self.executor.supports_grammar() && self.grammar_compiler.is_some()
     }
 
-    fn validate_grammar(&self, request: &pegainfer_frontend::engine::Request) -> Result<()> {
-        if request.grammar.is_some() {
-            anyhow::ensure!(
-                self.supports_grammar(),
-                "structured outputs require single-GPU Qwen3 without decode overlap"
-            );
-            let eos = self
-                .grammar_compiler
-                .as_ref()
-                .expect("checked grammar support")
-                .eos_token();
-            request
-                .stop_policy
-                .validate_grammar_eos(eos, |id| self.executor.is_stop_token(id))?;
-        }
+    fn submit_with_grammar(
+        &mut self,
+        queued: QueuedRequest,
+        grammar: pegainfer_frontend::sampler::GrammarConstraint,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.supports_grammar(),
+            "structured outputs require single-GPU Qwen3 without decode overlap"
+        );
+        let eos = self
+            .grammar_compiler
+            .as_ref()
+            .expect("checked grammar support")
+            .eos_token();
+        queued
+            .request
+            .stop_policy
+            .validate_grammar_eos(eos, |id| self.executor.is_stop_token(id))?;
+        self.enqueue(queued, Some(grammar));
         Ok(())
     }
 
     fn submit(&mut self, request: QueuedRequest) {
-        // Already-aborted requests ride the normal path: admission re-checks
-        // the abort flag and retires them (`admit_or_retire`).
-        let QueuedRequest { id, request } = request;
-        self.tracker.enter_queue(id, request.trace_parent);
-        let pending = PendingRequest::from_request(id, request);
-        if self.pending_control.is_empty() {
-            self.deferred.push(pending);
-        } else {
-            self.post_control_deferred.push(pending);
-        }
+        self.enqueue(request, None);
     }
 
     fn step(&mut self, ledger: &mut RequestLedger) -> Result<()> {

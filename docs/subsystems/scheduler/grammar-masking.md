@@ -4,6 +4,8 @@
 
 ## Request lifecycle
 
+Rust callers keep the original `Request` fields. `SchedulerHandle::submit(request)` and `submit_with_retire_guard` default to unconstrained decoding. Use `submit_with_grammar(request, constraint)` to opt in. The submission envelope carries the constraint to the scheduler, including when a request wakes an idle driver.
+
 The vLLM bridge translates `structured_outputs` and `response_format` into a descriptor. Qwen3 compiles it before KV admission. The first constrained request loads the tokenizer trie. A bounded cache holds 64 pristine parser templates, and every request gets an independent session. Invalid grammars fail that request without stopping the engine.
 
 The session follows the request across prefill, decode and batch compaction. Unfinished prefill chunks and prompt scoring never consume the grammar. Cancellation and retirement release the session. Two live requests must never share a session.
