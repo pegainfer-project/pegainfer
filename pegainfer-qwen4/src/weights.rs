@@ -28,6 +28,7 @@ use pegainfer_kernels::tensor::DeviceMatrix;
 use pegainfer_kernels::tensor::DeviceVec;
 use safetensors::Dtype;
 use safetensors::SafeTensors;
+use safetensors::tensor::TensorView;
 
 use crate::config::Config;
 use crate::config::LayerKind;
@@ -621,7 +622,7 @@ fn load_fp8_bank(
         .alloc_zeros::<u8>(experts * rows_per_expert * cols)
         .map_err(|err| anyhow::anyhow!("MoE fp8 bank: {err}"))?;
     {
-        let sources: Vec<&[u8]> = weights.iter().map(|view| view.data()).collect();
+        let sources: Vec<&[u8]> = weights.iter().map(TensorView::data).collect();
         stager.upload(&sources, &mut weight)?;
     }
     let mut scale = ctx
@@ -1133,13 +1134,12 @@ mod tests {
     /// the experts would simply be the wrong ones.
     ///
     /// `PEGAINFER_QWEN4_LAYER0_DIR` names a model directory holding layer 0's
-    /// shards; the test skips without it.
+    /// shards.
     #[test]
+    #[ignore = "needs a GPU and PEGAINFER_QWEN4_LAYER0_DIR"]
     fn the_fp8_bank_is_the_checkpoints_own_bytes() {
-        let Some(dir) = std::env::var_os("PEGAINFER_QWEN4_LAYER0_DIR") else {
-            eprintln!("skipping: PEGAINFER_QWEN4_LAYER0_DIR is unset");
-            return;
-        };
+        let dir = std::env::var_os("PEGAINFER_QWEN4_LAYER0_DIR")
+            .expect("PEGAINFER_QWEN4_LAYER0_DIR names a model directory");
         let dir = Path::new(&dir);
         let config = load_config(dir).expect("config");
         assert_eq!(config.quantization, Quantization::Fp8 { block: 128 });

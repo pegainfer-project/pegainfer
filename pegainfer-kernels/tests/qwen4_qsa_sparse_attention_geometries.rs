@@ -41,15 +41,15 @@ fn build(heads: usize, kv_heads: usize) -> Case {
     let layout = PagedKvLayout::new(1, kv_heads, HEAD_DIM, PAGE);
     let pages = TOKENS.div_ceil(PAGE);
     let mut pool = vec![bf16::ZERO; pages * layout.page_stride];
-    for value in pool.iter_mut() {
+    for value in &mut pool {
         *value = bf16::from_f32(rng.unit() * 2.0 - 1.0);
     }
     let mut q_full = vec![bf16::ZERO; ROWS * heads * 2 * HEAD_DIM];
-    for value in q_full.iter_mut() {
+    for value in &mut q_full {
         *value = bf16::from_f32(rng.unit() * 2.0 - 1.0);
     }
     let mut q_prepped = vec![bf16::ZERO; ROWS * heads * HEAD_DIM];
-    for value in q_prepped.iter_mut() {
+    for value in &mut q_prepped {
         *value = bf16::from_f32(rng.unit() * 2.0 - 1.0);
     }
     // Each row keeps its own causal prefix minus a few dropped tokens, so the

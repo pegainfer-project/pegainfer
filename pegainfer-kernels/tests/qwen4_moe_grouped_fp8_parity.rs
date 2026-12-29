@@ -133,7 +133,7 @@ fn run(ctx: &DeviceContext, case: &Case, swap: bool) -> (Vec<f64>, Vec<f64>) {
     let mut rng = common::Lcg(0x2545_F491_4F6C_DD1D);
 
     let mut weight = vec![0u8; EXPERTS * case.n * case.k];
-    for byte in weight.iter_mut() {
+    for byte in &mut weight {
         // Any byte but the two NaN encodings.
         let mut value = (rng.next() & 0xff) as u8;
         if value & 0x7f == 0x7f {
@@ -144,11 +144,11 @@ fn run(ctx: &DeviceContext, case: &Case, swap: bool) -> (Vec<f64>, Vec<f64>) {
     let scale_rows = case.n.div_ceil(FP8_SCALE_BLOCK);
     let scale_cols = case.k.div_ceil(FP8_SCALE_BLOCK);
     let mut scale = vec![0f32; EXPERTS * scale_rows * scale_cols];
-    for value in scale.iter_mut() {
+    for value in &mut scale {
         *value = 0.02 + 0.38 * rng.unit();
     }
     let mut x = vec![bf16::ZERO; pairs * case.k];
-    for value in x.iter_mut() {
+    for value in &mut x {
         *value = bf16::from_f32(rng.unit() * 2.0 - 1.0);
     }
 
