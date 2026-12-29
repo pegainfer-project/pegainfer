@@ -328,8 +328,8 @@ fn mix(
 ) -> Result<(HiddenStates, HiddenStates)> {
     let rows = stream.seq_len;
     let mut scratch = HcMixScratch::new(ctx, rows, g.hidden, g.hc_count, g.hc_lowrank, true)?;
-    let mut mixed = HiddenStates::zeros(ctx, g.hidden, rows)?;
-    let mut inject = HiddenStates::zeros(ctx, g.hc_count, rows)?;
+    let mut mixed = HiddenStates::uninit(ctx, g.hidden, rows)?;
+    let mut inject = HiddenStates::uninit(ctx, g.hc_count, rows)?;
     hc_mix_into(
         ctx,
         &hc.norm,
@@ -356,9 +356,9 @@ fn ple_project(
 ) -> Result<(HiddenStates, HiddenStates, HiddenStates)> {
     let gathered = ple.rows.gather(row_ids)?;
     let embeds = HiddenStates::from_host(ctx, &gathered, g.ple_embed, rows)?;
-    let mut key = HiddenStates::zeros(ctx, g.stream_width(), rows)?;
+    let mut key = HiddenStates::uninit(ctx, g.stream_width(), rows)?;
     gemm_into_checked(ctx, &ple.key_proj, &embeds, &mut key)?;
-    let mut value = HiddenStates::zeros(ctx, g.hidden, rows)?;
+    let mut value = HiddenStates::uninit(ctx, g.hidden, rows)?;
     gemm_into_checked(ctx, &ple.value_proj, &embeds, &mut value)?;
     Ok((embeds, key, value))
 }
@@ -374,9 +374,8 @@ fn ple_block(
     value: &HiddenStates,
     rows: usize,
 ) -> Result<HiddenStates> {
-    let mut out = HiddenStates::zeros(ctx, g.stream_width(), rows)?;
-    let mut workspace: CudaSlice<bf16> =
-        ctx.stream.alloc_zeros(ple.geometry.workspace_len(rows))?;
+    let mut out = HiddenStates::uninit(ctx, g.stream_width(), rows)?;
+    let mut workspace: CudaSlice<bf16> = ctx.alloc_uninit(ple.geometry.workspace_len(rows))?;
     ple_block_into(
         ctx,
         &ple.geometry,
@@ -442,15 +441,15 @@ fn ple_forward(
         histories.push(history);
     }
     let (embeds, key, value) = ple_project(ctx, g, ple, &row_ids, rows)?;
-    let mut out = HiddenStates::zeros(ctx, g.stream_width(), rows)?;
+    let mut out = HiddenStates::uninit(ctx, g.stream_width(), rows)?;
     let mut row = 0;
     for (&(slot, ids), history) in runs.iter().zip(&histories) {
         let state = &mut states[slot];
         let (carried, new) = (state.rows, ids.len());
         let total = carried + new;
-        let mut all_stream = HiddenStates::zeros(ctx, g.stream_width(), total)?;
-        let mut all_key = HiddenStates::zeros(ctx, g.stream_width(), total)?;
-        let mut all_value = HiddenStates::zeros(ctx, g.hidden, total)?;
+        let mut all_stream = HiddenStates::uninit(ctx, g.stream_width(), total)?;
+        let mut all_key = HiddenStates::uninit(ctx, g.stream_width(), total)?;
+        let mut all_value = HiddenStates::uninit(ctx, g.hidden, total)?;
         // A fresh slot carries nothing, and the copy refuses zero rows.
         if carried > 0 {
             copy_hidden_token_range_into(ctx, &state.stream, 0, &mut all_stream, 0, carried)?;
@@ -465,7 +464,7 @@ fn ple_forward(
         ple_remember(ctx, ple, state, history, &all_stream, &all_key, &all_value)?;
         row += new;
     }
-    let mut stream = HiddenStates::zeros(ctx, g.stream_width(), rows)?;
+    let mut stream = HiddenStates::uninit(ctx, g.stream_width(), rows)?;
     add_batch_into(ctx, stream_in, &out, &mut stream)?;
     Ok(PleTrace {
         embeds,
@@ -484,13 +483,13 @@ fn gdn_project(
     mixed: &HiddenStates,
 ) -> Result<(HiddenStates, HiddenStates, HiddenStates, HiddenStates)> {
     let rows = mixed.seq_len;
-    let mut qkv = HiddenStates::zeros(ctx, g.qkv_width(), rows)?;
+    let mut qkv = HiddenStates::uninit(ctx, g.qkv_width(), rows)?;
     gemm_into_checked(ctx, &w.in_proj_qkv, mixed, &mut qkv)?;
-    let mut z_proj = HiddenStates::zeros(ctx, g.value_width(), rows)?;
+    let mut z_proj = HiddenStates::uninit(ctx, g.value_width(), rows)?;
     gemm_into_checked(ctx, &w.in_proj_z, mixed, &mut z_proj)?;
-    let mut b_proj = HiddenStates::zeros(ctx, g.value_heads, rows)?;
+    let mut b_proj = HiddenStates::uninit(ctx, g.value_heads, rows)?;
     gemm_into_checked(ctx, &w.in_proj_b, mixed, &mut b_proj)?;
-    let mut a_proj = HiddenStates::zeros(ctx, g.value_heads, rows)?;
+    let mut a_proj = HiddenStates::uninit(ctx, g.value_heads, rows)?;
     gemm_into_checked(ctx, &w.in_proj_a, mixed, &mut a_proj)?;
     Ok((qkv, z_proj, b_proj, a_proj))
 }
@@ -504,7 +503,7 @@ fn gdn_finish(
     z_proj: &HiddenStates,
 ) -> Result<(HiddenStates, HiddenStates)> {
     let rows = core.seq_len;
-    let mut normed = HiddenStates::zeros(ctx, g.value_width(), rows)?;
+    let mut normed = HiddenStates::uninit(ctx, g.value_width(), rows)?;
     rms_norm_gated_batch_into(
         ctx,
         core,
@@ -516,7 +515,7 @@ fn gdn_finish(
         g.rms_eps,
         GatedNormActivation::Sigmoid,
     );
-    let mut out = HiddenStates::zeros(ctx, g.hidden, rows)?;
+    let mut out = HiddenStates::uninit(ctx, g.hidden, rows)?;
     gemm_into_checked(ctx, &w.out_proj, &normed, &mut out)?;
     Ok((normed, out))
 }
@@ -532,7 +531,7 @@ fn gdn_prefill(
 ) -> Result<(GdnTrace, HiddenStates)> {
     let rows = mixed.seq_len;
     let (qkv, z_proj, b_proj, a_proj) = gdn_project(ctx, g, w, mixed)?;
-    let mut qkv_conv = HiddenStates::zeros(ctx, g.qkv_width(), rows)?;
+    let mut qkv_conv = HiddenStates::uninit(ctx, g.qkv_width(), rows)?;
     conv1d_prefill_batch_into(
         ctx,
         &qkv,
@@ -543,7 +542,7 @@ fn gdn_prefill(
     );
     let mut scratch =
         GdrChunkwiseScratch35::from_dims(ctx, g.value_heads, g.key_dim, g.value_dim, rows)?;
-    let mut core = HiddenStates::zeros(ctx, g.value_width(), rows)?;
+    let mut core = HiddenStates::uninit(ctx, g.value_width(), rows)?;
     gated_delta_rule_prefill_chunkwise_into(
         ctx,
         &qkv_conv,
@@ -595,7 +594,7 @@ fn gdn_decode(
     }
     let conv_ptrs: CudaSlice<u64> = ctx.stream.clone_htod(&conv)?;
     let recurrent_ptrs: CudaSlice<u64> = ctx.stream.clone_htod(&recurrent)?;
-    let mut qkv_conv = HiddenStates::zeros(ctx, g.qkv_width(), batch)?;
+    let mut qkv_conv = HiddenStates::uninit(ctx, g.qkv_width(), batch)?;
     conv1d_decode_batch_into(
         ctx,
         &qkv,
@@ -604,7 +603,7 @@ fn gdn_decode(
         &mut qkv_conv,
         g.conv_kernel,
     );
-    let mut core = HiddenStates::zeros(ctx, g.value_width(), batch)?;
+    let mut core = HiddenStates::uninit(ctx, g.value_width(), batch)?;
     gated_delta_rule_decode_batch_into(
         ctx,
         &qkv_conv,
@@ -667,7 +666,7 @@ fn attention_project(
 ) -> Result<Projections> {
     let rows = mixed.seq_len;
     let project = |weight: &DeviceMatrix, width: usize| -> Result<HiddenStates> {
-        let mut out = HiddenStates::zeros(ctx, width, rows)?;
+        let mut out = HiddenStates::uninit(ctx, width, rows)?;
         gemm_into_checked(ctx, weight, mixed, &mut out)?;
         Ok(out)
     };
@@ -763,10 +762,8 @@ pub fn qsa_select(
     let positions: CudaSlice<i32> = ctx.stream.clone_htod(&positions)?;
     let visible: CudaSlice<i32> = ctx.stream.clone_htod(&visible)?;
     let blocks = end / g.indexer_compress_ratio;
-    let mut scores = ctx.stream.alloc_zeros::<f32>(rows * blocks)?;
-    let mut pooled = ctx
-        .stream
-        .alloc_zeros::<bf16>(blocks * g.indexer_head_dim)?;
+    let mut scores = ctx.alloc_uninit::<f32>(rows * blocks)?;
+    let mut pooled = ctx.alloc_uninit::<bf16>(blocks * g.indexer_head_dim)?;
     qsa_indexer_block_scores_into(
         ctx,
         &fused.data,
@@ -783,7 +780,7 @@ pub fn qsa_select(
         &mut pooled,
         g.rms_eps,
     )?;
-    let mut mask = ctx.stream.alloc_zeros::<u8>(rows * end)?;
+    let mut mask = ctx.alloc_uninit::<u8>(rows * end)?;
     qsa_indexer_select_into(
         ctx,
         &scores,
@@ -826,8 +823,8 @@ fn attention_prefill(
         rows,
     )?;
     let pages = kv.pages(slot, kv_len)?;
-    let mut q_prepped = HiddenStates::zeros(ctx, g.attn_width(), rows)?;
-    let mut gated = HiddenStates::zeros(ctx, g.attn_width(), rows)?;
+    let mut q_prepped = HiddenStates::uninit(ctx, g.attn_width(), rows)?;
+    let mut gated = HiddenStates::uninit(ctx, g.attn_width(), rows)?;
     attention_prefill_hd256_into(
         ctx,
         &projections.q,
@@ -866,7 +863,7 @@ fn attention_prefill(
             &mut gated,
         )?;
     }
-    let mut out = HiddenStates::zeros(ctx, g.hidden, rows)?;
+    let mut out = HiddenStates::uninit(ctx, g.hidden, rows)?;
     gemm_into_checked(ctx, &w.o_proj, &gated, &mut out)?;
     Ok((
         AttentionTrace {
@@ -931,10 +928,10 @@ fn attention_decode(
         0,
     )?;
     // The entry norms and rotates K in place; the trace keeps the projection.
-    let mut k = HiddenStates::zeros(ctx, g.kv_width(), batch)?;
+    let mut k = HiddenStates::uninit(ctx, g.kv_width(), batch)?;
     copy_hidden_token_range_into(ctx, &projections.k, 0, &mut k, 0, batch)?;
-    let mut q_prepped = HiddenStates::zeros(ctx, g.attn_width(), batch)?;
-    let mut gated = HiddenStates::zeros(ctx, g.attn_width(), batch)?;
+    let mut q_prepped = HiddenStates::uninit(ctx, g.attn_width(), batch)?;
+    let mut gated = HiddenStates::uninit(ctx, g.attn_width(), batch)?;
     attention_decode_via_prefill_hd256_into(
         ctx,
         &projections.q,
@@ -973,7 +970,7 @@ fn attention_decode(
             )?;
         }
     }
-    let mut out = HiddenStates::zeros(ctx, g.hidden, batch)?;
+    let mut out = HiddenStates::uninit(ctx, g.hidden, batch)?;
     gemm_into_checked(ctx, &w.o_proj, &gated, &mut out)?;
     Ok((
         AttentionTrace {
@@ -1005,11 +1002,11 @@ fn finish_layer(
     // The scatter adds onto the stream the mix read: with the n-gram block,
     // the stream with its output added.
     let base = ple.as_ref().map_or(stream_in, |p| &p.stream);
-    let mut stream_after_attn = HiddenStates::zeros(ctx, g.stream_width(), rows)?;
+    let mut stream_after_attn = HiddenStates::uninit(ctx, g.stream_width(), rows)?;
     hc_scatter_add_into(ctx, &attn_out, &attn_inject, base, &mut stream_after_attn)?;
     let (mlp_mixed, mlp_inject) = mix(ctx, g, &w.mlp_hc, &stream_after_attn)?;
     let moe = moe_prefill(ctx, g, &w.moe, &mlp_mixed)?;
-    let mut stream_out = HiddenStates::zeros(ctx, g.stream_width(), rows)?;
+    let mut stream_out = HiddenStates::uninit(ctx, g.stream_width(), rows)?;
     hc_scatter_add_into(
         ctx,
         &moe.out,

@@ -132,7 +132,7 @@ impl Model {
             .flat_map(|&id| std::iter::repeat_n(id, self.g.hc_count))
             .collect();
         let ids_d: CudaSlice<u32> = ctx.stream.clone_htod(&repeated)?;
-        let mut rows = HiddenStates::zeros(ctx, self.g.hidden, repeated.len())?;
+        let mut rows = HiddenStates::uninit(ctx, self.g.hidden, repeated.len())?;
         embedding_batch(ctx, &self.bookends()?.embed, &ids_d, &mut rows)?;
         Ok(HiddenStates {
             data: rows.data,
@@ -152,7 +152,7 @@ impl Model {
         let bookends = self.bookends()?;
         let rows = stream.seq_len;
         let mut scratch = HcMixScratch::new(ctx, rows, g.hidden, g.hc_count, g.hc_lowrank, false)?;
-        let mut mixed = HiddenStates::zeros(ctx, g.hidden, rows)?;
+        let mut mixed = HiddenStates::uninit(ctx, g.hidden, rows)?;
         let m = &bookends.mixer;
         hc_mix_into(
             ctx,
@@ -167,7 +167,7 @@ impl Model {
             &mut mixed,
             None,
         )?;
-        let mut logits = HiddenStates::zeros(ctx, g.vocab, rows)?;
+        let mut logits = HiddenStates::uninit(ctx, g.vocab, rows)?;
         gemm_into_checked(ctx, &bookends.lm_head, &mixed, &mut logits)?;
         Ok((mixed, logits))
     }

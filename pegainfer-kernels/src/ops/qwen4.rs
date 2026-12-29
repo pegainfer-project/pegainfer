@@ -750,13 +750,13 @@ impl HcMixScratch {
             .checked_mul(branches)
             .ok_or_else(|| anyhow::anyhow!("hyper-connection stream width overflows usize"))?;
         Ok(Self {
-            normed: HiddenStates::zeros(ctx, stream, rows)?,
-            down: HiddenStates::zeros(ctx, lowrank, rows)?,
-            bottleneck: HiddenStates::zeros(ctx, lowrank, rows)?,
-            up: HiddenStates::zeros(ctx, stream, rows)?,
-            gate: HiddenStates::zeros(ctx, stream, rows)?,
+            normed: HiddenStates::uninit(ctx, stream, rows)?,
+            down: HiddenStates::uninit(ctx, lowrank, rows)?,
+            bottleneck: HiddenStates::uninit(ctx, lowrank, rows)?,
+            up: HiddenStates::uninit(ctx, stream, rows)?,
+            gate: HiddenStates::uninit(ctx, stream, rows)?,
             inject_logits: with_inject
-                .then(|| HiddenStates::zeros(ctx, branches, rows))
+                .then(|| HiddenStates::uninit(ctx, branches, rows))
                 .transpose()?,
         })
     }
@@ -970,8 +970,7 @@ impl Qwen4RouteMetaScratch {
         })?;
         Ok(Self {
             hist: ctx
-                .stream
-                .alloc_zeros::<i32>(entries)
+                .alloc_uninit::<i32>(entries)
                 .map_err(|err| anyhow!("MoE route meta scratch: {err}"))?,
         })
     }
@@ -1061,7 +1060,7 @@ impl Qwen4SharedBranchScratch {
     pub fn new(ctx: &DeviceContext, geometry: &Qwen4MoeGeometry, tokens: usize) -> Result<Self> {
         geometry.validate()?;
         let alloc = |name: &str| {
-            HiddenStates::zeros(ctx, geometry.shared_intermediate, tokens)
+            HiddenStates::uninit(ctx, geometry.shared_intermediate, tokens)
                 .map_err(|err| anyhow!("{name} scratch: {err}"))
         };
         Ok(Self {
@@ -1890,8 +1889,7 @@ impl Qwen4GroupedFp8Scratch {
         );
         Ok(Self {
             plan: ctx
-                .stream
-                .alloc_zeros::<i32>(geometry.experts + 1)
+                .alloc_uninit::<i32>(geometry.experts + 1)
                 .map_err(|err| anyhow!("MoE fp8 grouped GEMM plan scratch: {err}"))?,
         })
     }
