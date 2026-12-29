@@ -55,10 +55,10 @@ pub fn moe_prefill(
     let pairs = tokens * g.top_k;
     let geometry = g.moe();
 
-    let mut router_logits = HiddenStates::zeros(ctx, g.experts, tokens)?;
+    let mut router_logits = HiddenStates::uninit(ctx, g.experts, tokens)?;
     gemm_into_checked(ctx, &w.router, hidden, &mut router_logits)?;
-    let mut routing_weights: CudaSlice<bf16> = ctx.stream.alloc_zeros(pairs)?;
-    let mut selected_experts: CudaSlice<i32> = ctx.stream.alloc_zeros(pairs)?;
+    let mut routing_weights: CudaSlice<bf16> = ctx.alloc_uninit(pairs)?;
+    let mut selected_experts: CudaSlice<i32> = ctx.alloc_uninit(pairs)?;
     qwen4_moe_route_into(
         ctx,
         &geometry,
@@ -68,9 +68,9 @@ pub fn moe_prefill(
         &mut selected_experts,
     )?;
 
-    let mut indptr: CudaSlice<i32> = ctx.stream.alloc_zeros(g.experts + 1)?;
-    let mut gather_rows: CudaSlice<i32> = ctx.stream.alloc_zeros(pairs)?;
-    let mut route_slot: CudaSlice<i32> = ctx.stream.alloc_zeros(pairs)?;
+    let mut indptr: CudaSlice<i32> = ctx.alloc_uninit(g.experts + 1)?;
+    let mut gather_rows: CudaSlice<i32> = ctx.alloc_uninit(pairs)?;
+    let mut route_slot: CudaSlice<i32> = ctx.alloc_uninit(pairs)?;
     let mut route_scratch = Qwen4RouteMetaScratch::new(ctx, &geometry, tokens)?;
     qwen4_moe_route_meta_into(
         ctx,
@@ -82,12 +82,12 @@ pub fn moe_prefill(
         &mut route_slot,
         &mut route_scratch,
     )?;
-    let mut x_sorted = HiddenStates::zeros(ctx, g.hidden, pairs)?;
+    let mut x_sorted = HiddenStates::uninit(ctx, g.hidden, pairs)?;
     gather_hidden_tokens_into(ctx, hidden, &gather_rows, pairs, &mut x_sorted)?;
     let gate_up_width = 2 * g.moe_intermediate;
-    let mut gate_up = HiddenStates::zeros(ctx, gate_up_width, pairs)?;
-    let mut down_out = HiddenStates::zeros(ctx, g.hidden, pairs)?;
-    let mut activated = HiddenStates::zeros(ctx, g.moe_intermediate, pairs)?;
+    let mut gate_up = HiddenStates::uninit(ctx, gate_up_width, pairs)?;
+    let mut down_out = HiddenStates::uninit(ctx, g.hidden, pairs)?;
+    let mut activated = HiddenStates::uninit(ctx, g.moe_intermediate, pairs)?;
     match &w.routed {
         // An e4m3 bank has no bf16 path to fall back to, so every forward takes
         // the fp8 grouped GEMM — which is also where the one-to-three-token case
@@ -190,7 +190,7 @@ pub fn moe_prefill(
             }
         }
     }
-    let mut expert_out = HiddenStates::zeros(ctx, g.hidden, tokens)?;
+    let mut expert_out = HiddenStates::uninit(ctx, g.hidden, tokens)?;
     qwen4_moe_weighted_combine_into(
         ctx,
         &geometry,
@@ -201,7 +201,7 @@ pub fn moe_prefill(
     )?;
 
     let mut shared_scratch = Qwen4SharedBranchScratch::new(ctx, &geometry, tokens)?;
-    let mut shared_out = HiddenStates::zeros(ctx, g.hidden, tokens)?;
+    let mut shared_out = HiddenStates::uninit(ctx, g.hidden, tokens)?;
     qwen4_moe_shared_branch_into(
         ctx,
         &geometry,
@@ -212,9 +212,9 @@ pub fn moe_prefill(
         &mut shared_scratch,
         &mut shared_out,
     )?;
-    let mut shared_gate_logit = HiddenStates::zeros(ctx, 1, tokens)?;
+    let mut shared_gate_logit = HiddenStates::uninit(ctx, 1, tokens)?;
     gemm_into_checked(ctx, &w.shared_gate, hidden, &mut shared_gate_logit)?;
-    let mut out = HiddenStates::zeros(ctx, g.hidden, tokens)?;
+    let mut out = HiddenStates::uninit(ctx, g.hidden, tokens)?;
     qwen4_moe_combine_into(
         ctx,
         &geometry,

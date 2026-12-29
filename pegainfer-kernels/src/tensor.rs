@@ -8,6 +8,7 @@ use anyhow::anyhow;
 use cudarc::driver::CudaContext;
 use cudarc::driver::CudaSlice;
 use cudarc::driver::CudaStream;
+use cudarc::driver::DeviceRepr;
 use cudarc::driver::sys::CUstream;
 use half::bf16;
 use serde::Deserialize;
@@ -438,6 +439,14 @@ impl DeviceContext {
         })
     }
 
+    /// Device memory for `len` integers or floats without the memset
+    /// `alloc_zeros` adds, for a buffer the next kernel writes in full. Until
+    /// then it holds whatever its last owner left.
+    pub fn alloc_uninit<T: DeviceRepr>(&self, len: usize) -> Result<CudaSlice<T>> {
+        // SAFETY: every bit pattern is a valid integer or float.
+        unsafe { self.stream.alloc(len) }.map_err(|e| anyhow!("Alloc failed: {}", e))
+    }
+
     /// Synchronize stream
     pub fn sync(&self) -> Result<()> {
         self.stream
@@ -676,6 +685,16 @@ impl HiddenStates {
             .map_err(|e| anyhow!("Alloc failed: {}", e))?;
         Ok(Self {
             data,
+            hidden_dim,
+            seq_len,
+        })
+    }
+
+    /// Create a batch the next kernel writes in full; see
+    /// [`DeviceContext::alloc_uninit`].
+    pub fn uninit(ctx: &DeviceContext, hidden_dim: usize, seq_len: usize) -> Result<Self> {
+        Ok(Self {
+            data: ctx.alloc_uninit(hidden_dim * seq_len)?,
             hidden_dim,
             seq_len,
         })
