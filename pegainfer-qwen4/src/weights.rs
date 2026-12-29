@@ -8,6 +8,7 @@ use anyhow::Result;
 use anyhow::ensure;
 use cudarc::driver::CudaSlice;
 use half::bf16;
+use memmap2::Advice;
 use memmap2::Mmap;
 use pegainfer_core::weight_loader::ByteWeightStager;
 use pegainfer_core::weight_loader::SlotId;
@@ -918,8 +919,8 @@ pub struct NgramRows {
     rows_per_shard: usize,
     head_dim: usize,
     /// `Some` on a quantized checkpoint: the table is e4m3 and one bf16 scalar
-    /// scales the whole of it.
-    scale: Option<bf16>,
+    /// scales the whole of it, so this is the scaled value of every byte.
+    values: Option<[bf16; 256]>,
 }
 
 /// e4m3 (OCP FP8) to f32: one sign bit, four exponent bits biased by 7, three
@@ -948,6 +949,12 @@ impl NgramRows {
             name.starts_with(&shard_prefix) || name == scale_name
         })?;
         let maps = mmap_shards(&paths)?;
+        // The hash scatters the rows, so reading around one fetches megabytes
+        // no other row wants and pushes useful pages out of the cache.
+        for map in &maps {
+            map.advise(Advice::Random)
+                .context("turning off read around for the n-gram table")?;
+        }
         let views = deserialize_shards(&maps)?;
         let quantized = matches!(config.quantization, Quantization::Fp8 { .. });
         let mut shards = Vec::with_capacity(table.shards);
@@ -974,7 +981,7 @@ impl NgramRows {
                 .expect("a tensor view lies in the file it was read from");
             shards.push((map, start as usize - maps[map].as_ptr() as usize));
         }
-        let scale = quantized
+        let values = quantized
             .then(|| {
                 let view = find_tensor(&views, &weight_map, &scale_name)?;
                 ensure!(
@@ -983,9 +990,12 @@ impl NgramRows {
                     view.dtype(),
                     view.shape()
                 );
-                Ok(bf16::from_bits(u16::from_le_bytes(
-                    view.data().as_chunks::<2>().0[0],
-                )))
+                let scale = bf16::from_bits(u16::from_le_bytes(view.data().as_chunks::<2>().0[0]));
+                // The reference's `FP8Embedding` casts the row and the scalar to
+                // bf16 and multiplies, which is one fp32 product rounded once.
+                Ok(std::array::from_fn(|byte| {
+                    bf16::from_f32(e4m3_to_f32(byte as u8) * f32::from(scale))
+                }))
             })
             .transpose()?;
         Ok(Self {
@@ -993,42 +1003,49 @@ impl NgramRows {
             shards,
             rows_per_shard: table.rows_per_shard,
             head_dim: table.head_dim,
-            scale,
+            values,
         })
     }
 
     /// The rows the ids name, each `head_dim` wide, in order.
     pub fn gather(&self, ids: &[i64]) -> Result<Vec<bf16>> {
-        let row_bytes = if self.scale.is_some() {
+        let row_bytes = if self.values.is_some() {
             self.head_dim
         } else {
             self.head_dim * 2
         };
+        let places = ids
+            .iter()
+            .map(|&id| {
+                let id =
+                    usize::try_from(id).with_context(|| format!("n-gram row {id} is negative"))?;
+                let (map, offset) = *self
+                    .shards
+                    .get(id / self.rows_per_shard)
+                    .with_context(|| format!("n-gram row {id} is past the table"))?;
+                Ok((
+                    &self.maps[map],
+                    offset + (id % self.rows_per_shard) * row_bytes,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        // Ask for every row before touching one, so the disk works through them
+        // as a queue. A page fault waits for its own read, one row at a time.
+        for &(map, start) in &places {
+            map.advise_range(Advice::WillNeed, start, row_bytes)
+                .context("asking for an n-gram row")?;
+        }
         let mut out = Vec::with_capacity(ids.len() * self.head_dim);
-        for &id in ids {
-            let id = usize::try_from(id).with_context(|| format!("n-gram row {id} is negative"))?;
-            let (map, offset) = *self
-                .shards
-                .get(id / self.rows_per_shard)
-                .with_context(|| format!("n-gram row {id} is past the table"))?;
-            let start = offset + (id % self.rows_per_shard) * row_bytes;
-            let row = &self.maps[map][start..start + row_bytes];
-            match self.scale {
+        for (map, start) in places {
+            let row = &map[start..start + row_bytes];
+            match &self.values {
                 None => out.extend(
                     row.as_chunks::<2>()
                         .0
                         .iter()
                         .map(|pair| bf16::from_bits(u16::from_le_bytes(*pair))),
                 ),
-                // The reference's `FP8Embedding` casts the row and the scalar to
-                // bf16 and multiplies, which is one fp32 product rounded once.
-                Some(scale) => {
-                    let scale = f32::from(scale);
-                    out.extend(
-                        row.iter()
-                            .map(|&byte| bf16::from_f32(e4m3_to_f32(byte) * scale)),
-                    );
-                }
+                Some(values) => out.extend(row.iter().map(|&byte| values[usize::from(byte)])),
             }
         }
         Ok(out)
