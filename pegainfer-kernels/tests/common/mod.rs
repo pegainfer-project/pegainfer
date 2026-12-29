@@ -99,14 +99,20 @@ impl Lcg {
 }
 
 /// The largest absolute difference between two f64 runs, with the reference's
-/// peak so a caller can state a relative bound.
+/// peak so a caller can state a relative bound. A non-finite element or delta
+/// fails here instead of being swallowed by `f64::max`.
 #[allow(dead_code)]
 pub(crate) fn worst(got: &[f64], want: &[f64]) -> (f64, f64) {
     assert_eq!(got.len(), want.len(), "compared runs differ in length");
-    let peak = want.iter().fold(0f64, |acc, v| acc.max(v.abs()));
-    let diff = got
-        .iter()
-        .zip(want)
-        .fold(0f64, |acc, (g, w)| acc.max((g - w).abs()));
+    let mut peak = 0f64;
+    let mut diff = 0f64;
+    for (i, (g, w)) in got.iter().zip(want).enumerate() {
+        let d = (g - w).abs();
+        assert!(d.is_finite(), "element {i}: {g} against {w}");
+        peak = peak.max(w.abs());
+        if d > diff {
+            diff = d;
+        }
+    }
     (diff, peak)
 }
