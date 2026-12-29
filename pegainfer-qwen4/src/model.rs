@@ -53,8 +53,8 @@ impl ModelState {
     }
 }
 
-/// Which slots a forward advances: one prompt in a slot, or one token in each
-/// of a batch of slots.
+/// Which slots a forward advances: the next tokens of the prompt in a slot, or
+/// one token in each of a batch of slots.
 #[derive(Clone, Copy)]
 enum Pass<'a> {
     Prefill(usize),
@@ -215,7 +215,7 @@ impl Model {
         }
     }
 
-    /// `ids` are the tokens `stream_in` embeds: the whole prompt, or one token
+    /// `ids` are the tokens `stream_in` embeds: a run of the prompt, or one token
     /// per slot of a decode step. Only the n-gram block reads them.
     fn forward(
         &self,
@@ -261,7 +261,8 @@ impl Model {
         Ok(stream)
     }
 
-    /// A whole prompt in `slot`, from the slot's fresh state.
+    /// The next tokens of the prompt in `slot`, on the state its earlier tokens
+    /// left.
     pub fn prefill(
         &self,
         ctx: &DeviceContext,

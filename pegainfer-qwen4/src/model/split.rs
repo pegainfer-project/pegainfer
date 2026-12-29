@@ -36,33 +36,43 @@ use crate::weights::load_config;
 pub enum Readout {
     /// The stream the last layer leaves, `[rows, stream_width]`.
     Stream,
-    /// The next token of each sequence: from the last row of a prompt, or
-    /// from every row of a decode step.
-    Sample(Sampling),
+    Tokens {
+        /// The prompt tokens to score, if any.
+        score: Option<PromptScore>,
+        /// The next token of each sequence, from the last row of a prompt or
+        /// from every row of a decode step. None while a prompt has more
+        /// tokens to come.
+        pick: Option<Sampling>,
+    },
+}
+
+/// The tokens that follow the pass's first `targets.len()` rows, each scored
+/// from the row before it with `top_k` top logprobs.
+#[derive(Clone, Debug)]
+pub struct PromptScore {
+    pub targets: Vec<u32>,
+    pub top_k: usize,
 }
 
 /// One row's params and request local step per sequence, and a fresh seed
-/// for the call, as `pegainfer_sample::select_batch` takes them, per sequence
-/// how many top logprobs to report with its token, if any, and for a prompt
-/// how many with each of its tokens.
+/// for the call, as `pegainfer_sample::select_batch` takes them, and per
+/// sequence how many top logprobs to report with its token, if any.
 #[derive(Clone, Debug)]
 pub struct Sampling {
     pub params: Vec<SamplingParams>,
     pub steps: Vec<u64>,
     pub seed: u64,
     pub logprobs: Vec<Option<usize>>,
-    pub prompt_logprobs: Option<usize>,
 }
 
 pub enum Output {
     Stream(Vec<bf16>),
-    /// One token per sequence and its logprob where the sequence asked, and
-    /// for a prompt that asked, every prompt token's logprob (none for the
-    /// first).
+    /// One token per sequence and its logprob where the sequence asked, both
+    /// empty when none was picked, and the logprob of every scored prompt token.
     Tokens {
         ids: Vec<u32>,
         logprobs: Vec<Option<TokenLogprob>>,
-        prompt: Option<Vec<Option<TokenLogprob>>>,
+        prompt: Vec<TokenLogprob>,
     },
 }
 
@@ -125,10 +135,18 @@ impl Stage {
                 ctx.sync()?;
                 Ok(Output::Stream(host))
             }
-            Some(Readout::Sample(sampling)) => {
-                let prompt = match (slots, sampling.prompt_logprobs) {
-                    (Slots::Prefill(_), Some(top_k)) => Some(self.score_prompt(&out, ids, top_k)?),
-                    _ => None,
+            Some(Readout::Tokens { score, pick }) => {
+                let prompt = match score {
+                    Some(score) => self.score_prompt(&out, &score)?,
+                    None => Vec::new(),
+                };
+                let Some(sampling) = pick else {
+                    ctx.sync()?;
+                    return Ok(Output::Tokens {
+                        ids: Vec::new(),
+                        logprobs: Vec::new(),
+                        prompt,
+                    });
                 };
                 let read = match slots {
                     Slots::Prefill(_) => {
@@ -177,38 +195,26 @@ impl Stage {
         }
     }
 
-    /// The logprob of every prompt token after the first, each read out from
-    /// the last layer's stream of the row before it, [`PROMPT_SCORE_ROWS`]
-    /// rows at a time; the first token has none.
-    fn score_prompt(
-        &self,
-        out: &HiddenStates,
-        ids: &[u32],
-        top_k: usize,
-    ) -> Result<Vec<Option<TokenLogprob>>> {
+    /// The logprob of every target, read out from the last layer's stream
+    /// [`PROMPT_SCORE_ROWS`] rows at a time.
+    fn score_prompt(&self, out: &HiddenStates, score: &PromptScore) -> Result<Vec<TokenLogprob>> {
         let ctx = &self.ctx;
-        let scored = ids.len() - 1;
-        let mut scores = Vec::with_capacity(ids.len());
-        scores.push(None);
-        let mut start = 0;
-        while start < scored {
-            let rows = PROMPT_SCORE_ROWS.min(scored - start);
+        let mut scores = Vec::with_capacity(score.targets.len());
+        for targets in score.targets.chunks(PROMPT_SCORE_ROWS) {
+            let rows = targets.len();
             let mut chunk = HiddenStates::zeros(ctx, out.hidden_dim, rows)?;
-            copy_hidden_token_range_into(ctx, out, start, &mut chunk, 0, rows)?;
+            copy_hidden_token_range_into(ctx, out, scores.len(), &mut chunk, 0, rows)?;
             let (_, logits) = self.model.readout(ctx, &chunk)?;
-            let wanted: Vec<LogprobRequest> = (0..rows)
-                .map(|row| LogprobRequest {
+            let wanted: Vec<LogprobRequest> = targets
+                .iter()
+                .enumerate()
+                .map(|(row, &picked)| LogprobRequest {
                     row,
-                    picked: ids[start + row + 1],
-                    top_k,
+                    picked,
+                    top_k: score.top_k,
                 })
                 .collect();
-            scores.extend(
-                token_logprobs_batch(ctx, &logits, &wanted)?
-                    .into_iter()
-                    .map(Some),
-            );
-            start += rows;
+            scores.extend(token_logprobs_batch(ctx, &logits, &wanted)?);
         }
         Ok(scores)
     }
@@ -344,7 +350,8 @@ impl SplitModel {
         unreachable!("the last card returns")
     }
 
-    /// One prompt in `slot`, from the slot's fresh state.
+    /// The next tokens of the prompt in `slot`, on the state its earlier tokens
+    /// left; [`Self::reset`] the slot before a prompt's first.
     pub fn prefill(&self, slot: usize, ids: &[u32], readout: Readout) -> Result<Output> {
         self.pass(&Slots::Prefill(slot), ids, readout)
     }

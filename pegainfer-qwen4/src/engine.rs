@@ -1,9 +1,9 @@
 //! Serving: one scheduler over the model split across every visible card. A
 //! running sequence holds one slot (its K/V, GDN state and n-gram rows on
-//! every card). Each step admits at most one prompt, prefilled alone with its
-//! first token picked from the last row, then decodes every running slot as
-//! one batch. A request whose prompt and completion could pass [`MAX_TOKENS`]
-//! is refused.
+//! every card). One prompt prefills at a time, at most [`PREFILL_CHUNK`] tokens
+//! of it per step, with its first token picked from the last row; each step
+//! then decodes every running slot as one batch. A request whose prompt and
+//! completion could pass [`MAX_TOKENS`] is refused.
 
 use std::collections::VecDeque;
 use std::path::Path;
@@ -30,6 +30,7 @@ use pegainfer_frontend::engine::spawn_scheduler;
 use pegainfer_frontend::sampler::SamplingParams;
 
 use crate::model::split::Output;
+use crate::model::split::PromptScore;
 use crate::model::split::Readout;
 use crate::model::split::Sampling;
 use crate::model::split::SplitModel;
@@ -40,9 +41,27 @@ use crate::weights::load_config;
 const SLOTS: usize = 8;
 
 /// Prompt and completion tokens one sequence may reach, well under the
-/// checkpoint's 262144 positions: a prompt is prefilled whole, so the longest
-/// one sets the activation memory on every card.
+/// checkpoint's 262144 positions: every slot reserves K/V for this many.
 const MAX_TOKENS: usize = 32768;
+
+/// Prompt tokens prefilled per step, which bounds the activation memory on
+/// every card and how long a prompt holds up the running sequences. A multiple
+/// of the 64 tokens the GDN prefill groups its rows by, so a chunked prompt
+/// keeps the groups of a whole one.
+const PREFILL_CHUNK: usize = 2048;
+
+/// The prompt being prefilled. Its slot stays out of the decode batch until
+/// the first token is picked.
+struct Prefill {
+    id: RequestId,
+    request: Request,
+    slot: usize,
+    /// Prompt tokens computed so far.
+    done: usize,
+    /// The logprob of every prompt token scored so far, when the request asked;
+    /// the first token has none.
+    scores: Vec<Option<TokenLogprob>>,
+}
 
 struct Running {
     id: RequestId,
@@ -62,6 +81,7 @@ pub struct Qwen4Scheduler {
     /// Prompt and completion tokens one sequence may reach.
     limit: usize,
     slots: Vec<Option<Running>>,
+    prefill: Option<Prefill>,
     waiting: VecDeque<QueuedRequest>,
     /// Sampler calls so far, mixed into each call's seed.
     calls: u64,
@@ -124,9 +144,12 @@ impl Qwen4Scheduler {
         }
     }
 
-    /// Admit the first waiting request that can run into a free slot, and
-    /// prefill it.
+    /// Admit the first waiting request that can run into a free slot, unless a
+    /// prompt is still being prefilled.
     fn admit(&mut self, ledger: &mut RequestLedger) -> Result<()> {
+        if self.prefill.is_some() {
+            return Ok(());
+        }
         let Some(slot) = self.slots.iter().position(Option::is_none) else {
             return Ok(());
         };
@@ -145,46 +168,84 @@ impl Qwen4Scheduler {
                 continue;
             }
             self.model.reset(slot)?;
-            let sampling = Sampling {
-                params: vec![request.params],
-                steps: vec![0],
-                seed: self.next_seed(),
-                logprobs: vec![request.logprobs],
-                prompt_logprobs: request.prompt_logprobs,
-            };
-            let Output::Tokens {
-                ids,
-                logprobs,
-                prompt,
-            } = self
-                .model
-                .prefill(slot, &request.prompt_tokens, Readout::Sample(sampling))?
-            else {
-                bail!("the cards handed back a stream for a prompt");
-            };
-            if let Some(prompt) = prompt {
-                ledger.echo_prompt(
-                    id,
-                    PromptEcho {
-                        ids: request.prompt_tokens.clone(),
-                        logprobs: prompt,
-                    },
-                );
-            }
-            self.slots[slot] = Some(Running {
+            self.prefill = Some(Prefill {
                 id,
-                params: request.params,
-                stop: request.stop_policy,
-                max_tokens: request.max_tokens,
-                logprobs: request.logprobs,
-                produced: 0,
-                last: 0,
+                request,
+                slot,
+                done: 0,
+                scores: vec![None],
             });
-            let token = *ids.first().context("a token per prompt")?;
-            let logprob = logprobs.into_iter().next().flatten();
-            self.emit(ledger, slot, token, logprob);
             return Ok(());
         }
+        Ok(())
+    }
+
+    /// The next chunk of the prompt being prefilled. The last one picks the
+    /// first token and moves the sequence into the decode batch.
+    fn prefill(&mut self, ledger: &mut RequestLedger) -> Result<()> {
+        let Some(mut prefill) = self.prefill.take() else {
+            return Ok(());
+        };
+        let request = &prefill.request;
+        let tokens = &request.prompt_tokens;
+        let end = tokens.len().min(prefill.done + PREFILL_CHUNK);
+        let last = end == tokens.len();
+        let score = request.prompt_logprobs.map(|top_k| PromptScore {
+            targets: tokens[prefill.done + 1..tokens.len().min(end + 1)].to_vec(),
+            top_k,
+        });
+        let pick = last.then(|| Sampling {
+            params: vec![request.params],
+            steps: vec![0],
+            seed: self.next_seed(),
+            logprobs: vec![request.logprobs],
+        });
+        let Output::Tokens {
+            ids,
+            logprobs,
+            prompt,
+        } = self.model.prefill(
+            prefill.slot,
+            &tokens[prefill.done..end],
+            Readout::Tokens { score, pick },
+        )?
+        else {
+            bail!("the cards handed back a stream for a prompt");
+        };
+        prefill.scores.extend(prompt.into_iter().map(Some));
+        prefill.done = end;
+        if !last {
+            self.prefill = Some(prefill);
+            return Ok(());
+        }
+        let Prefill {
+            id,
+            request,
+            slot,
+            scores,
+            ..
+        } = prefill;
+        if request.prompt_logprobs.is_some() {
+            ledger.echo_prompt(
+                id,
+                PromptEcho {
+                    ids: request.prompt_tokens,
+                    logprobs: scores,
+                },
+            );
+        }
+        self.slots[slot] = Some(Running {
+            id,
+            params: request.params,
+            stop: request.stop_policy,
+            max_tokens: request.max_tokens,
+            logprobs: request.logprobs,
+            produced: 0,
+            last: 0,
+        });
+        let token = *ids.first().context("a token per prompt")?;
+        let logprob = logprobs.into_iter().next().flatten();
+        self.emit(ledger, slot, token, logprob);
         Ok(())
     }
 
@@ -210,11 +271,12 @@ impl Qwen4Scheduler {
             steps,
             seed: self.next_seed(),
             logprobs,
-            prompt_logprobs: None,
         };
-        let Output::Tokens { ids, logprobs, .. } =
-            self.model.decode(&slots, &ids, Readout::Sample(sampling))?
-        else {
+        let readout = Readout::Tokens {
+            score: None,
+            pick: Some(sampling),
+        };
+        let Output::Tokens { ids, logprobs, .. } = self.model.decode(&slots, &ids, readout)? else {
             bail!("the cards handed back a stream for a decode step");
         };
         for ((&slot, token), logprob) in slots.iter().zip(ids).zip(logprobs) {
@@ -235,13 +297,18 @@ impl Scheduler for Qwen4Scheduler {
                 ledger.retire(running.id);
             }
         }
+        if let Some(prefill) = self.prefill.take_if(|p| ledger.is_aborted(p.id)) {
+            ledger.retire(prefill.id);
+        }
         self.admit(ledger)?;
+        self.prefill(ledger)?;
         self.decode(ledger)
     }
 
     fn metrics(&self) -> SchedulerMetrics {
+        let running = self.slots.iter().flatten().count() + usize::from(self.prefill.is_some());
         SchedulerMetrics {
-            num_running_reqs: self.slots.iter().flatten().count() as u64,
+            num_running_reqs: running as u64,
             num_waiting_reqs: self.waiting.len() as u64,
             ..SchedulerMetrics::default()
         }
@@ -267,6 +334,7 @@ pub fn launch(model_path: &Path) -> Result<Engine> {
         eos,
         limit: MAX_TOKENS,
         slots: (0..SLOTS).map(|_| None).collect(),
+        prefill: None,
         waiting: VecDeque::new(),
         calls: 0,
     };
