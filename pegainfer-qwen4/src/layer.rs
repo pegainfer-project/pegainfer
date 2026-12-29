@@ -3,8 +3,8 @@
 //! DeltaNet on the qwen35 kernels, or gated full attention on the qwen35 hd256
 //! prefill), the scatter back into the stream, then the same around the MoE
 //! block. A layer's state holds several sequences, one per slot: prefill walks
-//! one sequence's prompt in its slot, and decode advances a batch of slots by
-//! one token each.
+//! one sequence's prompt in its slot, whole or in chunks, and decode advances a
+//! batch of slots by one token each.
 
 use std::collections::BTreeSet;
 
@@ -178,8 +178,8 @@ impl MixerState {
 /// What the n-gram block carries from one token to the next: the tokens its
 /// hash still looks back at, and the block inputs of the rows its dilated conv
 /// still reads. The conv kernel takes a whole sequence with a zero state in
-/// front of it, so a decode step recomputes those rows from their inputs and
-/// keeps the last output row; the block is a per row map before the conv, so
+/// front of it, so a pass recomputes those rows from their inputs and keeps
+/// the output rows after them; the block is a per row map before the conv, so
 /// the recomputed rows are the rows the conv saw.
 pub struct PleState {
     /// The last `context` tokens, oldest first.
@@ -416,74 +416,56 @@ fn ple_remember(
     Ok(())
 }
 
-/// The n-gram block over a prompt from a fresh state; returns its stages and
-/// the stream with the block added.
-fn ple_prefill(
-    ctx: &DeviceContext,
-    g: &Geometry,
-    ple: &PleBlock,
-    state: &mut PleState,
-    ids: &[i64],
-    stream_in: &HiddenStates,
-) -> Result<PleTrace> {
-    let rows = stream_in.seq_len;
-    let (embeds, key, value) = ple_project(ctx, g, ple, &ple.hasher.ids(ids), rows)?;
-    let out = ple_block(ctx, g, ple, stream_in, &key, &value, rows)?;
-    let mut stream = HiddenStates::zeros(ctx, g.stream_width(), rows)?;
-    add_batch_into(ctx, stream_in, &out, &mut stream)?;
-    ple_remember(ctx, ple, state, ids, stream_in, &key, &value)?;
-    Ok(PleTrace {
-        embeds,
-        key,
-        value,
-        out,
-        stream,
-    })
-}
-
-/// The n-gram block for one token in each of `slots` on its carried state:
-/// the hash sees the slot's remembered tokens, the rows of the whole batch are
-/// gathered and projected together, and the block runs per slot over the
-/// remembered rows plus the new one, keeping the last output row.
-fn ple_decode(
+/// The n-gram block over the next tokens of each `(slot, tokens)` run on the
+/// slot's carried state, the runs' rows stacked in order: the hash sees the
+/// slot's remembered tokens, the rows of every run are gathered and projected
+/// together, and the block runs per slot over the remembered rows plus the new
+/// ones, keeping the new output rows. Returns the block's stages and the
+/// stream with the block added.
+fn ple_forward(
     ctx: &DeviceContext,
     g: &Geometry,
     ple: &PleBlock,
     states: &mut [PleState],
-    slots: &[usize],
-    ids: &[u32],
+    runs: &[(usize, &[u32])],
     stream_in: &HiddenStates,
 ) -> Result<PleTrace> {
-    let batch = slots.len();
+    let rows = stream_in.seq_len;
     let heads = ple.hasher.heads();
-    let mut histories = Vec::with_capacity(batch);
-    let mut row_ids = Vec::with_capacity(batch * heads);
-    for (&slot, &id) in slots.iter().zip(ids) {
+    let mut histories = Vec::with_capacity(runs.len());
+    let mut row_ids = Vec::with_capacity(rows * heads);
+    for &(slot, ids) in runs {
         let mut history = states[slot].history.clone();
-        history.push(i64::from(id));
-        let all = ple.hasher.ids(&history);
-        row_ids.extend_from_slice(&all[all.len() - heads..]);
+        let carried = history.len();
+        history.extend(ids.iter().map(|&id| i64::from(id)));
+        row_ids.extend_from_slice(&ple.hasher.ids(&history)[carried * heads..]);
         histories.push(history);
     }
-    let (embeds, key, value) = ple_project(ctx, g, ple, &row_ids, batch)?;
-    let mut out = HiddenStates::zeros(ctx, g.stream_width(), batch)?;
-    for (row, (&slot, history)) in slots.iter().zip(&histories).enumerate() {
+    let (embeds, key, value) = ple_project(ctx, g, ple, &row_ids, rows)?;
+    let mut out = HiddenStates::zeros(ctx, g.stream_width(), rows)?;
+    let mut row = 0;
+    for (&(slot, ids), history) in runs.iter().zip(&histories) {
         let state = &mut states[slot];
-        let rows = state.rows + 1;
-        let mut all_stream = HiddenStates::zeros(ctx, g.stream_width(), rows)?;
-        let mut all_key = HiddenStates::zeros(ctx, g.stream_width(), rows)?;
-        let mut all_value = HiddenStates::zeros(ctx, g.hidden, rows)?;
-        copy_hidden_token_range_into(ctx, &state.stream, 0, &mut all_stream, 0, state.rows)?;
-        copy_hidden_token_range_into(ctx, &state.key, 0, &mut all_key, 0, state.rows)?;
-        copy_hidden_token_range_into(ctx, &state.value, 0, &mut all_value, 0, state.rows)?;
-        copy_hidden_token_range_into(ctx, stream_in, row, &mut all_stream, state.rows, 1)?;
-        copy_hidden_token_range_into(ctx, &key, row, &mut all_key, state.rows, 1)?;
-        copy_hidden_token_range_into(ctx, &value, row, &mut all_value, state.rows, 1)?;
-        let all_out = ple_block(ctx, g, ple, &all_stream, &all_key, &all_value, rows)?;
-        copy_hidden_token_range_into(ctx, &all_out, rows - 1, &mut out, row, 1)?;
+        let (carried, new) = (state.rows, ids.len());
+        let total = carried + new;
+        let mut all_stream = HiddenStates::zeros(ctx, g.stream_width(), total)?;
+        let mut all_key = HiddenStates::zeros(ctx, g.stream_width(), total)?;
+        let mut all_value = HiddenStates::zeros(ctx, g.hidden, total)?;
+        // A fresh slot carries nothing, and the copy refuses zero rows.
+        if carried > 0 {
+            copy_hidden_token_range_into(ctx, &state.stream, 0, &mut all_stream, 0, carried)?;
+            copy_hidden_token_range_into(ctx, &state.key, 0, &mut all_key, 0, carried)?;
+            copy_hidden_token_range_into(ctx, &state.value, 0, &mut all_value, 0, carried)?;
+        }
+        copy_hidden_token_range_into(ctx, stream_in, row, &mut all_stream, carried, new)?;
+        copy_hidden_token_range_into(ctx, &key, row, &mut all_key, carried, new)?;
+        copy_hidden_token_range_into(ctx, &value, row, &mut all_value, carried, new)?;
+        let all_out = ple_block(ctx, g, ple, &all_stream, &all_key, &all_value, total)?;
+        copy_hidden_token_range_into(ctx, &all_out, carried, &mut out, row, new)?;
         ple_remember(ctx, ple, state, history, &all_stream, &all_key, &all_value)?;
+        row += new;
     }
-    let mut stream = HiddenStates::zeros(ctx, g.stream_width(), batch)?;
+    let mut stream = HiddenStates::zeros(ctx, g.stream_width(), rows)?;
     add_batch_into(ctx, stream_in, &out, &mut stream)?;
     Ok(PleTrace {
         embeds,
@@ -1066,9 +1048,9 @@ fn check_stream(g: &Geometry, ids: &[u32], stream_in: &HiddenStates) -> Result<(
     Ok(())
 }
 
-/// One sequence's whole prompt in `slot`, from the slot's state as given
-/// (zeroed for a fresh prompt). `ids` are the prompt's tokens, which only the
-/// n-gram block reads.
+/// The next tokens of one sequence's prompt in `slot`, on the state its earlier
+/// tokens left ([`LayerState::reset`] before the first). `ids` are those
+/// tokens, which only the n-gram block reads.
 #[allow(clippy::too_many_arguments)]
 pub fn layer_prefill(
     ctx: &DeviceContext,
@@ -1084,15 +1066,7 @@ pub fn layer_prefill(
     state.check_slots(&[slot])?;
     let ple = match (&w.ple, state.ple.as_mut()) {
         (Some(ple), Some(states)) => {
-            let ids: Vec<i64> = ids.iter().map(|&id| i64::from(id)).collect();
-            Some(ple_prefill(
-                ctx,
-                g,
-                ple,
-                &mut states[slot],
-                &ids,
-                stream_in,
-            )?)
+            Some(ple_forward(ctx, g, ple, states, &[(slot, ids)], stream_in)?)
         }
         (None, None) => None,
         _ => bail!("the layer state was built for the other PLE shape"),
@@ -1109,11 +1083,6 @@ pub fn layer_prefill(
             (MixerTrace::Linear(trace), out)
         }
         (Mixer::Full(attn), MixerState::Full(kv)) => {
-            ensure!(
-                kv.lens[slot] == 0,
-                "K/V slot {slot} already holds {} tokens",
-                kv.lens[slot]
-            );
             let (trace, out) = attention_prefill(ctx, g, attn, rope, kv, slot, &attn_mixed)?;
             (MixerTrace::Full(trace), out)
         }
@@ -1154,7 +1123,10 @@ pub fn layer_decode(
     );
     state.check_slots(slots)?;
     let ple = match (&w.ple, state.ple.as_mut()) {
-        (Some(ple), Some(states)) => Some(ple_decode(ctx, g, ple, states, slots, ids, stream_in)?),
+        (Some(ple), Some(states)) => {
+            let runs: Vec<(usize, &[u32])> = slots.iter().copied().zip(ids.chunks(1)).collect();
+            Some(ple_forward(ctx, g, ple, states, &runs, stream_in)?)
+        }
         (None, None) => None,
         _ => bail!("the layer state was built for the other PLE shape"),
     };
