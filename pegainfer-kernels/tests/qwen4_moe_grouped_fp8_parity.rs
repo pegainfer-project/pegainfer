@@ -4,9 +4,11 @@
 //! The kernel keeps the routed experts in e4m3 and dequantizes each tile with
 //! its 128x128 block scale, so the gate here is that its output equals a GEMM
 //! over the *dequantized* bank: `bf16(f32(e4m3) * f32(scale))` per weight,
-//! f32 accumulation, one bf16 rounding at the end. The oracle does the same in
-//! f64, so the only freedom left is the kernel's accumulation order — the same
-//! freedom the bf16 grouped path carries against the per-expert cuBLAS loop.
+//! f32 accumulation, one bf16 rounding at the end. That is what upstream's
+//! `Fp8Dequantize` under `dequantize=True` hands the model. The oracle does the
+//! same in f64, so the only freedom left is the kernel's accumulation order —
+//! the same freedom the bf16 grouped path carries against the per-expert
+//! cuBLAS loop.
 //!
 //! Both legs of the MoE block are covered at their real widths (gate_up is
 //! `[2 * 512, 2048]` and down is `[2048, 512]`), at two batch densities so both

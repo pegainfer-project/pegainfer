@@ -7,11 +7,12 @@
 // the bytes are already in registers — once per tile, inside this kernel.
 //
 // Numerics: a weight element is `bf16(f32(e4m3) * f32(scale))`, which is
-// exactly what upstream's `_dequantize_fp8_weight` computes when it casts both
-// operands to bf16 first (the product is formed in fp32 and rounded once), so
-// this kernel's inputs are bit-identical to a dequantized bf16 bank and its
-// output differs from one only by the GEMM's own accumulation order — the same
-// bound the bf16 grouped path carries against the per-expert cuBLAS loop.
+// exactly what upstream's `Fp8Dequantize` produces when loading with
+// `dequantize=True`: the weight and block scale are promoted to f32 and their
+// product is rounded once to bf16. So this kernel's inputs are bit-identical to
+// a dequantized bf16 bank, and its output differs from one only by the GEMM's
+// own accumulation order — the same bound the bf16 grouped path carries against
+// the per-expert cuBLAS loop.
 //
 // The scale grid is `[ceil(n / 128), ceil(k / 128)]` f32, one scale per 128x128
 // block. Both tile extents divide 128, so a tile never straddles a block

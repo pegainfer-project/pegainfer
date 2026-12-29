@@ -203,7 +203,8 @@ def fuse_fp8_experts(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
     e4m3 with a per-128x128-block f32 `weight_scale_inv`; the module declares
     `mlp.experts.gate_up_proj` `[experts, 2 * intermediate, hidden]` and
     `mlp.experts.down_proj` `[experts, hidden, intermediate]`. The
-    dequantization is upstream's own: both operands to bf16, then the product,
+    dequantization follows upstream's `Fp8Dequantize`: the e4m3 weight and the
+    f32 block scale are promoted to f32, their product rounded once to bf16,
     which is what `dequantize=True` would hand the model.
     """
     block = 128
@@ -212,8 +213,8 @@ def fuse_fp8_experts(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         return state
 
     def dequantized(key: str) -> torch.Tensor:
-        weight = state[key].to(torch.bfloat16)
-        scale = state[f"{key}_scale_inv"].to(torch.bfloat16)
+        weight = state[key].to(torch.float32)
+        scale = state[f"{key}_scale_inv"].to(torch.float32)
         rows, cols = weight.shape
         scale = scale.repeat_interleave(block, dim=0)[:rows, :]
         full, rem = divmod(cols, block)
@@ -222,7 +223,7 @@ def fuse_fp8_experts(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         )
         if rem:
             weight[:, full * block :] = weight[:, full * block :].mul_(scale[:, full:])
-        return weight
+        return weight.to(torch.bfloat16)
 
     gate_up = torch.stack(
         [
