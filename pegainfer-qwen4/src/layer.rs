@@ -734,6 +734,8 @@ fn attention_sparse(
             kv.first_page(slot),
             &selection.mask,
             stop,
+            g.heads,
+            g.kv_heads,
             gated,
         )?;
         at = stop;

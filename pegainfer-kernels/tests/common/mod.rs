@@ -79,3 +79,34 @@ pub(crate) fn worst_delta(a: &[f32], b: &[f32]) -> (f32, usize) {
     }
     worst
 }
+
+/// Deterministic xorshift junk for the gates that need arbitrary inputs.
+#[allow(dead_code)]
+pub(crate) struct Lcg(pub(crate) u64);
+
+#[allow(dead_code)]
+impl Lcg {
+    pub(crate) fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    pub(crate) fn unit(&mut self) -> f32 {
+        (self.next() >> 40) as f32 / (1u32 << 24) as f32
+    }
+}
+
+/// The largest absolute difference between two f64 runs, with the reference's
+/// peak so a caller can state a relative bound.
+#[allow(dead_code)]
+pub(crate) fn worst(got: &[f64], want: &[f64]) -> (f64, f64) {
+    assert_eq!(got.len(), want.len(), "compared runs differ in length");
+    let peak = want.iter().fold(0f64, |acc, v| acc.max(v.abs()));
+    let diff = got
+        .iter()
+        .zip(want)
+        .fold(0f64, |acc, (g, w)| acc.max((g - w).abs()));
+    (diff, peak)
+}

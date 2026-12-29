@@ -70,9 +70,9 @@ unsafe extern "C" {
     /// the tokens `mask` keeps, reading the sequence's K/V pages from
     /// `first_page` on. See `ops::qsa_sparse_attention_into` for the contract.
     ///
-    /// The geometry is compiled in: 24 query and 2 K/V heads at head dim 256,
-    /// pages of 16 tokens, and at most 2051 kept tokens a row (the device traps
-    /// past that).
+    /// Head dim 256, pages of 16 tokens and at most 2051 kept tokens a row (the
+    /// device traps past that) are compiled in; `(heads, kv_heads)` selects one
+    /// of the instantiated pairs and anything else is refused.
     pub fn qwen4_qsa_sparse_attention_cuda(
         q_full: *const Half,
         q_prepped: *const Half,
@@ -85,6 +85,8 @@ unsafe extern "C" {
         page_stride: i64,
         kv_block_len: i64,
         mask_stride: i32,
+        heads: i32,
+        kv_heads: i32,
         stream: CUstream,
     ) -> CUresult;
 }
@@ -281,6 +283,28 @@ unsafe extern "C" {
         n: i32,
         k: i32,
         threadblocks: i32,
+        stream: CUstream,
+    ) -> CUresult;
+
+    /// Bytes the fp8 grouped GEMM's plan scratch needs for `experts` groups.
+    pub fn qwen4_moe_grouped_fp8_plan_bytes(experts: i32) -> usize;
+
+    /// The same grouped GEMM over an e4m3 expert bank: group `e` multiplies the
+    /// activation rows `indptr[e]..indptr[e + 1]` of `x` against weight slab `e`
+    /// of `w`, dequantized with `scale`'s 128x128 blocks. `plan` is
+    /// `qwen4_moe_grouped_fp8_plan_bytes(experts)` bytes of scratch.
+    pub fn qwen4_moe_grouped_fp8_gemm_cuda(
+        x: *const Half,
+        w: *const u8,
+        scale: *const f32,
+        indptr: *const i32,
+        out: *mut Half,
+        plan: *mut i32,
+        plan_bytes: usize,
+        experts: i32,
+        n: i32,
+        k: i32,
+        pairs: i32,
         stream: CUstream,
     ) -> CUresult;
 }

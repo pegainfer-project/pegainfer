@@ -1,5 +1,6 @@
 import argparse
 import hashlib
+import inspect
 import json
 import platform
 from collections import Counter
@@ -11,12 +12,45 @@ import transformers
 from safetensors import safe_open
 from safetensors.torch import save_file
 from transformers import AutoTokenizer, DynamicCache
-from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
-from transformers.models.qwen4_exp.modeling_qwen4_exp import (
-    Qwen4ExpTextDecoderLayer,
-    Qwen4ExpTextGatedResidual,
-    Qwen4ExpTextRotaryEmbedding,
-)
+
+# The reference classes, chosen per checkpoint in `select_family`: `qwen4_exp`
+# and `qwen4_moe` are the same compute class for class, so only the module the
+# classes come from differs.
+Config = None
+TextDecoderLayer = None
+TextGatedResidual = None
+TextRotaryEmbedding = None
+# transformers 5.20+ builds the attention mask from the indexer's top-k itself
+# and gives the indexer a 1-D cumulative token-count mask; the 5.16 reference
+# consumes the older additive causal mask directly.
+NEW_QSA_MASK_API = False
+
+
+def select_family(model_dir: Path):
+    """Bind the reference classes for the checkpoint's `model_type`."""
+    global Config, TextDecoderLayer, TextGatedResidual, TextRotaryEmbedding, NEW_QSA_MASK_API
+    model_type = json.loads((model_dir / "config.json").read_text()).get("model_type", "")
+    if model_type == "qwen4_exp":
+        from transformers.models.qwen4_exp import modeling_qwen4_exp as reference
+        from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig as config_class
+        from transformers.models.qwen4_exp.modeling_qwen4_exp import (
+            Qwen4ExpTextDecoderLayer as layer_class,
+            Qwen4ExpTextGatedResidual as residual_class,
+            Qwen4ExpTextRotaryEmbedding as rotary_class,
+        )
+    elif model_type == "qwen4_moe":
+        from transformers.models.qwen4_moe import modeling_qwen4_moe as reference
+        from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeConfig as config_class
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+            Qwen4MoeTextDecoderLayer as layer_class,
+            Qwen4MoeTextGatedResidual as residual_class,
+            Qwen4MoeTextRotaryEmbedding as rotary_class,
+        )
+    else:
+        raise SystemExit(f"{model_dir}: model_type {model_type!r} is not a Qwen4 checkpoint")
+    Config, TextDecoderLayer = config_class, layer_class
+    TextGatedResidual, TextRotaryEmbedding = residual_class, rotary_class
+    NEW_QSA_MASK_API = "build_attention_mask_from_topk" in inspect.getsource(reference)
 
 # A chain of Qwen3.8-Flash-Next decoder layers with the bookends around them, on
 # the checkpoint's own weights: the token embedding repeated into the
@@ -66,6 +100,7 @@ MIXER_PREFIX = TEXT_PREFIX + "hyper_connection_mixer."
 EMBED_NAME = TEXT_PREFIX + "embed_tokens.weight"
 HEAD_NAME = "lm_head.weight"
 NGRAM_SHARD = ".ple.ple_embedding.ngram_embedding.shard_"
+NGRAM_SCALE_SUFFIX = ".ple.ple_embedding.ngram_embedding.weight_scale"
 
 
 def sha256_of(path: Path) -> str:
@@ -121,22 +156,91 @@ class Checkpoint:
         return self.tensors({EMBED_NAME: "weight"})["weight"], self.tensors(mixer), self.tensors({HEAD_NAME: "weight"})
 
     def layer(self, layer: int):
-        """The layer's state dict and, for the n-gram layer, its table pieces in order as (file, tensor name)."""
+        """The layer's state dict and, for the n-gram layer, its table pieces in order as (file, tensor name).
+
+        A quantized checkpoint stores the routed experts one e4m3 tensor per
+        projection with a per-block f32 `weight_scale_inv`, and the n-gram table
+        in e4m3 with one scalar bf16 `weight_scale`; both are dequantized here so
+        the reference module sees the bf16 tensors it declares.
+        """
         prefix = LAYER_PREFIX.format(layer=layer)
         wanted: dict[str, str] = {}
+        scale_names: dict[str, str] = {}
         pieces: dict[int, tuple[Path, str]] = {}
+        ngram_scale = None
         for name in self.weight_map:
             if not name.startswith(prefix):
                 continue
             if NGRAM_SHARD in name:
                 piece = int(name[name.index(NGRAM_SHARD) + len(NGRAM_SHARD) :].removesuffix(".weight"))
                 pieces[piece] = (self.model_dir / self.weight_map[name], name)
+            elif name.endswith(".weight_scale_inv"):
+                scale_names[name] = name[len(prefix) :]
+            elif name.endswith(NGRAM_SCALE_SUFFIX):
+                ngram_scale = name
             else:
                 wanted[name] = name[len(prefix) :]
         missing = set(range(len(pieces))) - pieces.keys()
         if missing:
             raise SystemExit(f"layer {layer}: table pieces {sorted(missing)} are not in the index")
-        return self.tensors(wanted), [pieces[i] for i in range(len(pieces))]
+        state = self.tensors(wanted)
+        if scale_names:
+            state.update(self.tensors(scale_names))
+            state = fuse_fp8_experts(state)
+        # The table's scalar scale is not a module parameter: the reference reads
+        # it inside the `ShardedEmbedding` that replaces the table.
+        scale = None
+        if ngram_scale is not None:
+            key = ngram_scale[len(prefix) :]
+            scale = self.tensors({ngram_scale: key})[key]
+        return state, [pieces[i] for i in range(len(pieces))], scale
+
+
+def fuse_fp8_experts(state: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
+    """The checkpoint's per-expert e4m3 projections as the module's fused bf16 stacks.
+
+    A quantized checkpoint carries `mlp.experts.{e}.{gate,up,down}_proj.weight` in
+    e4m3 with a per-128x128-block f32 `weight_scale_inv`; the module declares
+    `mlp.experts.gate_up_proj` `[experts, 2 * intermediate, hidden]` and
+    `mlp.experts.down_proj` `[experts, hidden, intermediate]`. The
+    dequantization is upstream's own: both operands to bf16, then the product,
+    which is what `dequantize=True` would hand the model.
+    """
+    block = 128
+    experts = sorted({int(key.split(".")[2]) for key in state if key.startswith("mlp.experts.")})
+    if not experts:
+        return state
+
+    def dequantized(key: str) -> torch.Tensor:
+        weight = state[key].to(torch.bfloat16)
+        scale = state[f"{key}_scale_inv"].to(torch.bfloat16)
+        rows, cols = weight.shape
+        scale = scale.repeat_interleave(block, dim=0)[:rows, :]
+        full, rem = divmod(cols, block)
+        weight[:, : full * block] = (
+            weight[:, : full * block].unflatten(-1, (full, block)).mul_(scale[:, :full, None]).flatten(-2)
+        )
+        if rem:
+            weight[:, full * block :] = weight[:, full * block :].mul_(scale[:, full:])
+        return weight
+
+    gate_up = torch.stack(
+        [
+            torch.cat(
+                [
+                    dequantized(f"mlp.experts.{expert}.gate_proj.weight"),
+                    dequantized(f"mlp.experts.{expert}.up_proj.weight"),
+                ],
+                dim=0,
+            )
+            for expert in experts
+        ]
+    )
+    down = torch.stack([dequantized(f"mlp.experts.{expert}.down_proj.weight") for expert in experts])
+    fused = {key: value for key, value in state.items() if not key.startswith("mlp.experts.")}
+    fused["mlp.experts.gate_up_proj"] = gate_up
+    fused["mlp.experts.down_proj"] = down
+    return fused
 
 
 def build(module_factory, state: dict[str, torch.Tensor], device):
@@ -157,12 +261,15 @@ class ShardedEmbedding(torch.nn.Module):
     """The n-gram table read row by row from its pieces in the checkpoint, in place of the 102 GB `nn.Embedding`.
 
     `weight` is an empty buffer that only carries the device the rows are returned on, which is all the reference
-    reads from it. Nothing else is held, so the module deep copies with the layer.
+    reads from it. Nothing else is held, so the module deep copies with the layer. A quantized checkpoint's table
+    is e4m3 and carries one scalar bf16 `weight_scale`, which upstream's `FP8Embedding` multiplies in after
+    casting the row to bf16; `scale` reproduces that.
     """
 
-    def __init__(self, pieces: list[tuple[Path, str]]):
+    def __init__(self, pieces: list[tuple[Path, str]], scale: torch.Tensor | None = None):
         super().__init__()
         self.pieces = pieces
+        self.scale = scale
         with safe_open(pieces[0][0], framework="pt") as f:
             self.rows_per_piece = f.get_slice(pieces[0][1]).get_shape()[0]
         self.register_buffer("weight", torch.empty(0), persistent=False)
@@ -179,13 +286,48 @@ class ShardedEmbedding(torch.nn.Module):
                 view = f.get_slice(name)
                 for i, row in wanted:
                     rows[i] = view[row : row + 1]
-        return torch.cat(rows).reshape(*ids.shape, -1).to(self.weight.device)
+        out = torch.cat(rows).reshape(*ids.shape, -1)
+        if self.scale is not None:
+            out = out.to(self.scale.dtype) * self.scale
+        return out.to(self.weight.device)
 
 
 class Recorder:
     """Forward hooks on the submodules whose boundaries the engine reproduces."""
 
-    def __init__(self, layer: Qwen4ExpTextDecoderLayer):
+    @staticmethod
+    def indexer_mask(out: torch.Tensor) -> torch.Tensor:
+        """The engine consumes a `[rows, kv_len]` additive kept-token mask.
+
+        transformers 5.16 returns that mask directly; 5.27 returns the selected
+        token indices (`[rows, budget]`, padding -1). The incomplete tail is
+        unconditional, so the largest index is the newest key and therefore
+        fixes `kv_len`.
+        """
+        if out.dtype not in (torch.int32, torch.int64):
+            return out
+        if out.ndim == 3:
+            batch, rows, _ = out.shape
+        elif out.ndim == 2:
+            batch, rows = 1, 1
+        else:
+            raise ValueError(f"indexer indices have unexpected shape {tuple(out.shape)}")
+        flat = out.reshape(batch * rows, -1)
+        kv_len = int(flat.max().item()) + 1
+        # The gate's frozen convention is the additive mask: zero keeps a key,
+        # the dtype's minimum drops it.
+        mask = torch.full(
+            (batch * rows, kv_len),
+            torch.finfo(torch.bfloat16).min,
+            dtype=torch.bfloat16,
+            device=out.device,
+        )
+        for row in range(batch * rows):
+            kept = flat[row].long()
+            mask[row, kept[kept >= 0]] = 0
+        return mask
+
+    def __init__(self, layer):
         self.captured: dict[str, torch.Tensor] = {}
         self.handles = []
         if layer.ple is not None:
@@ -211,7 +353,7 @@ class Recorder:
             self.output(sublayer.q_norm, lambda out: {"attn_q_normed": out})
             self.output(sublayer.k_norm, lambda out: {"attn_k_normed": out})
             self.output(sublayer.indexer.index_qk_proj, lambda out: {"attn_indexer_qk": out})
-            self.output(sublayer.indexer, lambda out: {"attn_indexer_mask": out})
+            self.output(sublayer.indexer, lambda out: {"attn_indexer_mask": self.indexer_mask(out)})
             self.inputs(sublayer.o_proj, lambda args: {"attn_gated": args[0]})
             self.output(sublayer, lambda out: {"attn_out": out[0]})
         self.inputs(layer.mlp_hyper_connection, lambda args: {"stream_after_attn": args[0]})
@@ -255,19 +397,19 @@ class Chain:
         self.device = device
         embed, mixer, head = checkpoint.bookends()
         self.embed = embed.to(device)
-        self.mixer = build(lambda: Qwen4ExpTextGatedResidual(text_config, use_combine=False), mixer, device)
+        self.mixer = build(lambda: TextGatedResidual(text_config, use_combine=False), mixer, device)
         self.lm_head = build(
             lambda: torch.nn.Linear(text_config.hidden_size, text_config.vocab_size, bias=False), head, device
         )
-        self.rotary = Qwen4ExpTextRotaryEmbedding(config=text_config).to(device)
+        self.rotary = TextRotaryEmbedding(config=text_config).to(device)
 
-    def layer(self, layer: int) -> Qwen4ExpTextDecoderLayer:
-        state, pieces = self.checkpoint.layer(layer)
+    def layer(self, layer: int):
+        state, pieces, scale = self.checkpoint.layer(layer)
 
         def factory():
-            module = Qwen4ExpTextDecoderLayer(self.text_config, layer)
+            module = TextDecoderLayer(self.text_config, layer)
             if module.ple is not None:
-                module.ple.ple_embedding.ngram_embedding = ShardedEmbedding(pieces)
+                module.ple.ple_embedding.ngram_embedding = ShardedEmbedding(pieces, scale)
             return module
 
         return build(factory, state, self.device)
@@ -277,15 +419,25 @@ class Chain:
         embeds = F.embedding(token_ids, self.embed)
         tokens = token_ids.shape[1]
         kv_len = start + tokens
-        # Every position so far: attention slices the current rows out of the
-        # tables, the indexer reads the keys' positions from them.
-        positions = torch.arange(kv_len, device=self.device).view(1, 1, -1).expand(3, 1, -1)
-        # The additive mask the eager attention path reads, causal from `start`;
-        # the indexer derives its visible set from it as well.
-        query_positions = torch.arange(start, kv_len, device=self.device)[:, None]
-        visible = torch.arange(kv_len, device=self.device)[None, :] <= query_positions
-        attention_mask = torch.zeros(tokens, kv_len, dtype=embeds.dtype, device=self.device)
-        attention_mask = attention_mask.masked_fill(~visible, torch.finfo(embeds.dtype).min)[None, None]
+        # The 5.16 attention path slices the current rows out of the full tables
+        # itself; 5.27 applies RoPE directly and wants only the current rows.
+        position_start = start if NEW_QSA_MASK_API else 0
+        positions = (
+            torch.arange(position_start, kv_len, device=self.device)
+            .view(1, 1, -1)
+            .expand(3, 1, -1)
+        )
+        if NEW_QSA_MASK_API:
+            # The newer indexer owns the sparse mask and reads the cumulative
+            # token counts of the visible sequence (its last `seq_length + 1`
+            # entries are the past count and the new ones).
+            attention_mask = torch.arange(0, kv_len + 1, device=self.device).view(1, -1)
+        else:
+            # The 5.16 eager path reads this additive causal mask directly.
+            query_positions = torch.arange(start, kv_len, device=self.device)[:, None]
+            visible = torch.arange(kv_len, device=self.device)[None, :] <= query_positions
+            attention_mask = torch.zeros(tokens, kv_len, dtype=embeds.dtype, device=self.device)
+            attention_mask = attention_mask.masked_fill(~visible, torch.finfo(embeds.dtype).min)[None, None]
         return {
             "stream": embeds.repeat(1, 1, self.text_config.hc_count),
             "position_embeddings": self.rotary(embeds, positions),
@@ -359,7 +511,8 @@ def main() -> None:
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args()
 
-    config = Qwen4ExpConfig.from_pretrained(args.model)
+    select_family(args.model)
+    config = Config.from_pretrained(args.model)
     text_config = config.text_config
     # The arithmetic reference for attention, with the additive mask built above.
     text_config._attn_implementation = "eager"

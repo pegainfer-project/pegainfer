@@ -44,15 +44,15 @@
 
 namespace {
 
-constexpr int kHeads = 24;     // num_attention_heads
-constexpr int kKvHeads = 2;    // num_key_value_heads
-constexpr int kGroup = kHeads / kKvHeads;
+// The head counts are template parameters: the block runs one warp per query
+// head of a K/V head's group, so the group size sets the block width. The two
+// instantiations below are the two checkpoints this line serves.
+//   (24, 2)  Qwen3.8-Flash-Next, group 12
+//   (16, 2)  Qwen4-35B-A3B-FP8, group 8
 constexpr int kHeadDim = 256;  // head_dim
 constexpr int kPageSize = 16;  // the line's K/V page
 constexpr int kMaxKept = 2048 + 4 - 1;  // indexer budget plus the incomplete tail
 constexpr int kTile = 32;
-constexpr int kThreads = kGroup * WARP_SIZE;
-constexpr int kWarps = kThreads / WARP_SIZE;
 // One lane owns eight consecutive dims, one 16-byte vector.
 constexpr int kDimPerLane = kHeadDim / WARP_SIZE;
 constexpr int kVectorsPerRow = kHeadDim / kDimPerLane;
@@ -69,17 +69,24 @@ __device__ __forceinline__ void load_row(const __nv_bfloat16* source, float (&de
   }
 }
 
-__global__ void __launch_bounds__(kThreads) qwen4_qsa_sparse_attention_kernel(
-    const __nv_bfloat16* __restrict__ q_full,     // [rows, kHeads * 2 * kHeadDim]
-    const __nv_bfloat16* __restrict__ q_prepped,  // [rows, kHeads * kHeadDim]
-    const __nv_bfloat16* __restrict__ pool,       // the layer's paged K/V
-    const unsigned char* __restrict__ mask,       // [rows, mask_stride]
-    __nv_bfloat16* __restrict__ out,              // [rows, kHeads * kHeadDim]
-    int first_position,
-    int first_page,
-    int64_t page_stride,
-    int64_t kv_block_len,
-    int mask_stride) {
+template <int kHeads, int kKvHeads>
+__global__ void __launch_bounds__((kHeads / kKvHeads) * WARP_SIZE)
+    qwen4_qsa_sparse_attention_kernel(
+        const __nv_bfloat16* __restrict__ q_full,     // [rows, kHeads * 2 * kHeadDim]
+        const __nv_bfloat16* __restrict__ q_prepped,  // [rows, kHeads * kHeadDim]
+        const __nv_bfloat16* __restrict__ pool,       // the layer's paged K/V
+        const unsigned char* __restrict__ mask,       // [rows, mask_stride]
+        __nv_bfloat16* __restrict__ out,              // [rows, kHeads * kHeadDim]
+        int first_position,
+        int first_page,
+        int64_t page_stride,
+        int64_t kv_block_len,
+        int mask_stride) {
+  constexpr int kGroup = kHeads / kKvHeads;
+  constexpr int kThreads = kGroup * WARP_SIZE;
+  constexpr int kWarps = kThreads / WARP_SIZE;
+  static_assert(kHeads % kKvHeads == 0, "a K/V head owns a whole group of query heads");
+  static_assert(kThreads <= 1024, "one warp per query head of a group must fit a block");
   __shared__ int s_kept_at[kMaxKept];
   __shared__ int s_warp_count[kWarps];
   __shared__ int s_warp_offset[kWarps];
@@ -204,14 +211,14 @@ __global__ void __launch_bounds__(kThreads) qwen4_qsa_sparse_attention_kernel(
 extern "C" {
 
 // Gated QSA attention for `rows` consecutive query rows of one sequence, the
-// first at `first_position`: `q_full` is `[rows, 24 * 2 * 256]` (each head's
-// query, then its gate), `q_prepped` and `out` are `[rows, 24 * 256]`, all from
-// their first row, `mask` is `[rows, mask_stride]` bytes, and the sequence's pages
-// start at `first_page` of a pool whose pages are `page_stride` elements apart
-// with the V block `kv_block_len` elements after the K block. Every row's
-// positions must lie inside `mask_stride`. The compiled geometry is the
-// checkpoint's: 24 query and 2 K/V heads at head dim 256, pages of 16 tokens;
-// a caller laid out differently cannot be detected here.
+// first at `first_position`: `q_full` is `[rows, heads * 2 * 256]` (each head's
+// query, then its gate), `q_prepped` and `out` are `[rows, heads * 256]`, all
+// from their first row, `mask` is `[rows, mask_stride]` bytes, and the
+// sequence's pages start at `first_page` of a pool whose pages are
+// `page_stride` elements apart with the V block `kv_block_len` elements after
+// the K block. Every row's positions must lie inside `mask_stride`. Head dim is
+// 256 and pages hold 16 tokens; only the instantiated (heads, kv_heads) pairs
+// are served.
 CUresult qwen4_qsa_sparse_attention_cuda(
     const __nv_bfloat16* q_full,
     const __nv_bfloat16* q_prepped,
@@ -224,6 +231,8 @@ CUresult qwen4_qsa_sparse_attention_cuda(
     int64_t page_stride,
     int64_t kv_block_len,
     int mask_stride,
+    int heads,
+    int kv_heads,
     cudaStream_t stream) {
   if (q_full == nullptr || q_prepped == nullptr || pool == nullptr || mask == nullptr ||
       out == nullptr) {
@@ -237,10 +246,19 @@ CUresult qwen4_qsa_sparse_attention_cuda(
   if (static_cast<int64_t>(first_position) + rows > mask_stride) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  const dim3 grid(rows, kKvHeads);
-  qwen4_qsa_sparse_attention_kernel<<<grid, kThreads, 0, stream>>>(
-      q_full, q_prepped, pool, mask, out, first_position, first_page, page_stride,
-      kv_block_len, mask_stride);
+  if (heads == 24 && kv_heads == 2) {
+    const dim3 grid(rows, kv_heads);
+    qwen4_qsa_sparse_attention_kernel<24, 2><<<grid, 12 * WARP_SIZE, 0, stream>>>(
+        q_full, q_prepped, pool, mask, out, first_position, first_page, page_stride,
+        kv_block_len, mask_stride);
+  } else if (heads == 16 && kv_heads == 2) {
+    const dim3 grid(rows, kv_heads);
+    qwen4_qsa_sparse_attention_kernel<16, 2><<<grid, 8 * WARP_SIZE, 0, stream>>>(
+        q_full, q_prepped, pool, mask, out, first_position, first_page, page_stride,
+        kv_block_len, mask_stride);
+  } else {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
   return consume_last_cuda_error();
 }
 
