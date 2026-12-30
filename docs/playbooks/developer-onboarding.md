@@ -1,6 +1,5 @@
 # Developer Onboarding: Setting Up the pegainfer Dev Environment from Scratch
 
-**Status**: Complete
 **TL;DR**: Full new-developer onboarding — toolchain check, unified venv, build, tests, benchmark smoke test.
 
 ---
@@ -13,7 +12,7 @@
 ## 1. Verify Toolchain
 
 ```bash
-rustc --version   # need 1.91+ (Rust 2024 edition)
+rustc --version   # run it in the repo: rustup uses the nightly pinned in rust-toolchain.toml
 uv --version      # Python package manager
 /usr/local/cuda/bin/nvcc --version  # CUDA compiler
 ```
@@ -96,14 +95,14 @@ All commands default to `models/Qwen3-4B`. Use `--model-path` to switch.
 | Model | Path | Notes |
 | --- | --- | --- |
 | Qwen3-4B | `models/Qwen3-4B` | Default. Tied embeddings (no separate lm_head). |
-| Qwen3.5-4B | `models/Qwen3.5-4B` | Hybrid attention (mixed full + sliding window layers). |
+| Qwen3.5-4B | `models/Qwen3.5-4B` | Gated DeltaNet + full attention. Needs `--features qwen35` (Triton at build time). |
 
 ### Running a Different Model
 
 Server:
 
 ```bash
-RUST_LOG=info cargo run -r -- --model-path models/Qwen3.5-4B --port 8000
+RUST_LOG=info cargo run -r --features qwen35 -- --model-path models/Qwen3.5-4B --port 8000
 ```
 
 Benchmark (server running with that model):
@@ -117,8 +116,8 @@ Accuracy tests live in each model crate:
 
 ```bash
 cargo test -r -p pegainfer-qwen3  --test hf_golden_gate   # Qwen3-4B logits vs stored HF golden (bf16 tolerance)
-cargo test -r -p pegainfer-qwen35 --features qwen35 --lib executor::hf_golden_gate -- --test-threads=1   # Qwen3.5-4B logits vs stored HF golden (bf16 tolerance)
-cargo test -r -p pegainfer-qwen35 --features qwen35 --lib scheduler::e2e_tests -- --test-threads=1    # Qwen3.5-4B scheduler request-flow integration
+PEGAINFER_TEST_MODEL_PATH=models/Qwen3.5-4B cargo test -r -p pegainfer-qwen35 --features qwen35 --lib executor::hf_golden_gate -- --test-threads=1   # Qwen3.5-4B logits vs stored HF golden (bf16 tolerance)
+PEGAINFER_TEST_MODEL_PATH=models/Qwen3.5-4B cargo test -r -p pegainfer-qwen35 --features qwen35 --lib scheduler::e2e_tests -- --test-threads=1    # Qwen3.5-4B scheduler request-flow integration
 ```
 
 Qwen3-4B no longer pins exact greedy text: a bit-wise baseline false-positives across GPUs (per-card bf16 GEMM drifts the low bits). `hf_golden_gate` instead teacher-forces a fixed set of sequences and asserts pegainfer's logprobs land within the bf16 noise floor of a stored HuggingFace reference — across bs=1, batched, and the CUDA-graph path. The reasoning and tolerances are in `docs/models/qwen3/accuracy-gate.md`.
