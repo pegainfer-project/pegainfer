@@ -10,6 +10,9 @@ use axum::response::Response;
 use axum::routing::post;
 use serde_json::json;
 use tower::ServiceExt as _;
+use vllm_server::DEFAULT_REQUEST_BODY_LIMIT_BYTES;
+
+use super::reasoning_effort::body_read_error;
 
 const REQUEST_BODY_LIMIT: usize = 16 * 1024 * 1024;
 
@@ -95,6 +98,7 @@ pub(crate) fn structured_output_routes(
     Router::new()
         .route("/v1/completions", post(validate_structured_output))
         .route("/v1/chat/completions", post(validate_structured_output))
+        .route("/v1/responses", post(validate_structured_output))
         .with_state((router.clone(), supported))
         .fallback_service(router)
 }
@@ -118,17 +122,21 @@ async fn validate_structured_output_inner(
     request: Request,
 ) -> anyhow::Result<Response> {
     let (mut parts, body) = request.into_parts();
-    let body = to_bytes(body, REQUEST_BODY_LIMIT)
-        .await
-        .context("failed to read OpenAI request body")?;
+    let body = match to_bytes(body, DEFAULT_REQUEST_BODY_LIMIT_BYTES).await {
+        Ok(bytes) => bytes,
+        Err(error) => return Ok(body_read_error(error)),
+    };
     let value: serde_json::Value =
         serde_json::from_slice(&body).context("failed to parse OpenAI request JSON")?;
+    let format = if parts.uri.path() == "/v1/responses" {
+        value.pointer("/text/format/type")
+    } else {
+        value.pointer("/response_format/type")
+    };
     let constrained = value
         .get("structured_outputs")
         .is_some_and(|v| !v.is_null())
-        || value
-            .get("response_format")
-            .and_then(|v| v.get("type"))
+        || format
             .and_then(serde_json::Value::as_str)
             .is_some_and(|t| t != "text");
     if constrained {
@@ -185,11 +193,60 @@ async fn validate_structured_output_inner(
 mod tests {
     use super::*;
 
-    fn request(path: &str, body: &'static str) -> Request {
+    fn request(path: &str, body: impl Into<Body>) -> Request {
         Request::post(path)
             .header("content-type", "application/json")
-            .body(Body::from(body))
+            .body(body.into())
             .expect("request")
+    }
+
+    #[tokio::test]
+    async fn responses_reject_stops_only_for_constrained_output() {
+        let path = "/v1/responses";
+        let app = structured_output_routes(
+            Router::new().route(path, post(|| async { StatusCode::OK })),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        );
+        for (body, expected) in [
+            (
+                json!({"text":{"format":{"type":"json_schema","schema":{}}},"stop":[","]}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"structured_outputs":{"regex":"[a-z]+"},"stop":"x"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                json!({"text":{"format":{"type":"text"}},"stop":[","]}),
+                StatusCode::OK,
+            ),
+            (
+                json!({"text":{"format":{"type":"json_object"}}}),
+                StatusCode::OK,
+            ),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(request(path, body.to_string()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn structured_output_routes_preserve_server_body_limit() {
+        let path = "/v1/completions";
+        let app = structured_output_routes(
+            Router::new().route(path, post(|| async { StatusCode::OK })),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        for (extra, expected) in [(0, StatusCode::OK), (1, StatusCode::PAYLOAD_TOO_LARGE)] {
+            let mut body = br#"{"prompt":"ok"}"#.to_vec();
+            body.resize(DEFAULT_REQUEST_BODY_LIMIT_BYTES + extra, b' ');
+            let response = app.clone().oneshot(request(path, body)).await.unwrap();
+            assert_eq!(response.status(), expected);
+        }
     }
 
     #[tokio::test]

@@ -210,11 +210,16 @@ where
     } else {
         (None, None)
     };
-    let grammar_compiler = grammar_tokenizer.and_then(|path| {
-        executor
-            .grammar_tokenizer_info()
-            .map(|(vocab, eos)| pegainfer_sample::grammar::GrammarCompiler::new(path, vocab, eos))
-    });
+    // Import the trie before starting the scheduler. A missing or incompatible
+    // grammar tokenizer must not prevent ordinary token-only serving.
+    let grammar_compiler = grammar_tokenizer
+        .filter(|_| executor.supports_grammar())
+        .zip(executor.grammar_tokenizer_info())
+        .and_then(|(path, (vocab, eos))| {
+            pegainfer_sample::grammar::GrammarCompiler::new(path, vocab, eos)
+                .inspect_err(|error| warn!("structured outputs disabled: {error:#}"))
+                .ok()
+        });
     let mut scheduler = Qwen3Scheduler::new(executor, seed, max_prefill_tokens, kv_total, lora_rx);
     scheduler.grammar_compiler = grammar_compiler;
     Engine::new(
@@ -431,28 +436,31 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
         }
     }
 
-    /// Fail the batch a step execution error touched, then clear the running
-    /// set — the same requests the plan was about to advance.
+    /// A standalone prefill can fail while unrelated decodes are active.
     fn fail_touched_requests(
         &mut self,
         targets: Vec<RequestId>,
         message: &str,
         ledger: &mut RequestLedger,
     ) {
+        self.active.retain(|req| !targets.contains(&req.request_id));
         for request_id in targets {
-            if ledger.is_active(request_id) {
+            self.fail_request(request_id, message, ledger);
+        }
+    }
+
+    fn fail_request(&mut self, request_id: RequestId, message: &str, ledger: &mut RequestLedger) {
+        if ledger.is_active(request_id) {
+            if ledger.is_aborted(request_id) {
+                ledger.retire(request_id);
+            } else {
                 ledger.fail(request_id, message);
             }
-            // Close the request's open phase span; an execution error is a
-            // termination path like any other finish.
-            self.tracker.finish(request_id);
-            if let Err(error) = self.executor.drop_request(request_id) {
-                warn!(
-                    "failed to drop request state after execution error for {request_id:?}: {error}"
-                );
-            }
         }
-        self.active.clear();
+        self.tracker.finish(request_id);
+        if let Err(error) = self.executor.drop_request(request_id) {
+            warn!("failed to drop request state after execution error for {request_id:?}: {error}");
+        }
     }
 
     /// Absorb a step execution error by failing the batch it touched. A lost
@@ -513,6 +521,19 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
         let mut to_retire = Vec::new();
         for effect in effects.decode {
             match effect {
+                DecodeEffect::Fail {
+                    request_id,
+                    message,
+                } => {
+                    if let Some(index) = self
+                        .active
+                        .iter()
+                        .position(|req| req.request_id == request_id)
+                    {
+                        self.fail_request(request_id, &message, ledger);
+                        to_retire.push(index);
+                    }
+                }
                 DecodeEffect::Finish {
                     request_id,
                     token,
@@ -626,6 +647,12 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
         let mut continued: Vec<PendingRequest> = Vec::new();
         for effect in effects.pending {
             match effect {
+                PendingEffect::Fail {
+                    request_id,
+                    message,
+                } => {
+                    self.fail_request(request_id, &message, ledger);
+                }
                 PendingEffect::ContinuePrefill { req } => {
                     if ledger.is_aborted(req.request_id) {
                         let request_id = req.request_id;

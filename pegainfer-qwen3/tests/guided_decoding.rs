@@ -138,4 +138,56 @@ fn guided_requests_survive_mixed_batches_chunking_truncation_and_abort() {
         }
     }
     engine.generate(prompt[..16].to_vec(), SamplingParams::default(), 2);
+
+    // llguidance accepts these grammars but exceeds its row limit when
+    // consuming the first token, or after a valid prefix in the Lark case.
+    let labels: Vec<_> = (0..2100).map(|i| format!("label_{i}")).collect();
+    let properties: serde_json::Map<_, _> = (0..600)
+        .map(|i| (format!("field{i}"), serde_json::json!({"type":"string"})))
+        .collect();
+    let prefix = "The quick brown fox jumps over the lazy dog ";
+    let late = Grammar::Lark(format!(
+        "start: {prefix:?} label\nlabel: {}",
+        labels
+            .iter()
+            .map(|s| format!("{s:?}"))
+            .collect::<Vec<_>>()
+            .join(" | ")
+    ));
+    let short = || request(prompt[..16].to_vec(), SamplingParams::default(), 64);
+    for grammar in [
+        Grammar::Choice(labels),
+        Grammar::JsonSchema(serde_json::json!({
+            "type":"object", "properties":properties, "additionalProperties":false
+        })),
+        late,
+    ] {
+        let mut live = engine.submit_with_grammar(short(), Grammar::Regex("[a-z]{100}".into()));
+        let first = live.recv().unwrap();
+        assert!(!first.tokens.is_empty() && first.terminal.is_none());
+        let delayed = matches!(grammar, Grammar::Lark(_));
+        let bad = engine.submit_with_grammar(short(), grammar);
+        let good = engine.submit_with_grammar(short(), Grammar::Choice(vec!["healthy".into()]));
+        let failed = bad.outcome();
+        assert!(
+            matches!(&failed.terminal, Terminal::Failed { message, .. } if message.contains("Current row has ")),
+            "{:?}",
+            failed.terminal
+        );
+        if delayed {
+            let text = tokenizer.decode(&failed.tokens, true).unwrap();
+            assert!(!text.is_empty() && prefix.starts_with(&text), "{text:?}");
+        } else {
+            assert!(failed.tokens.is_empty());
+        }
+        assert_eq!(
+            tokenizer
+                .decode(&good.expect_finished().tokens, true)
+                .unwrap(),
+            "healthy"
+        );
+        let mut tokens = first.tokens;
+        tokens.extend(live.expect_finished().tokens);
+        assert_eq!(tokenizer.decode(&tokens, true).unwrap().len(), 100);
+    }
 }

@@ -135,6 +135,7 @@ impl GrammarEngine {
             vocab: self.vocab,
             eos: self.eos,
             finished: false,
+            failure: None,
             speculation: None,
         })
     }
@@ -147,6 +148,7 @@ pub struct GrammarSession {
     vocab: usize,
     eos: u32,
     finished: bool,
+    pub(super) failure: Option<String>,
     speculation: Option<Speculation>,
 }
 
@@ -177,6 +179,14 @@ impl GrammarSession {
             self.mask = Some(mask);
         }
         Ok(self.mask.as_ref().expect("mask computed"))
+    }
+
+    pub(super) fn request_mask(&mut self) -> Option<&SimpleVob> {
+        if let Err(error) = self.mask() {
+            self.failure = Some(format!("{error:#}"));
+            return None;
+        }
+        self.mask.as_ref()
     }
 
     pub fn commit(&mut self, token: u32) -> Result<()> {

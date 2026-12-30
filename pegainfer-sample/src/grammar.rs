@@ -15,6 +15,15 @@ use pegainfer_kernels::ops::GrammarMaskScratch;
 use pegainfer_kernels::tensor::DeviceContext;
 use pegainfer_kernels::tensor::HiddenStates;
 
+/// The scheduler must discard every output from a failed row before emission.
+/// Keep the failure on the request so row compaction cannot misattribute it.
+pub fn request_failure(state: &GrammarState) -> Option<String> {
+    match state.lock() {
+        Ok(session) => session.failure.clone(),
+        Err(_) => Some("grammar state poisoned".into()),
+    }
+}
+
 /// Request parsers live with the scheduler; this scratch holds only arenas.
 pub struct GuidedSampleScratch {
     cpu: BatchMasker,
@@ -104,7 +113,8 @@ fn lock_states<'a>(
 /// different masks. Selection then runs unchanged on the masked logits, and a
 /// draft the grammar refuses can never equal a masked selection.
 ///
-/// Leaves each constrained session with an open speculation: the caller must
+/// Parser failures are recorded on the affected request only. Each successful
+/// constrained session has an open speculation: the caller must
 /// finish with [`settle_verify_request_grammar`] (emitted tokens) or
 /// [`abort_verify_request_grammar`] (the step failed). On error here, every
 /// speculation this call opened is already closed.
@@ -147,15 +157,12 @@ pub fn mask_verify_request_grammar(
             total_rows.max(sample.max_rows()),
         )?);
     }
-    for (index, span) in spans.iter().enumerate() {
-        let Some(guard) = guards[index].as_mut() else {
-            continue;
-        };
-        if let Err(error) = guard.speculate(&span.tokens[1..]) {
-            for guard in guards[..index].iter_mut().flatten() {
-                let _ = guard.abort_speculation();
-            }
-            return Err(error);
+    for (guard, span) in guards.iter_mut().zip(spans) {
+        if let Some(guard) = guard
+            && let Err(error) = guard.speculate(&span.tokens[1..])
+        {
+            let _ = guard.abort_speculation();
+            guard.failure = Some(format!("{error:#}"));
         }
     }
     let mut rows = Vec::with_capacity(total_rows);
@@ -182,6 +189,7 @@ pub fn mask_verify_request_grammar(
 
 /// Close every open speculation by committing the tokens each request actually
 /// emitted (`accepted[i]` for `states[i]`; unconstrained rows are ignored).
+/// Check [`request_failure`] before publishing any span.
 pub fn settle_verify_request_grammar(
     states: &[Option<&GrammarState>],
     accepted: &[&[u32]],
@@ -194,18 +202,15 @@ pub fn settle_verify_request_grammar(
         return Ok(());
     }
     let mut guards = lock_states(states.iter().copied())?;
-    let mut outcome = Ok(());
     for (guard, accepted) in guards.iter_mut().zip(accepted) {
-        if let Some(guard) = guard {
-            // Keep settling the rest after a failure: every session must leave
-            // speculation, and the first error is what the caller sees.
-            if let Err(error) = guard.settle(accepted) {
-                let _ = guard.abort_speculation();
-                outcome = outcome.and(Err(error));
-            }
+        if let Some(guard) = guard
+            && guard.failure.is_none()
+            && let Err(error) = guard.settle(accepted)
+        {
+            guard.failure = Some(format!("{error:#}"));
         }
     }
-    outcome
+    Ok(())
 }
 
 /// Roll every open speculation back to its committed state (the verify step
@@ -267,6 +272,7 @@ pub fn select_batch_guided(
 
 /// Production request adapter: lock request-owned states, reuse arenas, and
 /// keep parser lifetime independent of CUDA graph buckets and row positions.
+/// Check [`request_failure`] before publishing any selected token.
 #[allow(clippy::too_many_arguments)]
 pub fn select_batch_request_grammar<'a>(
     ctx: &DeviceContext,
@@ -301,60 +307,54 @@ pub fn select_batch_request_grammar<'a>(
     if guided.as_ref().is_none_or(|g| g.max_rows < params.len()) {
         *guided = Some(GuidedSampleScratch::new(ctx, vocab, sample.max_rows())?);
     }
-    let mut sessions: Vec<_> = guards
+    // Preserve the executor's row layout. A parser error leaves a placeholder
+    // row whose output the scheduler discards; shared sampling errors still
+    // fail the step.
+    let rows: Vec<_> = guards
         .iter_mut()
-        .map(|guard| guard.as_mut().map(|g| &mut **g))
+        .map(|guard| guard.as_deref_mut().and_then(GrammarSession::request_mask))
         .collect();
-    select_batch_guided(
-        ctx,
-        logits,
-        params,
-        steps,
-        seed,
-        &mut sessions,
-        guided.as_mut().expect("grammar scratch allocated"),
-        sample,
-    )
+    guided
+        .as_mut()
+        .expect("grammar scratch allocated")
+        .mask_rows(ctx, logits, &rows)?;
+    let tokens = crate::select_batch(ctx, logits, params, steps, seed, sample)?;
+    for (guard, &token) in guards.iter_mut().zip(&tokens) {
+        if let Some(guard) = guard
+            && guard.failure.is_none()
+            && let Err(error) = guard.commit(token)
+        {
+            guard.failure = Some(format!("{error:#}"));
+        }
+    }
+    Ok(tokens)
 }
 
-/// Lazy tokenizer import and bounded compiled-template cache, owned per engine.
-/// Ordinary serving never allocates a tokenizer trie. Request sessions are
-/// independent and are released by the scheduler on cancellation/retirement.
+/// Import the tokenizer before starting the scheduler. Request sessions are
+/// independent clones of cached templates.
 pub struct GrammarCompiler {
-    tokenizer: std::path::PathBuf,
-    vocab: usize,
-    eos: u32,
-    engine: Option<GrammarEngine>,
+    engine: GrammarEngine,
 }
 
 impl GrammarCompiler {
-    pub fn new(tokenizer: std::path::PathBuf, vocab: usize, eos: u32) -> Self {
-        Self {
-            tokenizer,
-            vocab,
-            eos,
-            engine: None,
-        }
+    pub fn new(tokenizer: std::path::PathBuf, vocab: usize, eos: u32) -> Result<Self> {
+        let engine = GrammarEngine::from_tokenizer_json(tokenizer, eos, 64)?;
+        ensure!(
+            engine.vocab_size() == vocab,
+            "grammar tokenizer vocabulary differs from model logits"
+        );
+        Ok(Self { engine })
     }
 
     pub fn eos_token(&self) -> u32 {
-        self.eos
+        self.engine.eos_token()
     }
 
     pub fn compile(&mut self, grammar: &Grammar) -> Result<GrammarState> {
-        if self.engine.is_none() {
-            let engine = GrammarEngine::from_tokenizer_json(&self.tokenizer, self.eos, 64)?;
-            ensure!(
-                engine.vocab_size() == self.vocab,
-                "grammar tokenizer vocabulary differs from model logits"
-            );
-            self.engine = Some(engine);
-        }
-        let session = self
-            .engine
-            .as_mut()
-            .expect("grammar compiler initialized")
-            .session(grammar)?;
+        let mut session = self.engine.session(grammar)?;
+        // Compilation can succeed even when the first row exceeds parser
+        // limits. Reject before KV admission and reuse this mask on prefill.
+        session.mask()?;
         Ok(std::sync::Arc::new(std::sync::Mutex::new(session)))
     }
 }

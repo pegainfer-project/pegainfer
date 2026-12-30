@@ -28,6 +28,10 @@ pub(crate) struct PromptEchoEffect {
 }
 
 pub(crate) enum PendingEffect {
+    Fail {
+        request_id: RequestId,
+        message: String,
+    },
     EmitAndFinish {
         request_id: RequestId,
         token: u32,
@@ -46,6 +50,10 @@ pub(crate) enum PendingEffect {
 }
 
 pub(crate) enum DecodeEffect {
+    Fail {
+        request_id: RequestId,
+        message: String,
+    },
     Finish {
         request_id: RequestId,
         token: u32,

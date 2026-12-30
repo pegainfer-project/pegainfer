@@ -231,6 +231,39 @@ fn unknown_lora_request_is_rejected_without_blocking_base_request() {
 }
 
 #[test]
+fn standalone_prefill_error_preserves_the_running_decode() {
+    let gate = Arc::new(AsyncPrefillGate::default());
+    gate.hold_prefill.store(true, Ordering::SeqCst);
+    gate.fail_call.store(2, Ordering::SeqCst);
+    let executor = FakeExecutor::new(8, Arc::new(Mutex::new(Vec::new())))
+        .with_async_prefill(Arc::clone(&gate));
+    let (partition, _, mut steps) = launch(executor, false);
+    let live = partition.handle.submit(request(16, 4));
+    assert!(wait_until(Duration::from_secs(2), || gate
+        .prefill_calls
+        .load(Ordering::SeqCst)
+        == 1));
+    // Prompt scores force a dedicated prefill while the first request decodes.
+    let mut next = request(16, 1);
+    next.prompt_logprobs = Some(1);
+    let bad = partition.handle.submit(next);
+    gate.hold_prefill.store(false, Ordering::SeqCst);
+    let (tokens, terminal) = steps.collect_terminal(bad.id());
+    assert!(tokens.is_empty());
+    assert!(
+        matches!(terminal, Terminal::Failed { message, .. } if message.contains("fake prefill failure"))
+    );
+    drop(partition.handle);
+    assert!(matches!(
+        steps.drain_terminals_for(&[live.id()]).as_slice(),
+        [Terminal::Finished {
+            completion_tokens: 4,
+            ..
+        }]
+    ));
+}
+
+#[test]
 fn decode_error_fails_the_request_and_scheduler_recovers() {
     let dropped = Arc::new(Mutex::new(Vec::new()));
     let executor = FakeExecutor::new(4, Arc::clone(&dropped)).with_decode_failure();

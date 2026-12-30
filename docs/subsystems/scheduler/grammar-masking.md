@@ -6,7 +6,11 @@
 
 Rust callers keep the original `Request` fields. `SchedulerHandle::submit(request)` and `submit_with_retire_guard` default to unconstrained decoding. Use `submit_with_grammar(request, constraint)` to opt in. The submission envelope carries the constraint to the scheduler, including when a request wakes an idle driver.
 
-The vLLM bridge translates `structured_outputs` and `response_format` into a descriptor. Qwen3 compiles it before KV admission. The first constrained request loads the tokenizer trie. A bounded cache holds 64 pristine parser templates, and every request gets an independent session. Invalid grammars fail that request without stopping the engine.
+On supported Qwen3 configurations, startup loads the grammar tokenizer trie before the scheduler thread starts. If import fails, the engine logs a warning and disables structured outputs. Ordinary requests can still run.
+
+The vLLM bridge translates `structured_outputs`, `response_format` and the Responses API’s `text.format` into a descriptor. Qwen3 compiles the grammar and computes its first mask before KV admission. A bounded cache holds 64 pristine parser templates, and every request gets an independent session.
+
+A parser failure before admission rejects that request. During prefill, decode or speculative verification, the sampler records parser errors on the affected session and preserves the batch layout. The scheduler discards that request’s output for the step, reports failure and releases its state. Other requests continue. A shared execution failure still affects every request in the step.
 
 The session follows the request across prefill, decode and batch compaction. Unfinished prefill chunks and prompt scoring never consume the grammar. Cancellation and retirement release the session. Two live requests must never share a session.
 

@@ -1,5 +1,8 @@
 #![allow(clippy::float_cmp)] // Masks preserve exact logits or write exact -infinity.
 
+use std::sync::Arc;
+use std::sync::Mutex;
+
 use anyhow::Result;
 use half::bf16;
 use pegainfer_kernels::tensor::DeviceContext;
@@ -9,6 +12,10 @@ use pegainfer_sample::SampleScratch;
 use pegainfer_sample::SamplingParams;
 use pegainfer_sample::grammar::Grammar;
 use pegainfer_sample::grammar::GrammarEngine;
+use pegainfer_sample::grammar::VerifySpan;
+use pegainfer_sample::grammar::mask_verify_request_grammar;
+use pegainfer_sample::grammar::request_failure;
+use pegainfer_sample::grammar::settle_verify_request_grammar;
 use pegainfer_sample::select_batch_guided;
 
 fn engine() -> GrammarEngine {
@@ -116,5 +123,48 @@ fn no_grammar_batch_keeps_original_sampler_behavior() -> Result<()> {
         [1]
     );
     assert_eq!(logits.to_host(&ctx)?, [1.0, 4.0]);
+    Ok(())
+}
+
+#[test]
+fn verify_parser_errors_do_not_abort_other_spans() -> Result<()> {
+    let ctx = DeviceContext::new()?;
+    let mut engine = engine();
+    let width = 320;
+    let sample = SampleScratch::with_selection_width(&ctx, width, engine.vocab_size(), 4)?;
+    let mut logits = HiddenStates::from_host(&ctx, &vec![bf16::ZERO; 4 * width], width, 4)?;
+    let labels = (0..2100).map(|i| format!("label_{i}")).collect();
+    let complex = Arc::new(Mutex::new(engine.session(&Grammar::Choice(labels))?));
+    let literal = Grammar::Choice(vec!["ab".into()]);
+    let good = Arc::new(Mutex::new(engine.session(&literal)?));
+    let bad_commit = Arc::new(Mutex::new(engine.session(&literal)?));
+    let spans = [
+        VerifySpan {
+            state: Some(&complex),
+            tokens: &[0, u32::from(b'l')],
+        },
+        VerifySpan {
+            state: Some(&good),
+            tokens: &[0],
+        },
+        VerifySpan {
+            state: Some(&bad_commit),
+            tokens: &[0],
+        },
+    ];
+    mask_verify_request_grammar(&ctx, &mut logits, &spans, &mut None, &sample)?;
+    assert!(request_failure(&complex).is_some());
+    assert!(request_failure(&bad_commit).is_none());
+    // The failed walk still occupies two rows. The healthy mask starts at row 2.
+    let host = logits.to_host(&ctx)?;
+    assert_eq!(host[2 * width + b'a' as usize], 0.0);
+    assert_eq!(host[2 * width + b'x' as usize], f32::NEG_INFINITY);
+    settle_verify_request_grammar(
+        &spans.map(|span| span.state),
+        &[&[0], &[u32::from(b'a')], &[u32::from(b'x')]],
+    )?;
+    assert!(request_failure(&bad_commit).is_some());
+    assert!(request_failure(&good).is_none());
+    assert!(good.lock().unwrap().mask()?.is_allowed(u32::from(b'b')));
     Ok(())
 }
