@@ -16,6 +16,8 @@ We keep our detailed technical documentation close to the code. Please refer to 
 
 * **First-time Setup:** See [Developer Onboarding](docs/playbooks/developer-onboarding.md) to set up your toolchain.
 
+* **No GPU?** See [Running the Frontend Without a GPU](docs/playbooks/developer-onboarding.md#7-run-the-frontend-without-a-gpu-pegainfer-sim) — the CPU-only `pegainfer-sim` serves the same OpenAI API with tokenizer metadata only.
+
 * **Building & Running Tests:** Check [CLAUDE.md](./CLAUDE.md) for quick commands on building and running the test suite.
 
 * **Coding Style & Principles:** Read our [Coding Style Guide](docs/conventions/coding-style.md).
