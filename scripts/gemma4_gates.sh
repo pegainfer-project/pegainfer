@@ -232,7 +232,6 @@ esac
 ckpt=
 moe_ckpt=
 gpu_uuid=
-gpu_lock_fd=
 
 # Claim `count` devices for this run and export them as one
 # `CUDA_VISIBLE_DEVICES` list. The single-device gates and the two-rank gate
@@ -292,7 +291,7 @@ require_devices() {
 
   gpu_uuid=$(IFS=,; printf '%s' "${uuids[*]}")
   export CUDA_VISIBLE_DEVICES=$gpu_uuid
-  local lock_fds=() fd uuid2 lock_key lock_path
+  local fd uuid2 lock_key lock_path
   for uuid2 in "${uuids[@]}"; do
     lock_key=${uuid2//\//_}
     lock_key=${lock_key//:/_}
@@ -305,9 +304,7 @@ require_devices() {
     # A read-only descriptor lets separate Unix accounts lock the same inode.
     exec {fd}<"$lock_path" || die "cannot open device lock $lock_path"
     flock -n "$fd" || die "GPU $uuid2 is already owned by another Gemma 4 gate runner"
-    lock_fds+=("$fd")
   done
-  gpu_lock_fd=${lock_fds[0]}
   echo "gemma4 gates: claimed $count GPU(s) $gpu_uuid"
   echo "gemma4 gates: storage profile $gate_storage"
   if [ -n "${PEGAINFER_KV_FP8:-}" ]; then
