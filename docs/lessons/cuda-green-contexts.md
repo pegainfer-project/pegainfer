@@ -42,7 +42,7 @@ Kernel A is launched first and starts executing occupying all available SM resou
 As a result, kernel B can only start executing once kernel A ramps down, i.e., once thread blocks from kernel A finish executing.
 The first graph illustrates this scenario where critical work B gets delayed. The y-axis shows the percentage of SMs occupied and x-axis depicts time.
 
-[![Green Contexts Motivation](../_images/green_contexts_motivation.png)](../_images/green_contexts_motivation.png)
+[![Green Contexts Motivation](https://docs.nvidia.com/cuda/cuda-programming-guide/_images/green_contexts_motivation.png)](https://docs.nvidia.com/cuda/cuda-programming-guide/_images/green_contexts_motivation.png)
 
 Figure 45 Motivation: GCs’ static resource partitioning enables latency-sensitive work B to start and complete sooner
 
@@ -57,7 +57,7 @@ Streaming multiprocessors are one resource type that can be provisioned for a gr
 Think of a workqueue as a black-box resource abstraction, which can also influence GPU work execution concurrency, along with other factors.
 If independent GPU work tasks (e.g., kernels submitted on different CUDA streams) map to the same workqueue, a false dependence between these tasks may be introduced,
 which can lead to their serialized execution.
-The user can influence the upper limit of work queues on the GPU via the `CUDA_DEVICE_MAX_CONNECTIONS` environment variable (see [Section 5.2](../05-appendices/environment-variables.html#cuda-environment-variables), [Section 3.1](../03-advanced/advanced-host-programming.html#advanced-apis-and-features)).
+The user can influence the upper limit of work queues on the GPU via the `CUDA_DEVICE_MAX_CONNECTIONS` environment variable (see [Section 5.2](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-environment-variables), [Section 3.1](https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/advanced-host-programming.html#advanced-apis-and-features)).
 
 Building on top of the previous example, assume work B maps to the same workqueue as work A.
 In that case, even if SM resources are available (green contexts case), work B may still need to wait for work A to complete in its entirety.
@@ -322,11 +322,11 @@ However, the end result will contain a potentially updated `*nbGroups` number of
 The potentially updated `*nbGroups` will be less than or equal to the originally requested group number, while `N` will be equal to or greater than `minCount`.
 These adjustments may occur due to some granularity and alignment requirements, which are architecture specific.
 
-[![SM Resource Split using cudaDevSmResourceSplitByCount API](../_images/green_contexts_resource_split_by_count.png)](../_images/green_contexts_resource_split_by_count.png)
+[![SM Resource Split using cudaDevSmResourceSplitByCount API](https://docs.nvidia.com/cuda/cuda-programming-guide/_images/green_contexts_resource_split_by_count.png)](https://docs.nvidia.com/cuda/cuda-programming-guide/_images/green_contexts_resource_split_by_count.png)
 
 Figure 46 SM resource split using the cudaDevSmResourceSplitByCount API
 
-[Table 30](../05-appendices/compute-capabilities.html#compute-capabilities-table-device-and-streaming-multiprocessor-sm-information-per-compute-capability) lists the minimum SM partition size and the SM co-scheduled
+[Table 30](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html#compute-capabilities-table-device-and-streaming-multiprocessor-sm-information-per-compute-capability) lists the minimum SM partition size and the SM co-scheduled
 alignment for all the currently supported compute capabilities, for the default `useFlags=0` case.
 One can also retrieve these values via the `minSmPartitionSize` and `smCoscheduledAlignment` fields of `cudaDevSmResource`, as shown in [Step 1: Get available GPU resources](#green-contexts-creation-example-step1).
 Some of these requirements can be lowered via a different `useFlags` value. [Table 14](#split-functionality) provides some relevant examples highlighting
@@ -393,13 +393,13 @@ cudaDevResource* remainder, unsigned int flags, cudaDevSmResourceGroupParams* gr
 This API will attempt to partition the `input` SM-type resource into `nbGroups` valid device resources (groups) placed in the `result` array based on the requirements specified for each one in the `groupParams` array. An optional remaining partition may also be created.
 In a successful split, as shown in [Figure 47](#resource-split), each resource in the `result` can have a different number of SMs, but never zero SMs.
 
-[![SM Resource Split using cudaDevSmResourceSplit API](../_images/green_contexts_resource_split.png)](../_images/green_contexts_resource_split.png)
+[![SM Resource Split using cudaDevSmResourceSplit API](https://docs.nvidia.com/cuda/cuda-programming-guide/_images/green_contexts_resource_split.png)](https://docs.nvidia.com/cuda/cuda-programming-guide/_images/green_contexts_resource_split.png)
 
 Figure 47 SM resource split using the cudaDevSmResourceSplit API
 
 When requesting a heterogeneous split, one needs to specify the SM count (`smCount` field of relevant `groupParams` entry) for each resource in `result`. This SM count should always be a multiple of two.
 For the scenario in the previous image, `groupParams[0].smCount` would be `X`, `groupParams[1].smCount` `Y`, etc.
-However, just specifying the SM count is not sufficient, if an application uses [Thread Block Clusters](../01-introduction/programming-model.html#programming-model-thread-block-clusters).
+However, just specifying the SM count is not sufficient, if an application uses [Thread Block Clusters](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html#programming-model-thread-block-clusters).
 Since all the thread blocks of a cluster are guaranteed to be co-scheduled, the user also needs to specify the maximum supported cluster size, if any, a given resource group should support. This is possible via the `coscheduledSmCount` field of the relevant `groupParams` entry.
 For GPUs with compute capability 10.0 and on (CC 10.0+), clusters can also have a preferred dimension, which is a multiple of their default cluster dimension.
 During a single kernel launch on supported systems, this larger preferred cluster dimension is used as much as possible, if at all, and the smaller default cluster dimension is used
@@ -662,7 +662,7 @@ and link with the driver directly (`-lcuda`).
 
 **Thread Block Clusters**
 
-Kernels with thread block clusters (see [Section 1.2.2.1.1](../01-introduction/programming-model.html#programming-model-thread-block-clusters)) can also be launched on a green context stream, like any other kernel, and thus use that green context’s provisioned resources.
+Kernels with thread block clusters (see [Section 1.2.2.1.1](https://docs.nvidia.com/cuda/cuda-programming-guide/01-introduction/programming-model.html#programming-model-thread-block-clusters)) can also be launched on a green context stream, like any other kernel, and thus use that green context’s provisioned resources.
 [Section 4.6.4.2](#green-contexts-creation-example-step2) showed how to specify the number of SMs that need to be coscheduled when a device resource is split, to facilitate clusters.
 But as with any kernel using clusters, the user should make use of the relevant occupancy APIs to determine the max potential cluster size for a kernel (via `cudaOccupancyMaxPotentialClusterSize`)
 and, if needed, the maximum number of active clusters (`cudaOccupancyMaxActiveClusters`).
@@ -720,7 +720,7 @@ GCs (no overlap or expected non-zero overlap if SMs are oversubscribed).
 The provided view can help the user verify the provisioned SM resource count per green context. It also helps confirm that no SMs were oversubscribed, as
 no box is marked green (provisioned for that GC) across both green contexts.
 
-[![Green Contexts Resources in Nsight Compute](../_images/green_contexts_ncu_mask.png)](../_images/green_contexts_ncu_mask.png)
+[![Green Contexts Resources in Nsight Compute](https://docs.nvidia.com/cuda/cuda-programming-guide/_images/green_contexts_ncu_mask.png)](https://docs.nvidia.com/cuda/cuda-programming-guide/_images/green_contexts_ncu_mask.png)
 
 Figure 48 Green contexts resources section from Nsight Compute
 
@@ -774,7 +774,7 @@ wait for some potentially long-running thread blocks to complete, which will del
 The long running kernel is launched on stream 13, while the short but critical kernel is launched on stream 14, which has higher stream priority.
 As highlighted on the image, the critical kernel waits for 0.9ms (in this case) before it can start executing. If the two streams had identical priorities, the critical kernel would execute much later.
 
-[![Nsight Systems timeline without green contexts](../_images/green_contexts_nsys_example_no_GCs_with_prio.png)](../_images/green_contexts_nsys_example_no_GCs_with_prio.png)
+[![Nsight Systems timeline without green contexts](https://docs.nvidia.com/cuda/cuda-programming-guide/_images/green_contexts_nsys_example_no_GCs_with_prio.png)](https://docs.nvidia.com/cuda/cuda-programming-guide/_images/green_contexts_nsys_example_no_GCs_with_prio.png)
 
 Figure 49 Nsight Systems timeline without green contexts
 
@@ -787,7 +787,7 @@ The same is also the case for the long running kernel, which can no longer use a
 However, the key result is that the critical kernel work can now start and complete significantly sooner than before.
 That is barring any other limitations, as parallel execution, as mentioned earlier, cannot be guaranteed.
 
-[![Nsight Systems timeline with green contexts](../_images/green_contexts_nsys_example_w_GCs.png)](../_images/green_contexts_nsys_example_w_GCs.png)
+[![Nsight Systems timeline with green contexts](https://docs.nvidia.com/cuda/cuda-programming-guide/_images/green_contexts_nsys_example_w_GCs.png)](https://docs.nvidia.com/cuda/cuda-programming-guide/_images/green_contexts_nsys_example_w_GCs.png)
 
 Figure 50 Nsight Systems timeline with green contexts
 

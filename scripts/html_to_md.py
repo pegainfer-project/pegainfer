@@ -21,7 +21,7 @@ import re
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 from urllib.request import Request, urlopen
 
 from bs4 import BeautifulSoup
@@ -69,7 +69,7 @@ def load_html(*, input_path: Path | None, url: str | None) -> tuple[str, str | N
     raise SystemExit("error: one of --input or --url is required")
 
 
-def extract_fragment(html: str, selector: str, strip_selectors: tuple[str, ...]) -> tuple[str, str | None]:
+def extract_fragment(html: str, selector: str, strip_selectors: tuple[str, ...], base_url: str | None = None) -> tuple[str, str | None]:
     soup = BeautifulSoup(html, "lxml")
     root = soup.select_one(selector)
     if root is None:
@@ -81,6 +81,14 @@ def extract_fragment(html: str, selector: str, strip_selectors: tuple[str, ...])
     for sel in strip_selectors:
         for node in root.select(sel):
             node.decompose()
+
+    if base_url:
+        for attr in ("href", "src"):
+            for node in root.select(f"[{attr}]"):
+                value = node[attr]
+                # Keep in-page anchors local, including Sphinx heading permalinks.
+                if value and not value.startswith("#"):
+                    node[attr] = urljoin(base_url, value)
 
     return str(root), title
 
@@ -112,7 +120,8 @@ def convert(
     include_frontmatter: bool,
     source: str | None,
 ) -> str:
-    fragment, title = extract_fragment(html, selector, strip_selectors)
+    base_url = source if source and urlparse(source).scheme in ("http", "https") else None
+    fragment, title = extract_fragment(html, selector, strip_selectors, base_url)
     body = html_to_markdown(
         fragment,
         heading_style="ATX",
@@ -139,6 +148,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     src = parser.add_mutually_exclusive_group(required=True)
     src.add_argument("-i", "--input", type=Path, help="Local HTML file")
     src.add_argument("--url", help="Fetch HTML from URL")
+    parser.add_argument("--base-url", help="Original page URL for relative links in a local --input file")
     parser.add_argument("-o", "--output", type=Path, help="Output Markdown path (default: derived from input/url)")
     parser.add_argument(
         "--selector",
@@ -166,6 +176,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv or sys.argv[1:])
+    if args.base_url and (not args.input or urlparse(args.base_url).scheme not in ("http", "https")
+                          or not urlparse(args.base_url).netloc):
+        raise SystemExit("error: --base-url requires --input and an absolute HTTP(S) URL")
     html, source = load_html(input_path=args.input, url=args.url)
     strip_selectors = DEFAULT_STRIP_SELECTORS + tuple(args.strip)
     md = convert(
@@ -174,7 +187,7 @@ def main(argv: list[str] | None = None) -> int:
         strip_selectors=strip_selectors,
         code_language=args.code_language,
         include_frontmatter=not args.no_frontmatter,
-        source=source or (str(args.input.resolve()) if args.input else None),
+        source=source or args.base_url or (str(args.input.resolve()) if args.input else None),
     )
     out = args.output or default_output_path(input_path=args.input, url=args.url)
     out.parent.mkdir(parents=True, exist_ok=True)
