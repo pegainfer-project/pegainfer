@@ -52,6 +52,35 @@ fn guided_requests_survive_mixed_batches_chunking_truncation_and_abort() {
         .encode(&"Return the requested output. ".repeat(100), false)
         .unwrap();
     assert!(prompt.len() > 64);
+    // Special token references must not count as a complete grammar.
+    let stops = pegainfer_frontend::eos::eos_token_ids(&path, tokenizer.vocab_size()).unwrap();
+    for &id in &stops {
+        let grammar = Grammar::Lark(format!(r#"start: "yes" <[{id}]> "no""#));
+        let result = engine
+            .submit_with_grammar(
+                request(prompt[..16].to_vec(), SamplingParams::default(), 16),
+                grammar,
+            )
+            .outcome();
+        assert!(
+            matches!(&result.terminal, Terminal::Failed { message, .. } if message.contains("no valid continuation")),
+            "{:?}",
+            result.terminal
+        );
+    }
+    let mut custom = request(prompt[..16].to_vec(), SamplingParams::default(), 8);
+    custom.stop_policy = pegainfer_frontend::engine::StopPolicy::new(
+        pegainfer_frontend::engine::EosPolicy::Token(32),
+        vec![stops[0]],
+    );
+    assert!(matches!(
+        engine
+            .submit_with_grammar(custom, Grammar::Choice(vec!["A0".into()]))
+            .outcome()
+            .terminal,
+        Terminal::Rejected { .. }
+    ));
+
     let constraints = [
         Grammar::JsonSchema(
             serde_json::json!({"type":"object","properties":{"ok":{"const":true}},"required":["ok"],"additionalProperties":false}),

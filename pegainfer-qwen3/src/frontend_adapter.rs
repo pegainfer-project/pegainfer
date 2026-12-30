@@ -21,6 +21,7 @@
 //! them as [`RequestLedger::defer_finish_with_cause`] tokens and delivers each request's
 //! final record once its KV saves are peer-visible.
 
+mod grammar;
 #[cfg(test)]
 mod tests;
 
@@ -52,6 +53,9 @@ use pegainfer_kernels::ops::numeric_policy;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
+use self::grammar::Compilation;
+use self::grammar::CompileStatus;
+use self::grammar::GrammarWorker;
 use crate::Qwen3LoraOptions;
 use crate::Qwen3OffloadOptions;
 use crate::executor::ModelExecutor;
@@ -212,16 +216,19 @@ where
     };
     // Import the trie before starting the scheduler. A missing or incompatible
     // grammar tokenizer must not prevent ordinary token-only serving.
-    let grammar_compiler = grammar_tokenizer
+    let grammar_worker = grammar_tokenizer
         .filter(|_| executor.supports_grammar())
         .zip(executor.grammar_tokenizer_info())
-        .and_then(|(path, (vocab, eos))| {
+        .and_then(|(path, (vocab, stops))| {
+            let (&eos, secondary) = stops.split_first()?;
             pegainfer_sample::grammar::GrammarCompiler::new(path, vocab, eos)
+                .map(|compiler| compiler.with_secondary_eos(secondary))
+                .and_then(GrammarWorker::new)
                 .inspect_err(|error| warn!("structured outputs disabled: {error:#}"))
                 .ok()
         });
     let mut scheduler = Qwen3Scheduler::new(executor, seed, max_prefill_tokens, kv_total, lora_rx);
-    scheduler.grammar_compiler = grammar_compiler;
+    scheduler.grammar_worker = grammar_worker;
     Engine::new(
         vec![spawn_scheduler("qwen3-scheduler", scheduler)],
         EngineInfo {
@@ -241,7 +248,8 @@ where
 
 pub(crate) struct Qwen3Scheduler<E: ModelExecutor> {
     executor: E,
-    grammar_compiler: Option<pegainfer_sample::grammar::GrammarCompiler>,
+    grammar_worker: Option<GrammarWorker>,
+    compiling: Vec<Compilation>,
     rng: StdRng,
     max_prefill_tokens: usize,
     kv_total: u64,
@@ -291,7 +299,8 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
     ) -> Self {
         Self {
             executor,
-            grammar_compiler: None,
+            grammar_worker: None,
+            compiling: Vec::new(),
             rng: StdRng::seed_from_u64(seed),
             max_prefill_tokens,
             kv_total,
@@ -327,45 +336,38 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
         }
     }
 
-    /// Compile once before KV admission; malformed constraints reject only
-    /// their request and cannot poison the running engine.
-    fn compile_pending_grammars(&mut self, ledger: &mut RequestLedger) {
-        if !self
-            .deferred
-            .iter()
-            .any(|req| req.grammar_constraint.is_some())
-        {
+    /// Only compiled requests may prefetch or claim KV. Unconstrained work
+    /// continues even when the CPU worker's queue is full.
+    fn poll_grammars(&mut self, ledger: &mut RequestLedger) {
+        let Some(worker) = &self.grammar_worker else {
             return;
-        }
-        let pending = std::mem::take(&mut self.deferred);
-        for mut req in pending {
-            if let Some(constraint) = req.grammar_constraint.take() {
-                let Some(compiler) = self.grammar_compiler.as_mut() else {
-                    self.reject_pending(
-                        &req,
-                        RejectReason::Unsupported {
-                            feature: "structured outputs (grammar compiler unavailable)".into(),
-                        },
-                        ledger,
-                    );
-                    continue;
-                };
-                let result = compiler.compile(&constraint);
-                match result {
-                    Ok(session) => req.grammar = Some(session),
-                    Err(error) => {
-                        self.reject_pending(
-                            &req,
-                            RejectReason::InvalidGrammar {
-                                message: format!("{error:#}"),
-                            },
-                            ledger,
-                        );
-                        continue;
+        };
+        self.compiling.extend(
+            self.deferred
+                .extract_if(.., |req| req.grammar_constraint.is_some())
+                .map(Compilation::new),
+        );
+        for job in self.compiling.extract_if(.., |job| {
+            let id = job.request.request_id;
+            if ledger.is_aborted(id) {
+                ledger.retire(id);
+            } else {
+                match job.poll(worker) {
+                    CompileStatus::Pending => return false,
+                    CompileStatus::Ready(session) => job.request.grammar = Some(session),
+                    CompileStatus::Invalid(message) => {
+                        ledger.reject(id, RejectReason::InvalidGrammar { message });
                     }
+                    CompileStatus::WorkerStopped => ledger.fail(id, "grammar worker stopped"),
                 }
             }
-            self.deferred.push(req);
+            true
+        }) {
+            if job.request.grammar.is_some() {
+                self.deferred.push(job.request);
+            } else {
+                release_rejected(&mut self.executor, &mut self.tracker, &job.request);
+            }
         }
     }
 
@@ -723,7 +725,7 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
 
 impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
     fn supports_grammar(&self) -> bool {
-        self.executor.supports_grammar() && self.grammar_compiler.is_some()
+        self.grammar_worker.is_some()
     }
 
     fn submit_with_grammar(
@@ -736,10 +738,10 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
             "structured outputs require single-GPU Qwen3 without decode overlap"
         );
         let eos = self
-            .grammar_compiler
+            .grammar_worker
             .as_ref()
             .expect("checked grammar support")
-            .eos_token();
+            .eos;
         queued
             .request
             .stop_policy
@@ -781,7 +783,7 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
             self.apply_effects(effects, ledger);
         }
         self.retire_aborted_waiting(ledger);
-        self.compile_pending_grammars(ledger);
+        self.poll_grammars(ledger);
 
         // 2. Reclaim settled prefetches, then offer fresh requests to
         // prefetch. Control commands gate generation, so only offer once no
@@ -794,11 +796,11 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
 
         // 3. Once idle, apply pending control commands before admitting newer
         // generation requests that arrived behind them.
-        if self.idle() {
+        if self.idle() && self.compiling.is_empty() {
             self.drain_idle_control();
             if self.pending_control.is_empty() && !self.post_control_deferred.is_empty() {
                 self.deferred.append(&mut self.post_control_deferred);
-                self.compile_pending_grammars(ledger);
+                self.poll_grammars(ledger);
             }
         }
 
@@ -919,7 +921,7 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
 
     /// Live KV occupancy between steps — the steady-state load a router
     /// wants, not a transient in-step peak. `num_waiting_reqs` folds every
-    /// not-yet-running queue (KV-deferred, prefetch-loading, post-control)
+    /// not-yet-running queue (grammar compilation, KV, prefetch, control)
     /// into one number.
     fn metrics(&self) -> SchedulerMetrics {
         // The external family lives on the executor: a connector lookup is
@@ -935,6 +937,7 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
                 + self.inflight_prefill_pending.as_ref().map_or(0, Vec::len))
                 as u64,
             num_waiting_reqs: (self.deferred.len()
+                + self.compiling.len()
                 + self.loading.len()
                 + self.post_control_deferred.len()) as u64,
             spec_decode: self.executor.spec_decode_counters(),

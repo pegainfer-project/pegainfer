@@ -1,4 +1,4 @@
-> **TL;DR:** Single-GPU Qwen3 masks logits before selection and advances each grammar only by emitted tokens, including during speculative verify. TP and decode overlap reject constraints.
+> **TL;DR:** Single-GPU Qwen3 compiles constraints off the scheduler thread, masks logits before selection and commits only emitted tokens, including during speculative verify. TP and decode overlap reject constraints.
 >
 > **Last touched:** 2026-12
 
@@ -8,7 +8,9 @@ Rust callers keep the original `Request` fields. `SchedulerHandle::submit(reques
 
 On supported Qwen3 configurations, startup loads the grammar tokenizer trie before the scheduler thread starts. If import fails, the engine logs a warning and disables structured outputs. Ordinary requests can still run.
 
-The vLLM bridge translates `structured_outputs`, `response_format` and the Responses API’s `text.format` into a descriptor. Qwen3 compiles the grammar and computes its first mask before KV admission. A bounded cache holds 64 pristine parser templates, and every request gets an independent session.
+The HTTP routes accept `structured_outputs` on all three endpoints. Use `response_format` for Completions and Chat, and `text.format` for Responses. Sending the format to the wrong endpoint, using legacy `guided_*` parameters or passing a top-level `grammar` returns 400. For structured Chat, the server sets `chat_template_kwargs.enable_thinking` to false before rendering the prompt so the answer goes to `message.content`. Explicitly enabling thinking conflicts with masking from the first generated token.
+
+A dedicated CPU worker compiles the grammar and computes its first mask before KV prefetch or admission. A bounded channel feeds the worker, which caches up to 64 pristine parser templates. Each request gets an independent session. While compilation is pending, ordinary requests can run and adapter changes wait. Cancelling a queued request closes its reply channel. The worker skips cancelled jobs and discards results that arrive after cancellation.
 
 A parser failure before admission rejects that request. During prefill, decode or speculative verification, the sampler records parser errors on the affected session and preserves the batch layout. The scheduler discards that request’s output for the step, reports failure and releases its state. Other requests continue. A shared execution failure still affects every request in the step.
 
@@ -24,6 +26,8 @@ The target applies those masks before token selection or probability-ratio accep
 
 ## Scope and validation
 
-Supported constraints include JSON schema, JSON object, regex, choice, Lark and a subset of structural tags for Qwen3 reasoning. Automatic tool dispatch is outside this path. Stop strings, custom stop IDs, ignored EOS and unsupported structural options are rejected. A length limit can still truncate a valid prefix.
+Supported constraints include JSON schema, JSON object, regex, choice, Lark and a subset of modern structural tags. HTTP and Rust share the same conversion from the tag’s `format` tree to Lark. Legacy `structures` / `triggers`, unsupported structural options and schema-level `x-guidance` overrides are rejected. Automatic tool dispatch is outside this path.
+
+Only the primary model EOS can finish a constrained generation, and only when the parser accepts the prefix. Every mask excludes secondary model stops, including those referenced by raw token ID in Lark. If no continuation remains, that request fails. Stop strings, custom stop IDs and ignored EOS are rejected. A length limit can still truncate a valid prefix and reports a length finish.
 
 Use the sampler’s `grammar`, `guided_sampling` and `speculation` tests for parser isolation, row packing, GPU filtering and rollback. For a release check, set `PEGAINFER_TEST_MODEL_PATH` to real Qwen3 weights and run the `guided_decoding` and `hf_golden_gate` integration tests. Run `guided_http.py` for streaming and recovery, then compare plain and DFlash servers with `guided_spec_http.py`. Check grammar conformance separately from exact text equality.

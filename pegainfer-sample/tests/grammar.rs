@@ -45,6 +45,26 @@ fn json_schema_and_split_unicode_are_enforced() -> Result<()> {
 }
 
 #[test]
+fn schema_extensions_cannot_change_json_syntax_or_relax_validation() -> Result<()> {
+    let mut engine = engine();
+    let schema = serde_json::json!({"type":"object","x-guidance":{"key_separator":" = "}});
+    for grammar in [
+        Grammar::JsonSchema(schema.clone()),
+        Grammar::JsonSchema(schema.to_string().into()),
+        Grammar::StructuralTag(
+            serde_json::json!({"format":{"type":"json_schema","json_schema":schema}}).to_string(),
+        ),
+    ] {
+        assert!(engine.session(&grammar).is_err());
+    }
+    // A property named x-guidance is ordinary user data.
+    engine.session(&Grammar::JsonSchema(serde_json::json!({
+        "type":"object", "properties":{"x-guidance":{"type":"string"}}
+    })))?;
+    Ok(())
+}
+
+#[test]
 fn cache_is_bounded_and_request_state_is_independent() -> Result<()> {
     let mut engine = engine();
     let grammar = Grammar::Regex("[ab]{2}".into());

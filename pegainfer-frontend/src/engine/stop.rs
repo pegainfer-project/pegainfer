@@ -53,8 +53,13 @@ impl StopPolicy {
         is_model_eos: impl Fn(u32) -> bool,
     ) -> anyhow::Result<()> {
         anyhow::ensure!(
-            self.classify(eos, &is_model_eos).is_some(),
-            "grammar EOS is disabled by the request stop policy"
+            match self.eos {
+                EosPolicy::Ignore => false,
+                EosPolicy::ModelDefault => is_model_eos(eos),
+                EosPolicy::Token(id) =>
+                    is_model_eos(id) && self.classify(eos, &is_model_eos).is_some(),
+            },
+            "disabled or non-model primary EOS with structured outputs"
         );
         anyhow::ensure!(
             self.token_ids.iter().all(|&id| is_model_eos(id)),
@@ -99,6 +104,20 @@ pub enum StopCause {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grammar_requires_an_enabled_model_eos_and_no_custom_stops() {
+        let valid = |policy: StopPolicy| {
+            policy
+                .validate_grammar_eos(7, |id| matches!(id, 7 | 8))
+                .is_ok()
+        };
+        assert!(valid(StopPolicy::default()));
+        assert!(valid(StopPolicy::new(EosPolicy::Token(7), vec![8])));
+        assert!(!valid(StopPolicy::new(EosPolicy::Token(32), vec![7])));
+        assert!(!valid(StopPolicy::new(EosPolicy::Ignore, vec![7])));
+        assert!(!valid(StopPolicy::new(EosPolicy::ModelDefault, vec![32])));
+    }
 
     #[test]
     fn model_default_classifies_model_eos() {

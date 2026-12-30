@@ -25,6 +25,8 @@ use pegainfer_frontend::engine::StepReceiver;
 use pegainfer_frontend::engine::Terminal;
 use pegainfer_frontend::engine::UnloadLoraAdapterRequest;
 
+use super::Qwen3Scheduler;
+use super::grammar::GrammarWorker;
 use super::start_with_executor;
 use crate::scheduler::DEFAULT_MAX_PREFILL_TOKENS;
 use crate::scheduler::test_support::AsyncPrefillGate;
@@ -228,6 +230,63 @@ fn unknown_lora_request_is_rejected_without_blocking_base_request() {
         "base request should still run after unknown adapter rejection"
     );
     assert!(matches!(terminal, Terminal::Finished { .. }));
+}
+
+#[test]
+fn stalled_grammar_worker_allows_normal_requests_and_cancellation() {
+    // Keep the receiver here so no compilation can finish. Fill the channel
+    // plus one request that must wait on the scheduler side.
+    let (worker, jobs) = GrammarWorker::channel(7);
+    let count = jobs.max_capacity() + 1;
+    let executor = FakeExecutor::new(4, Arc::new(Mutex::new(Vec::new()))).with_stop_token(7);
+    let mut scheduler = Qwen3Scheduler::new(executor, 42, DEFAULT_MAX_PREFILL_TOKENS, 4, None);
+    scheduler.grammar_worker = Some(worker);
+    let mut live = pegainfer_frontend::engine::spawn_scheduler("test-grammar", scheduler);
+    let mut steps = StepCollector::new(live.handle.take_steps().unwrap());
+    let queued: Vec<_> = (0..count)
+        .map(|_| {
+            live.handle.submit_with_grammar(
+                request(16, 1),
+                pegainfer_frontend::sampler::GrammarConstraint::JsonObject,
+            )
+        })
+        .collect();
+    let normal = live.handle.submit(request(16, 1));
+    assert!(wait_until(Duration::from_secs(2), || {
+        let metrics = live.handle.metrics();
+        metrics.num_waiting_reqs == count as u64
+            && metrics
+                .prefix_cache
+                .is_some_and(|cache| cache.queries == 16)
+    }));
+    assert!(matches!(
+        steps.collect_terminal(normal.id()).1,
+        Terminal::Finished { .. }
+    ));
+    queued[0].abort();
+    queued[count - 1].abort();
+    assert!(wait_until(Duration::from_secs(2), || live
+        .handle
+        .metrics()
+        .num_waiting_reqs
+        == (count - 2) as u64));
+
+    // A stopped worker must answer every non-cancelled request, even on
+    // shutdown. It is an engine failure, not a client grammar error.
+    drop(jobs);
+    drop(live.handle);
+    for ctl in &queued[1..count - 1] {
+        assert!(matches!(
+            steps.collect_terminal(ctl.id()).1,
+            Terminal::Failed { .. }
+        ));
+    }
+    assert!(
+        steps
+            .drain_terminals_for(&[queued[0].id(), queued[count - 1].id()])
+            .is_empty()
+    );
+    live.join.join().unwrap();
 }
 
 #[test]

@@ -9,7 +9,7 @@ args = parser.parse_args()
 def call(extra=None, chat=False, stream=False):
     data = dict(model='guided-test', max_tokens=128, temperature=0)
     if chat:
-        data['messages'] = [{'role':'user','content':'Return the requested structured output. /no_think'}]
+        data['messages'] = [{'role':'user','content':'Return the requested structured output.'}]
     else:
         data['prompt'] = 'Return the requested structured output. '
     data.update(extra or {})
@@ -36,6 +36,21 @@ schema = {'type':'object','properties':{'ok':{'const':True}},'required':['ok'],'
 schema_req = {'response_format':{'type':'json_schema','json_schema':{'name':'result','strict':True,'schema':schema}}}
 
 if not args.bench:
+    def expect_invalid(fields, chat=False):
+        try:
+            call(fields, chat=chat)
+        except urllib.error.HTTPError as error:
+            assert error.code == 400, (fields, error.code)
+        else:
+            raise AssertionError(fields)
+
+    for key in ('guided_choice', 'guided_json', 'guided_regex', 'guided_grammar', 'grammar'):
+        expect_invalid({key: 'ignored'})
+    expect_invalid(dict(schema_req, chat_template_kwargs={'enable_thinking': True}), chat=True)
+    expect_invalid({'structured_outputs': {'json': dict(schema, **{'x-guidance': {'lenient': True}})}})
+    tag = {'type': 'structural_tag', 'format': {'type': 'const_string', 'value': 'yes'}}
+    assert call({'response_format': tag})['choices'][0]['text'] == 'yes'
+    assert call({'structured_outputs': {'structural_tag': json.dumps(tag)}}, chat=True)['choices'][0]['message']['content'] == 'yes'
     result = call(schema_req, chat=True)
     assert json.loads(result['choices'][0]['message']['content']) == {'ok':True}, result
     streamed_chat = call(schema_req, chat=True, stream=True)

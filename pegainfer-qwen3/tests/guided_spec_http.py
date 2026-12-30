@@ -29,8 +29,7 @@ def post(path, body):
 
 def chat(prompt, **extra):
     body = dict(model='guided-test', max_tokens=160, temperature=0,
-                messages=[{'role': 'user', 'content': prompt + ' /no_think'}],
-                chat_template_kwargs={'enable_thinking': False})
+                messages=[{'role': 'user', 'content': prompt}])
     body.update(extra)
     choice = post('/v1/chat/completions', body)['choices'][0]
     return choice['message']['content'], choice['finish_reason']
@@ -77,8 +76,10 @@ CASES = [
     ('sentiment_json', chat, 'Classify the sentiment of: "I love this product, it works great."', schema_req(sentiment),
      json_valid(['sentiment', 'confidence'])),
     ('five_items', chat, 'List five fruits.', schema_req(items), json_valid(kind=list)),
-    ('json_object', chat, 'Return a JSON object describing a cat.', {'response_format': {'type': 'json_object'}},
-     json_valid()),
+    # This open-ended object can exceed 160 tokens. Require a complete object
+    # here and exercise length truncation separately in guided_http.py.
+    ('json_object', chat, 'Return a JSON object describing a cat.',
+     {'response_format': {'type': 'json_object'}, 'max_tokens': 512}, json_valid()),
     ('phone_regex', complete, 'Give a phone number. ', {'structured_outputs': {'regex': r'\d{3}-\d{4}-\d{4}'}},
      full(r'\d{3}-\d{4}-\d{4}')),
     ('adversarial_digits', complete, 'Write a long poem about the sea. ', {'structured_outputs': {'regex': '[0-9]{40}'}},
@@ -94,7 +95,8 @@ CONTROLS = [
     ('control_story', complete, 'Once upon a time, in a quiet village by the sea,', {}, lambda t: True),
     ('control_list', complete, 'Three primary colors are', {}, lambda t: True),
     ('control_code', complete, 'def fibonacci(n):\n', {}, lambda t: True),
-    ('control_fact', chat, 'Explain what a prime number is in two sentences.', {}, lambda t: True),
+    ('control_fact', chat, 'Explain what a prime number is in two sentences.',
+     {'chat_template_kwargs': {'enable_thinking': False}}, lambda t: True),
 ]
 
 results = {}

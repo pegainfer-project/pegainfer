@@ -861,7 +861,7 @@ pub struct UnifiedResult {
 }
 
 pub(crate) trait ModelExecutor: Send {
-    fn grammar_tokenizer_info(&self) -> Option<(usize, u32)> {
+    fn grammar_tokenizer_info(&self) -> Option<(usize, &[u32])> {
         None
     }
 
@@ -2560,10 +2560,10 @@ fn ensure_lora_capacity(
 }
 
 impl ModelExecutor for Qwen3Executor {
-    fn grammar_tokenizer_info(&self) -> Option<(usize, u32)> {
+    fn grammar_tokenizer_info(&self) -> Option<(usize, &[u32])> {
         Some((
             self.metadata.config.decodable_vocab,
-            *self.metadata.stop_token_ids.first()?,
+            &self.metadata.stop_token_ids,
         ))
     }
 

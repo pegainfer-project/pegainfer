@@ -556,13 +556,10 @@ where
         let grammar_supported = Arc::clone(&grammar_supported);
         move |router: Router| {
             let router = reasoning_effort::normalize_chat_requests(
-                history::mark_history(
-                    request_contract::structured_output_routes(
-                        extend_router(router),
-                        grammar_supported,
-                    ),
-                    boundary,
-                    prefill_thinking,
+                // Set the structured-answer mode before measuring the chat prompt.
+                request_contract::structured_output_routes(
+                    history::mark_history(extend_router(router), boundary, prefill_thinking),
+                    grammar_supported,
                 ),
                 effort_aliases,
             );

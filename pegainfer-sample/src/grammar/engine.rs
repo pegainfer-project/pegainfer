@@ -18,22 +18,28 @@ use llguidance::toktrie::SimpleVob;
 use llguidance::toktrie::TokEnv;
 use llguidance::toktrie::TokRxInfo;
 use llguidance::toktrie::TokTrie;
+use pegainfer_frontend::sampler::structural::structural_lark;
+use pegainfer_frontend::sampler::structural::validate_schema;
 use serde_json::Value;
 
 use super::Grammar;
 
 fn compile(grammar: &Grammar) -> Result<TopLevelGrammar> {
     Ok(match grammar {
-        Grammar::JsonSchema(Value::String(s)) => {
-            TopLevelGrammar::from_json_schema(serde_json::from_str(s)?)
+        Grammar::JsonSchema(schema) => {
+            let schema = match schema {
+                Value::String(s) => serde_json::from_str(s)?,
+                other => other.clone(),
+            };
+            validate_schema(&schema)?;
+            TopLevelGrammar::from_json_schema(schema)
         }
-        Grammar::JsonSchema(schema) => TopLevelGrammar::from_json_schema(schema.clone()),
         Grammar::JsonObject => {
             TopLevelGrammar::from_json_schema(serde_json::json!({"type": "object"}))
         }
         Grammar::Regex(rx) => TopLevelGrammar::from_regex(rx),
         Grammar::StructuralTag(tag) => {
-            return compile(&super::structural::structural_grammar(tag)?);
+            TopLevelGrammar::from_lark(structural_lark(&serde_json::from_str(tag)?)?)
         }
         Grammar::Lark(lark) => {
             ensure!(!lark.trim().is_empty(), "empty Lark grammar");
@@ -57,6 +63,7 @@ pub struct GrammarEngine {
     cache_capacity: usize,
     vocab: usize,
     eos: u32,
+    pub(super) secondary_eos: Arc<[u32]>,
 }
 
 impl GrammarEngine {
@@ -71,6 +78,7 @@ impl GrammarEngine {
             cache_capacity,
             vocab,
             eos,
+            secondary_eos: Arc::default(),
         })
     }
 
@@ -134,6 +142,7 @@ impl GrammarEngine {
             mask: None,
             vocab: self.vocab,
             eos: self.eos,
+            secondary_eos: self.secondary_eos.clone(),
             finished: false,
             failure: None,
             speculation: None,
@@ -147,6 +156,7 @@ pub struct GrammarSession {
     mask: Option<SimpleVob>,
     vocab: usize,
     eos: u32,
+    secondary_eos: Arc<[u32]>,
     finished: bool,
     pub(super) failure: Option<String>,
     speculation: Option<Speculation>,
@@ -164,6 +174,30 @@ struct Speculation {
 }
 
 impl GrammarSession {
+    // Lark can reference model stops explicitly, even in the middle of a rule.
+    // The scheduler terminates on them, so enforce end-of-grammar here for
+    // both ordinary rows and every speculative prefix.
+    fn compute_mask(&mut self) -> Result<SimpleVob> {
+        let mut mask = self.matcher.compute_mask_or_eos()?;
+        ensure!(
+            mask.len() == self.vocab,
+            "grammar returned a malformed token mask"
+        );
+        for &id in self.secondary_eos.iter() {
+            if (id as usize) < self.vocab && id != self.eos {
+                mask.set(id as usize, false);
+            }
+        }
+        if mask.is_allowed(self.eos) && !self.matcher.is_accepting()? {
+            mask.set(self.eos as usize, false);
+        }
+        ensure!(
+            mask.num_set() > 0,
+            "grammar allows no valid continuation before EOS"
+        );
+        Ok(mask)
+    }
+
     /// Repeated calls before commit reuse the same mask. Bit i allows token i.
     pub fn mask(&mut self) -> Result<&SimpleVob> {
         ensure!(
@@ -171,11 +205,7 @@ impl GrammarSession {
             "grammar session has an open speculation; settle it first"
         );
         if self.mask.is_none() {
-            let mask = self.matcher.compute_mask_or_eos()?;
-            ensure!(
-                mask.len() == self.vocab && mask.num_set() > 0,
-                "grammar returned an empty or malformed token mask"
-            );
+            let mask = self.compute_mask()?;
             self.mask = Some(mask);
         }
         Ok(self.mask.as_ref().expect("mask computed"))
@@ -258,11 +288,7 @@ impl GrammarSession {
             }
             self.matcher.consume_token(draft)?;
             consumed.push(draft);
-            let mask = self.matcher.compute_mask_or_eos()?;
-            ensure!(
-                mask.len() == self.vocab && mask.num_set() > 0,
-                "grammar returned an empty or malformed token mask"
-            );
+            let mask = self.compute_mask()?;
             masks.push(mask);
         }
         Ok(())

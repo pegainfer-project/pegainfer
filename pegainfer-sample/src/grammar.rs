@@ -1,6 +1,5 @@
 //! Grammar masks are computed on CPU and applied before the shared sampler.
 mod engine;
-mod structural;
 
 pub use engine::BatchMasker;
 pub use engine::GrammarEngine;
@@ -346,6 +345,14 @@ impl GrammarCompiler {
         Ok(Self { engine })
     }
 
+    /// Only the primary EOS belongs to the parser. Secondary model stops
+    /// cannot appear as ordinary tokens inside a raw grammar.
+    #[must_use]
+    pub fn with_secondary_eos(mut self, ids: &[u32]) -> Self {
+        self.engine.secondary_eos = ids.into();
+        self
+    }
+
     pub fn eos_token(&self) -> u32 {
         self.engine.eos_token()
     }
@@ -356,5 +363,64 @@ impl GrammarCompiler {
         // limits. Reject before KV admission and reuse this mask on prefill.
         session.mask()?;
         Ok(std::sync::Arc::new(std::sync::Mutex::new(session)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speculative_masks_keep_valid_alternatives_to_explicit_model_stops() -> Result<()> {
+        let mut engine = GrammarEngine::from_token_bytes(
+            &[b"a".to_vec(), b"b".to_vec(), Vec::new(), Vec::new()],
+            2,
+            0,
+        )?;
+        engine.secondary_eos = [3].into();
+        let mut session = engine.session(&Grammar::Lark(
+            r#"start: "a" ("b" | <[2]> "b" | <[3]> "b")"#.into(),
+        ))?;
+        let masks = session.speculate(&[0, 3])?;
+        assert_eq!(masks.len(), 2);
+        assert!(masks[1].is_allowed(1));
+        assert!(!masks[1].is_allowed(2));
+        assert!(!masks[1].is_allowed(3));
+        session.settle(&[0, 1])?;
+        session.commit(2)?;
+        assert!(session.is_finished());
+        Ok(())
+    }
+
+    #[test]
+    fn reasoning_envelope_preserves_answer_schema_and_rejects_unknown_nodes() {
+        let tag = serde_json::json!({"format":{"type":"sequence","elements":[
+            {"type":"tag","begin":"","content":{"type":"any_text"},"end":"</think>"},
+            {"type":"json_schema","json_schema":{"const":{"ok":true}}}
+        ]}});
+        let grammar = Grammar::StructuralTag(tag.to_string());
+        let mut engine = GrammarEngine::from_token_bytes(
+            &[
+                b"x".to_vec(),
+                b"</think>".to_vec(),
+                b"{\"ok\":true}".to_vec(),
+                Vec::new(),
+            ],
+            3,
+            1,
+        )
+        .unwrap();
+        let mut session = engine.session(&grammar).unwrap();
+        for token in [0, 1, 2, 3] {
+            session.commit(token).unwrap();
+        }
+        assert!(session.is_finished());
+        assert!(
+            engine
+                .session(&Grammar::StructuralTag(
+                    r#"{"format":{"type":"unknown"}}"#.into()
+                ))
+                .is_err()
+        );
     }
 }

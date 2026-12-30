@@ -2,21 +2,29 @@ use anyhow::Result;
 use anyhow::bail;
 use anyhow::ensure;
 
-use super::Grammar;
+/// llguidance accepts compiler options inside a schema. They can replace JSON
+/// punctuation or silently ignore validation rules.
+pub fn validate_schema(schema: &serde_json::Value) -> Result<()> {
+    ensure!(
+        schema.get("x-guidance").is_none(),
+        "x-guidance schema overrides are not supported"
+    );
+    Ok(())
+}
 
 /// Lower the format nodes composed by Qwen3's reasoning parser. Unsupported
 /// structural-tag nodes fail explicitly instead of weakening the constraint.
-pub(super) fn structural_grammar(tag: &str) -> Result<Grammar> {
-    let value: serde_json::Value = serde_json::from_str(tag)?;
+pub fn structural_lark(value: &serde_json::Value) -> Result<String> {
+    ensure!(
+        value.get("structures").is_none() && value.get("triggers").is_none(),
+        "legacy structural tags are not supported"
+    );
     let format = value
         .get("format")
         .ok_or_else(|| anyhow::anyhow!("legacy structural tags are not supported"))?;
     let mut rules = Vec::new();
     let entry = lower_format(format, &mut rules, 0)?;
-    Ok(Grammar::Lark(format!(
-        "start: {entry}\n{}",
-        rules.join("\n")
-    )))
+    Ok(format!("start: {entry}\n{}", rules.join("\n")))
 }
 
 fn lower_format(
@@ -56,12 +64,11 @@ fn lower_format(
                         .is_none_or(serde_json::Value::is_null),
                 "structural JSON option overrides are unsupported"
             );
-            format!(
-                "%json {}",
-                value
-                    .get("json_schema")
-                    .ok_or_else(|| anyhow::anyhow!("structural JSON schema missing"))?
-            )
+            let schema = value
+                .get("json_schema")
+                .ok_or_else(|| anyhow::anyhow!("structural JSON schema missing"))?;
+            validate_schema(schema)?;
+            format!("%json {schema}")
         }
         "regex" => format!("%regex {}", serde_json::json!({"regex":string("pattern")?})),
         "sequence" | "or" => {
@@ -127,41 +134,4 @@ fn lower_format(
     };
     rules[index] = format!("{name}: {body}");
     Ok(name)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::grammar::GrammarEngine;
-    #[test]
-    fn reasoning_envelope_preserves_answer_schema_and_rejects_unknown_nodes() {
-        let tag = serde_json::json!({"format":{"type":"sequence","elements":[
-            {"type":"tag","begin":"","content":{"type":"any_text"},"end":"</think>"},
-            {"type":"json_schema","json_schema":{"const":{"ok":true}}}
-        ]}});
-        let grammar = Grammar::StructuralTag(tag.to_string());
-        let mut engine = GrammarEngine::from_token_bytes(
-            &[
-                b"x".to_vec(),
-                b"</think>".to_vec(),
-                b"{\"ok\":true}".to_vec(),
-                Vec::new(),
-            ],
-            3,
-            1,
-        )
-        .unwrap();
-        let mut session = engine.session(&grammar).unwrap();
-        for token in [0, 1, 2, 3] {
-            session.commit(token).unwrap();
-        }
-        assert!(session.is_finished());
-        assert!(
-            engine
-                .session(&Grammar::StructuralTag(
-                    r#"{"format":{"type":"unknown"}}"#.into()
-                ))
-                .is_err()
-        );
-    }
 }

@@ -1,3 +1,5 @@
+pub mod structural;
+
 #[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SamplingParams {
     pub temperature: f32,
