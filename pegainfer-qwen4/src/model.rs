@@ -3,6 +3,8 @@
 //! reads the stream out and the untied head. Any subset of the layers can be
 //! loaded, in checkpoint order, and [`split`] spreads them over several cards.
 
+use std::collections::BTreeMap;
+
 use anyhow::Context as _;
 use anyhow::Result;
 use anyhow::ensure;
@@ -26,9 +28,12 @@ use crate::weights::Geometry;
 use crate::weights::load_bookends;
 use crate::weights::load_layer;
 
+mod decode_graph;
 #[cfg(test)]
 mod golden_gate;
 pub mod split;
+
+use decode_graph::DecodeGraph;
 
 pub struct Model {
     pub g: Geometry,
@@ -42,6 +47,8 @@ pub struct Model {
 /// The state of several sequences, one per slot, across the loaded layers.
 pub struct ModelState {
     pub layers: Vec<LayerState>,
+    /// The captured decode step of each batch size seen, on these layers' state.
+    graphs: BTreeMap<usize, DecodeGraph>,
 }
 
 impl ModelState {
@@ -113,7 +120,10 @@ impl Model {
             .iter()
             .map(|(_, layer)| LayerState::new(ctx, &self.g, layer, slots, capacity))
             .collect::<Result<Vec<_>>>()?;
-        Ok(ModelState { layers })
+        Ok(ModelState {
+            layers,
+            graphs: BTreeMap::new(),
+        })
     }
 
     fn bookends(&self) -> Result<&Bookends> {
@@ -241,8 +251,16 @@ impl Model {
         })
     }
 
+    /// Whether a decode step of `batch` slots runs as CUDA Graphs.
+    fn captures(&self, batch: usize) -> bool {
+        self.layers
+            .iter()
+            .all(|(_, layer)| layer.moe.routed.stays_on_device(batch))
+    }
+
     /// The stream the loaded layers leave after `pass`, each layer's stages
-    /// dropped once the next layer has its input.
+    /// dropped once the next layer has its input. Decode replays its captured
+    /// graphs where it can.
     fn advance(
         &self,
         ctx: &DeviceContext,
@@ -252,6 +270,19 @@ impl Model {
         pass: Pass,
     ) -> Result<HiddenStates> {
         self.check_state(state)?;
+        if let Pass::Decode(slots) = pass
+            && self.captures(slots.len())
+        {
+            // Out of the map while it runs: a failed step leaves no half
+            // captured graph behind.
+            let mut graph = match state.graphs.remove(&slots.len()) {
+                Some(graph) => graph,
+                None => DecodeGraph::new(ctx, self, &state.layers, slots.len())?,
+            };
+            let out = graph.run(ctx, self, &mut state.layers, slots, ids, &stream_in)?;
+            state.graphs.insert(slots.len(), graph);
+            return Ok(out);
+        }
         let mut stream = stream_in;
         for ((_, layer), layer_state) in self.layers.iter().zip(&mut state.layers) {
             stream = self

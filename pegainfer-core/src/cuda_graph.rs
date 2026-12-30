@@ -98,7 +98,9 @@ impl CudaGraphState {
 
     /// Run kernel closure directly, or capture into a graph and replay.
     ///
-    /// `kernels` must be a pure GPU kernel sequence — no CPU-GPU sync, no allocation.
+    /// `kernels` must be a pure GPU kernel sequence — no CPU-GPU sync. Buffers it
+    /// allocates on the stream become graph memory at fixed addresses; one it
+    /// leaves allocated lives until it is freed or the graph launches again.
     pub fn run_or_capture<F>(&mut self, ctx: &DeviceContext, kernels: F) -> Result<()>
     where
         F: FnOnce() -> Result<()>,

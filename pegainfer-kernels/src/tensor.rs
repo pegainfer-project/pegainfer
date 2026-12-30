@@ -16,6 +16,19 @@ use serde::Serialize;
 
 use crate::ffi;
 
+/// Element types [`DeviceContext::alloc_uninit`] may hand out unwritten.
+///
+/// # Safety
+/// Every bit pattern must be a valid value of the type.
+pub unsafe trait AnyBits: DeviceRepr {}
+
+// SAFETY: integers and floats have no invalid bit patterns.
+unsafe impl AnyBits for u8 {}
+unsafe impl AnyBits for i32 {}
+unsafe impl AnyBits for u64 {}
+unsafe impl AnyBits for f32 {}
+unsafe impl AnyBits for bf16 {}
+
 // ─── Thread-local stream override for Green Context SM partitioning ────────
 
 thread_local! {
@@ -442,8 +455,8 @@ impl DeviceContext {
     /// Device memory for `len` integers or floats without the memset
     /// `alloc_zeros` adds, for a buffer the next kernel writes in full. Until
     /// then it holds whatever its last owner left.
-    pub fn alloc_uninit<T: DeviceRepr>(&self, len: usize) -> Result<CudaSlice<T>> {
-        // SAFETY: every bit pattern is a valid integer or float.
+    pub fn alloc_uninit<T: AnyBits>(&self, len: usize) -> Result<CudaSlice<T>> {
+        // SAFETY: `AnyBits` makes whatever the memory holds a valid `T`.
         unsafe { self.stream.alloc(len) }.map_err(|e| anyhow!("Alloc failed: {}", e))
     }
 
