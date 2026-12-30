@@ -38,7 +38,7 @@ cargo run --release --features glm52 -- --model-path models/GLM5.2
 **Key env vars:**
 - `PEGAINFER_CUDA_SM` — GPU SM target override when `nvidia-smi` unavailable (e.g. `120` or `120,80`)
 - `PEGAINFER_TRITON_PYTHON` — Python with Triton for `qwen35` build-time AOT kernel generation (falls back to `.venv/bin/python`, then `python3`, then `python`)
-- `PEGAINFER_TILELANG_PYTHON` — Python with TileLang for the `glm52` sparse-MLA build-time AOT (sm_90a targets only)
+- `PEGAINFER_TILELANG_PYTHON` — Python with TileLang for `gemma4` and `k3` build-time AOT kernel generation. A variable per kernel family, `PEGAINFER_<LABEL>_TILELANG_PYTHON` (`GEMMA4`, `GEMMA4_W4A16` or `K3`), is read first; without either, the build tries `.venv/bin/python`, then `python3`, then `python`
 - `PEGAINFER_NCCL_ROOT` — NCCL root (>= 2.30.4) for DeepEP shim (`moe` feature)
 - `PEGAINFER_FLASHINFER_INCLUDE` — FlashInfer include dir override
 - `PEGAINFER_TEST_MODEL_PATH` — override test model path (default: `models/Qwen3-4B`)
@@ -115,7 +115,7 @@ HTTP Request → vLLM frontend → EngineHandle → per-model scheduler/executor
 
 **Build system**: the virtual workspace root has no package build script. `pegainfer-kernels/build.rs` owns CUDA/Triton compilation:
 1. Compiles `pegainfer-kernels/csrc/*.cu` with nvcc (auto-detects GPU SM targets)
-2. Feature-gated codegen: `qwen35` runs Triton AOT via `pegainfer-kernels/tools/triton/gen_triton_aot.py`; `kimi-k2` adds MLA/MoE/Marlin CUDA; `glm52` adds MLA/MoE/FP8 CUDA plus TileLang sparse-MLA codegen on sm_90a
+2. Feature-gated codegen: `qwen35` runs Triton AOT via `pegainfer-kernels/tools/triton/gen_triton_aot.py`; `kimi-k2` adds MLA/MoE/Marlin CUDA; `glm52` adds MLA/MoE/FP8 CUDA; `gemma4` and `k3` add TileLang AOT kernels
 
 **Scripts**: `scripts/` holds what a person runs by hand, with one directory per kind once there are several (`bench/`, `accuracy/`, `profiling/`, `eval/`). Code that only a build or CI job runs lives next to its caller: build-time generators under `pegainfer-kernels/tools/` and `pegainfer-{gemma4,k3}/kernels/`, workflow steps under `.github/scripts/`.
 
