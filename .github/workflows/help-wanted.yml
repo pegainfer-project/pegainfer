@@ -1,0 +1,35 @@
+name: Help wanted
+
+on:
+  schedule:
+    - cron: "7 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+jobs:
+  label:
+    name: Label issues open for two weeks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Add the help wanted label
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          cutoff=$(date -u -d '14 days ago' +%F)
+          # actions/stale counts a label change as activity, so touching a stale
+          # issue would restart its close countdown.
+          issues=$(gh issue list -R "$REPO" --state open --limit 1000 \
+            --search "created:<=$cutoff -label:\"help wanted\" -label:stale" \
+            --json number --jq '.[].number')
+          for issue in $issues; do
+            # Once someone has taken the label off, it stays off.
+            removed=$(gh api --paginate "repos/$REPO/issues/$issue/events" \
+              --jq '.[] | select(.event == "unlabeled" and .label.name == "help wanted") | .id')
+            if [ -z "$removed" ]; then
+              gh issue edit "$issue" -R "$REPO" --add-label "help wanted"
+            fi
+          done
