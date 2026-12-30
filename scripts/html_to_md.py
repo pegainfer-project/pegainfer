@@ -46,7 +46,7 @@ _TRAILING_HASH_RE = re.compile(r"^(#{1,6}\s+.+?)#+\s*$", re.MULTILINE)
 _BLANK_LINES_RE = re.compile(r"\n{3,}")
 
 
-def fetch_url(url: str, timeout: float = 60.0) -> str:
+def fetch_url(url: str, timeout: float = 60.0) -> tuple[str, str]:
     req = Request(
         url,
         headers={
@@ -56,7 +56,7 @@ def fetch_url(url: str, timeout: float = 60.0) -> str:
     )
     with urlopen(req, timeout=timeout) as resp:
         charset = resp.headers.get_content_charset() or "utf-8"
-        return resp.read().decode(charset, errors="replace")
+        return resp.read().decode(charset, errors="replace"), resp.geturl()
 
 
 def load_html(*, input_path: Path | None, url: str | None) -> tuple[str, str | None]:
@@ -65,7 +65,7 @@ def load_html(*, input_path: Path | None, url: str | None) -> tuple[str, str | N
     if input_path:
         return input_path.read_text(encoding="utf-8", errors="replace"), None
     if url:
-        return fetch_url(url), url
+        return fetch_url(url)
     raise SystemExit("error: one of --input or --url is required")
 
 

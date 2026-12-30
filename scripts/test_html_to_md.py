@@ -1,6 +1,7 @@
 import unittest
+from unittest.mock import patch
 
-from html_to_md import convert
+from html_to_md import convert, load_html
 
 
 class RelativeLinksTest(unittest.TestCase):
@@ -12,6 +13,18 @@ class RelativeLinksTest(unittest.TestCase):
             selector="article", strip_selectors=(), code_language="",
             include_frontmatter=False, source=source,
         )
+
+    @patch("html_to_md.urlopen")
+    def test_redirect_to_directory(self, urlopen):
+        response = urlopen.return_value.__enter__.return_value
+        response.headers.get_content_charset.return_value = None
+        response.geturl.return_value = "https://docs.test/guide/"
+        response.read.return_value = b'<article><a href="next">Next</a><img src="image.png"></article>'
+        html, source = load_html(input_path=None, url="https://docs.test/guide")
+        md = convert(html, selector="article", strip_selectors=(), code_language="",
+                     include_frontmatter=False, source=source)
+        self.assertIn("(https://docs.test/guide/next)", md)
+        self.assertIn("(https://docs.test/guide/image.png)", md)
 
     def test_page_url(self):
         md = self.render("https://docs.test/guide/page.html")
