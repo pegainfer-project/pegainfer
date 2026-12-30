@@ -679,24 +679,49 @@ where
     result
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaxModelLenMiss {
+    Unreadable,
+    InvalidJson,
+    MissingField,
+}
+
+fn read_max_model_len(model_path: &Path) -> Result<u32, MaxModelLenMiss> {
+    let content = std::fs::read_to_string(model_path.join("config.json"))
+        .map_err(|_| MaxModelLenMiss::Unreadable)?;
+    let config = serde_json::from_str::<ModelLenConfig>(&content)
+        .map_err(|_| MaxModelLenMiss::InvalidJson)?;
+    config.max_model_len().ok_or(MaxModelLenMiss::MissingField)
+}
+
 pub fn load_max_model_len(model_path: &Path) -> Option<u32> {
-    let content = std::fs::read_to_string(model_path.join("config.json")).ok()?;
-    serde_json::from_str::<ModelLenConfig>(&content)
-        .ok()?
-        .max_model_len()
+    read_max_model_len(model_path).ok()
 }
 
 fn resolve_max_model_len(model_path: &Path, max_model_len: Option<u32>) -> u32 {
-    max_model_len.unwrap_or_else(|| {
-        load_max_model_len(model_path).unwrap_or_else(|| {
+    max_model_len.unwrap_or_else(|| match read_max_model_len(model_path) {
+        Ok(len) => len,
+        Err(miss) => {
             const FALLBACK_MAX_MODEL_LEN: u32 = 4096;
-            warn!(
-                "max_position_embeddings not found in {}/config.json; capping max_model_len at {FALLBACK_MAX_MODEL_LEN}. \
-                 Requests are limited to this length — set max_position_embeddings in the model config if it supports more.",
-                model_path.display()
-            );
+            match miss {
+                MaxModelLenMiss::Unreadable => warn!(
+                    "config.json missing or unreadable at {}/config.json; capping max_model_len at {FALLBACK_MAX_MODEL_LEN}. \
+                     Requests are limited to this length — check the model path.",
+                    model_path.display()
+                ),
+                MaxModelLenMiss::InvalidJson => warn!(
+                    "{}/config.json is not valid JSON; capping max_model_len at {FALLBACK_MAX_MODEL_LEN}. \
+                     Requests are limited to this length.",
+                    model_path.display()
+                ),
+                MaxModelLenMiss::MissingField => warn!(
+                    "max_position_embeddings not found in {}/config.json; capping max_model_len at {FALLBACK_MAX_MODEL_LEN}. \
+                     Requests are limited to this length — set max_position_embeddings in the model config if it supports more.",
+                    model_path.display()
+                ),
+            }
             FALLBACK_MAX_MODEL_LEN
-        })
+        }
     })
 }
 
@@ -734,4 +759,89 @@ pub fn shutdown_token_from_signals() -> CancellationToken {
     let token = CancellationToken::new();
     cancel_token_on_signal(&token);
     token
+}
+
+#[cfg(test)]
+mod max_model_len_tests {
+    use super::*;
+
+    fn write_config(dir: &tempfile::TempDir, contents: &str) {
+        std::fs::write(dir.path().join("config.json"), contents).expect("write config.json");
+    }
+
+    #[test]
+    fn top_level_max_position_embeddings_is_loaded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_config(&dir, r#"{"max_position_embeddings":8192}"#);
+        assert_eq!(read_max_model_len(dir.path()), Ok(8192));
+        assert_eq!(load_max_model_len(dir.path()), Some(8192));
+        assert_eq!(resolve_max_model_len(dir.path(), None), 8192);
+    }
+
+    #[test]
+    fn nested_text_config_max_position_embeddings_is_loaded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_config(&dir, r#"{"text_config":{"max_position_embeddings":32768}}"#);
+        assert_eq!(read_max_model_len(dir.path()), Ok(32768));
+        assert_eq!(load_max_model_len(dir.path()), Some(32768));
+        assert_eq!(resolve_max_model_len(dir.path(), None), 32768);
+    }
+
+    #[test]
+    fn missing_config_json_is_unreadable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            read_max_model_len(dir.path()),
+            Err(MaxModelLenMiss::Unreadable)
+        );
+        assert_eq!(load_max_model_len(dir.path()), None);
+        assert_eq!(resolve_max_model_len(dir.path(), None), 4096);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chmod_000_config_json_is_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_path = dir.path().join("config.json");
+        std::fs::write(&config_path, r#"{"max_position_embeddings":8192}"#)
+            .expect("write config.json");
+        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        // Root can still read mode 000 files; only assert when the read actually fails.
+        if std::fs::read_to_string(&config_path).is_err() {
+            assert_eq!(
+                read_max_model_len(dir.path()),
+                Err(MaxModelLenMiss::Unreadable)
+            );
+            assert_eq!(load_max_model_len(dir.path()), None);
+            assert_eq!(resolve_max_model_len(dir.path(), None), 4096);
+        }
+        let _ = std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o644));
+    }
+
+    #[test]
+    fn invalid_json_config_is_invalid_json() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_config(&dir, "{not json");
+        assert_eq!(
+            read_max_model_len(dir.path()),
+            Err(MaxModelLenMiss::InvalidJson)
+        );
+        assert_eq!(load_max_model_len(dir.path()), None);
+        assert_eq!(resolve_max_model_len(dir.path(), None), 4096);
+    }
+
+    #[test]
+    fn missing_length_field_is_missing_field() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        write_config(&dir, r#"{"model_type":"qwen3"}"#);
+        assert_eq!(
+            read_max_model_len(dir.path()),
+            Err(MaxModelLenMiss::MissingField)
+        );
+        assert_eq!(load_max_model_len(dir.path()), None);
+        assert_eq!(resolve_max_model_len(dir.path(), None), 4096);
+    }
 }
