@@ -30,8 +30,10 @@ use axum::body::BodyDataStream;
 use axum::body::Bytes;
 use axum::extract::Request;
 use axum::extract::State;
+use axum::http::HeaderValue;
 use axum::http::Method;
 use axum::http::StatusCode;
+use axum::http::header::RETRY_AFTER;
 use axum::middleware::Next;
 use axum::response::IntoResponse;
 use axum::response::Response;
@@ -45,6 +47,9 @@ const MAX_ACTIVE_REQUESTS: usize = 256;
 const MAX_ACTIVE_ENGINE_REQUESTS: usize = 256;
 const MAX_WAITING_REQUESTS: usize = 256;
 const ADMISSION_TIMEOUT: Duration = Duration::from_secs(30);
+const RETRY_AFTER_FULL_SECS: u64 = 1;
+const RETRY_AFTER_DEADLINE_SECS: u64 = 5;
+const RETRY_AFTER_DRAINING_SECS: u64 = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Reject {
@@ -214,27 +219,7 @@ pub(crate) async fn admit(
     }
     let permit = match admission.acquire().await {
         Ok(permit) => permit,
-        Err(Reject::Full) => {
-            return rejection(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "admission queue is full; retry later",
-                "ServiceUnavailable",
-            );
-        }
-        Err(Reject::Deadline) => {
-            return rejection(
-                StatusCode::TOO_MANY_REQUESTS,
-                "admission queue wait exceeded 30s; retry later",
-                "TooManyRequests",
-            );
-        }
-        Err(Reject::Draining) => {
-            return rejection(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "server is draining; retry later",
-                "ServiceUnavailable",
-            );
-        }
+        Err(reject) => return reject_response(reject),
     };
 
     let response = next.run(request).await;
@@ -250,9 +235,39 @@ fn is_admitted(method: &Method, path: &str) -> bool {
     *method == Method::POST && (path.starts_with("/v1/") || path == "/generative_scoring")
 }
 
-fn rejection(status: StatusCode, message: &str, kind: &str) -> Response {
+fn reject_response(reject: Reject) -> Response {
+    match reject {
+        Reject::Full => rejection(
+            StatusCode::SERVICE_UNAVAILABLE,
+            RETRY_AFTER_FULL_SECS,
+            "admission queue is full; retry later",
+            "ServiceUnavailable",
+        ),
+        Reject::Deadline => {
+            let message = format!(
+                "admission queue wait exceeded {}s; retry later",
+                ADMISSION_TIMEOUT.as_secs()
+            );
+            rejection(
+                StatusCode::TOO_MANY_REQUESTS,
+                RETRY_AFTER_DEADLINE_SECS,
+                &message,
+                "TooManyRequests",
+            )
+        }
+        Reject::Draining => rejection(
+            StatusCode::SERVICE_UNAVAILABLE,
+            RETRY_AFTER_DRAINING_SECS,
+            "server is draining; retry later",
+            "ServiceUnavailable",
+        ),
+    }
+}
+
+fn rejection(status: StatusCode, retry_after_secs: u64, message: &str, kind: &str) -> Response {
     (
         status,
+        [(RETRY_AFTER, HeaderValue::from(retry_after_secs))],
         Json(json!({
             "error": {
                 "message": message,
@@ -279,12 +294,136 @@ impl Stream for PermitStream {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::Duration;
 
+    use axum::Router;
+    use axum::body::Body;
+    use axum::body::to_bytes;
+    use axum::http::Request;
+    use axum::http::StatusCode;
+    use axum::http::header::RETRY_AFTER;
+    use axum::middleware::from_fn_with_state;
+    use axum::response::Response;
+    use axum::routing::post;
+    use tower::ServiceExt;
+
+    use super::ADMISSION_TIMEOUT;
     use super::Admission;
     use super::MAX_ACTIVE_ENGINE_REQUESTS;
     use super::MAX_ACTIVE_REQUESTS;
+    use super::MAX_WAITING_REQUESTS;
+    use super::RETRY_AFTER_DEADLINE_SECS;
+    use super::RETRY_AFTER_DRAINING_SECS;
+    use super::RETRY_AFTER_FULL_SECS;
     use super::Reject;
+
+    fn test_app(admission: Arc<Admission>) -> Router {
+        Router::new()
+            .route("/v1/completions", post(|| async { StatusCode::OK }))
+            .layer(from_fn_with_state(admission, super::admit))
+    }
+
+    async fn read_rejection(response: Response) -> (StatusCode, Option<String>, serde_json::Value) {
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get(RETRY_AFTER)
+            .map(|value| value.to_str().expect("valid Retry-After header").to_owned());
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read rejection body");
+        let json = serde_json::from_slice(&body).expect("parse rejection JSON");
+        (status, retry_after, json)
+    }
+
+    #[tokio::test]
+    async fn full_rejection_sets_retry_after_and_message() {
+        let admission = Admission::new();
+        let mut held = Vec::with_capacity(MAX_ACTIVE_REQUESTS);
+        for _ in 0..MAX_ACTIVE_REQUESTS {
+            held.push(admission.acquire().await.expect("fast path acquire"));
+        }
+
+        let mut waiters = Vec::with_capacity(MAX_WAITING_REQUESTS);
+        for _ in 0..MAX_WAITING_REQUESTS {
+            let admission = admission.clone();
+            waiters.push(tokio::spawn(async move { admission.acquire().await }));
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while admission.waiting() < MAX_WAITING_REQUESTS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiting queue should fill");
+
+        let response = test_app(admission.clone())
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/completions")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("admit response");
+        let (status, retry_after, body) = read_rejection(response).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry_after, Some(RETRY_AFTER_FULL_SECS.to_string()));
+        assert_eq!(body["error"]["type"], "ServiceUnavailable");
+        assert_eq!(
+            body["error"]["message"],
+            "admission queue is full; retry later"
+        );
+        assert_eq!(admission.rejected_full(), 1);
+
+        admission.stop_accepting();
+        for waiter in waiters {
+            assert!(matches!(
+                waiter.await.expect("waiter task"),
+                Err(Reject::Draining)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn draining_rejection_sets_retry_after_and_message() {
+        let admission = Admission::new();
+        admission.stop_accepting();
+
+        let response = test_app(admission)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/v1/completions")
+                    .body(Body::empty())
+                    .expect("build request"),
+            )
+            .await
+            .expect("admit response");
+        let (status, retry_after, body) = read_rejection(response).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(retry_after, Some(RETRY_AFTER_DRAINING_SECS.to_string()));
+        assert_eq!(body["error"]["type"], "ServiceUnavailable");
+        assert_eq!(body["error"]["message"], "server is draining; retry later");
+    }
+
+    #[tokio::test]
+    async fn deadline_rejection_sets_retry_after_and_timeout_message() {
+        let response = super::reject_response(Reject::Deadline);
+        let (status, retry_after, body) = read_rejection(response).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(retry_after, Some(RETRY_AFTER_DEADLINE_SECS.to_string()));
+        assert_eq!(body["error"]["type"], "TooManyRequests");
+        assert_eq!(
+            body["error"]["message"],
+            format!(
+                "admission queue wait exceeded {}s; retry later",
+                ADMISSION_TIMEOUT.as_secs()
+            )
+        );
+    }
 
     #[tokio::test]
     async fn cancelled_waiter_releases_queue_slot() {
