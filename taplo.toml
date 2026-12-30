@@ -1,11 +1,9 @@
 # TOML formatter config. Run with `taplo format` (https://taplo.tamasfe.dev).
-# Scoped to Cargo manifests; vendored trees, the sibling dynamo workspaces, and
-# hand-authored data manifests (kernel_manifests) keep their own layout.
+# Scoped to Cargo manifests; vendored trees and hand-authored data manifests
+# (kernel_manifests) keep their own layout.
 exclude = [
   "target/**",
   "**/third_party/**",
-  "pegainfer-dynamo-backend/**",
-  "pegainfer-dynamo-frontend/**",
   "**/kernel_manifests/**",
 ]
 include = ["**/*.toml"]
