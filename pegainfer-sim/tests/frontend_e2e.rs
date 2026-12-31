@@ -414,6 +414,32 @@ async fn simulated_engine_serves_openai_completions_over_http() -> Result<()> {
     server.shutdown().await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn binary_debug_log_leaves_out_http_library_output() -> Result<()> {
+    let model_dir = model_dir_with_minimal_metadata()?;
+    let log_path = model_dir.path().join("stderr.log");
+    let port = reserve_loopback_port()?;
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_pegainfer-sim"))
+        .arg("--model-path")
+        .arg(model_dir.path())
+        .args(["--model-id", MODEL_NAME, "--port", &port.to_string()])
+        .env("RUST_LOG", "debug")
+        .stderr(fs::File::create(&log_path)?)
+        .kill_on_drop(true)
+        .spawn()?;
+
+    let client = test_client()?;
+    let base_url = format!("http://127.0.0.1:{port}");
+    wait_for_health(&client, &base_url).await?;
+    assert_non_streaming_completion_has_output(&client, &base_url, MODEL_NAME).await?;
+    server.kill().await?;
+
+    let log = fs::read_to_string(&log_path)?;
+    assert!(log.contains("DEBUG"), "no debug lines in:\n{log}");
+    assert!(!log.contains("tower_http"), "tower_http lines in:\n{log}");
+    Ok(())
+}
+
 #[test]
 fn profiled_worker_replay_is_deterministic_and_bounded() -> Result<()> {
     let (_fixture_dir, profile) = profile_fixture("online-step-gate.json")?;

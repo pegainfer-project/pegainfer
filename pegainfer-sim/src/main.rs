@@ -1,5 +1,4 @@
 use std::path::PathBuf;
-use std::sync::Once;
 
 use anyhow::Context;
 use anyhow::Result;
@@ -17,8 +16,6 @@ const DEFAULT_BASE_TTFT_MS: f64 = 5.0;
 const DEFAULT_PREFILL_TOKENS_PER_MS: f64 = 100.0;
 const DEFAULT_TPOT_MS: f64 = 12.0;
 const DEFAULT_FALLBACK_TOKEN_ID: u32 = 0;
-
-static LOGGING_INIT: Once = Once::new();
 
 #[derive(Parser, Debug)]
 #[command(
@@ -190,23 +187,9 @@ fn report_profile(runtime: &RuntimeConfig) {
     );
 }
 
-fn init_logging() {
-    LOGGING_INIT.call_once(|| {
-        let filter_spec = std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string());
-        let filter = logforth::filter::env_filter::EnvFilterBuilder::from_spec(filter_spec).build();
-        logforth::starter_log::builder()
-            .dispatch(|dispatch| {
-                dispatch
-                    .filter(filter)
-                    .append(logforth::append::Stderr::default())
-            })
-            .apply();
-    });
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
-    init_logging();
+    pegainfer_frontend::logging::init_default();
     let args = Args::parse();
     let runtime = build_runtime(&args)?;
     report_profile(&runtime);
