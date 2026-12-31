@@ -1185,4 +1185,52 @@ mod tests {
             assert!(error.contains("calibration.manifest.json"));
         }
     }
+
+    fn interpolate(axis: &[u32], durations: &[u64], value: u32) -> Option<u64> {
+        let bracket = bracket(axis, value)?;
+        Some(
+            interpolate_bracket(durations[bracket.lower], durations[bracket.upper], bracket)
+                .unwrap(),
+        )
+    }
+
+    #[test]
+    fn interpolation_below_first_point_has_no_bracket() {
+        assert_eq!(interpolate(&[10, 20, 40], &[100, 105, 90], 9), None);
+    }
+
+    #[test]
+    fn interpolation_above_last_point_has_no_bracket() {
+        assert_eq!(interpolate(&[10, 20, 40], &[100, 105, 90], 41), None);
+    }
+
+    #[test]
+    fn interpolation_on_a_point_returns_its_measured_value() {
+        for (value, duration) in [(10, 100), (20, 105), (40, 90)] {
+            assert_eq!(
+                interpolate(&[10, 20, 40], &[100, 105, 90], value),
+                Some(duration)
+            );
+        }
+    }
+
+    #[test]
+    fn interpolation_halfway_rounds_half_away_from_the_lower_point() {
+        // The exact midpoints are 102.5 on the rising segment and 97.5 on the falling one.
+        assert_eq!(interpolate(&[10, 20, 40], &[100, 105, 90], 15), Some(103));
+        assert_eq!(interpolate(&[10, 20, 40], &[100, 105, 90], 30), Some(97));
+    }
+
+    #[test]
+    fn interpolation_on_a_single_point_axis_covers_only_that_point() {
+        assert_eq!(interpolate(&[10], &[100], 9), None);
+        assert_eq!(interpolate(&[10], &[100], 10), Some(100));
+        assert_eq!(interpolate(&[10], &[100], 11), None);
+    }
+
+    #[test]
+    fn interpolation_survives_a_product_larger_than_u64() {
+        // delta * numerator is u64::MAX * 2 here.
+        assert_eq!(interpolate(&[0, 4], &[0, u64::MAX], 2), Some(1 << 63));
+    }
 }
