@@ -10,6 +10,9 @@
 - GPU machine with CUDA toolkit installed (`/usr/local/cuda`)
 - Model files under `models/` (at least one of the supported models below)
 
+> No GPU? The CPU-only simulator in [section 7](#7-run-the-frontend-without-a-gpu-pegainfer-sim)
+> builds and serves the same OpenAI API with tokenizer metadata only.
+
 ## 1. Verify Toolchain
 
 ```bash
@@ -88,6 +91,57 @@ python3 scripts/bench/serving.py --base-url http://localhost:8000 \
 It reports streaming TTFT/ITL/TPOT, request latency, QPS, and error rate. If
 requests complete with zero errors and sane latencies, the environment is
 working. For serious load benching use the external `vllm-bench` client.
+
+## 7. Run the Frontend Without a GPU (`pegainfer-sim`)
+
+`pegainfer-sim` is a CPU-only scheduler that serves the same OpenAI API through the
+same `pegainfer-frontend` stack with simulated timing. It needs no CUDA, no GPU and no
+model weights — only a model's tokenizer and config metadata — so it is the quickest
+way to work on the frontend. Background:
+`docs/subsystems/frontend/simulated-inference-engine.md`.
+
+System packages: CI installs the protobuf compiler before building the CPU crates, so
+install it first:
+
+```bash
+sudo apt-get install -y protobuf-compiler
+```
+
+Fetch the tokenizer metadata — three small files, no weights:
+
+```bash
+mkdir -p /tmp/qwen3-0.6b-meta
+for file in tokenizer.json tokenizer_config.json config.json; do
+  curl -fsSL -o "/tmp/qwen3-0.6b-meta/$file" "https://huggingface.co/Qwen/Qwen3-0.6B/resolve/main/$file"
+done
+```
+
+Start the simulated server (it listens on port 8000 like the real server):
+
+```bash
+cargo run --release -p pegainfer-sim -- --model-path /tmp/qwen3-0.6b-meta
+```
+
+The `--model-path` directory is also the served model name (`/v1/models` lists it),
+so name it in the request:
+
+```bash
+curl -s http://localhost:8000/v1/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"/tmp/qwen3-0.6b-meta","prompt":"Hello","max_tokens":8}'
+```
+
+The generated text is not meaningful: the engine replays tokens from the prompt, so
+that request returns `HelloHelloHelloHelloHelloHelloHelloHello`. Everything else in
+the frontend path is real — streaming, chat templates, logprobs, scheduler metrics
+and prefix-cache counters are all exercised by the tests below.
+
+Run the tests that use the simulator (tiny tokenizer fixtures, no network, no GPU or
+model files, ~20 s):
+
+```bash
+cargo test --release -p pegainfer-sim --test frontend_e2e
+```
 
 ## Supported Models
 
