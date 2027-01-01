@@ -21,14 +21,30 @@ Usage:
 
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
 
-import requests
-from datasets import load_dataset
-from tqdm import tqdm
-from transformers import AutoTokenizer
+DEFAULT_TIMEOUT = 600.0
+
+
+def _positive_timeout(value: str) -> float:
+    parsed = float(value)
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a finite positive number")
+    return parsed
+
+
+def request_completion(
+    base_url: str, payload: dict, timeout: float = DEFAULT_TIMEOUT
+) -> dict:
+    """Send a completion request to the server and return the JSON response."""
+    import requests
+
+    resp = requests.post(base_url, json=payload, timeout=timeout)
+    resp.raise_for_status()
+    return resp.json()
 
 
 def build_fewshot_prefix(train_split, num_fewshot: int, seed: int) -> str:
@@ -84,7 +100,7 @@ def normalize(s: str) -> str:
     return s
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="GSM8K eval for thinking models")
     parser.add_argument("--base-url", required=True)
     parser.add_argument("--model", required=True)
@@ -99,8 +115,21 @@ def main():
         default=0.0,
         help="sampling temperature (0 = greedy; >0 for sampled-score parity runs)",
     )
+    parser.add_argument(
+        "--timeout",
+        type=_positive_timeout,
+        default=DEFAULT_TIMEOUT,
+        help="per-request HTTP timeout in seconds (default: %(default)s)",
+    )
     parser.add_argument("--output", default=None, help="Output JSON path")
-    args = parser.parse_args()
+    return parser
+
+
+def main(argv: list[str] | None = None):
+    args = build_parser().parse_args(argv)
+
+    from datasets import load_dataset
+    from tqdm import tqdm
 
     ds = load_dataset("openai/gsm8k", "main")
     train = ds["train"]
@@ -130,9 +159,7 @@ def main():
         # engine RNG (three independent runs per arm), not a fixed replay.
         if args.seed >= 0:
             payload["seed"] = args.seed
-        resp = requests.post(args.base_url, json=payload)
-        resp.raise_for_status()
-        result = resp.json()
+        result = request_completion(args.base_url, payload, timeout=args.timeout)
         raw_text = result["choices"][0]["text"]
         finish = result["choices"][0]["finish_reason"]
 
