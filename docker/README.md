@@ -33,12 +33,16 @@ Qwen3.5's build-time AOT compiler uses the image's pinned Triton environment:
 docker/dev.sh run cargo build --release --features qwen35
 ```
 
-GLM5.2 builds targeting Hopper use the same environment's pinned TileLang:
+Gemma 4 and Kimi-K3 builds use the same environment's pinned TileLang:
 
 ```bash
-PEGAINFER_CUDA_SM=90 docker/dev.sh run \
-  cargo build --release --features glm52
+docker/dev.sh run cargo build --release --features gemma4
+docker/dev.sh run cargo build --release --features k3
 ```
+
+The image sets `PEGAINFER_TILELANG_PYTHON`. To use another interpreter for one
+kernel family, set `PEGAINFER_<LABEL>_TILELANG_PYTHON` (`GEMMA4`, `GEMMA4_W4A16`
+or `K3`), which is read first.
 
 Mount model weights read-only at their existing absolute path:
 

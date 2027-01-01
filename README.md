@@ -85,7 +85,7 @@ cargo run --release --features qwen35 -- --model-path models/Qwen3.5-4B
 | `PEGAINFER_CUDA_SM` | Target GPU architecture when it cannot be detected, e.g. `120` |
 | `PEGAINFER_TRITON_PYTHON` | Python interpreter for Qwen3.5 Triton AOT compilation |
 | `PEGAINFER_QWEN35_GDN_AOT_BUNDLE` | Build-time FlashInfer GDN candidate directory; serving requires explicit backend selection |
-| `PEGAINFER_TILELANG_PYTHON` | Python interpreter for K3 TileLang kernel generation |
+| `PEGAINFER_TILELANG_PYTHON` | Python interpreter for Gemma 4 and K3 TileLang kernel generation. `PEGAINFER_<LABEL>_TILELANG_PYTHON` (`GEMMA4`, `GEMMA4_W4A16` or `K3`) overrides it for one kernel family |
 
 Qwen3.5 defaults to Triton even when a FlashInfer GDN candidate is linked. Explicit `--qwen35-gdn-backend flashinfer-candidate` selection requires SM120/Hv32/TP1 and fails on unsupported or unavailable candidates. Generation and production gates are described in the [candidate README](pegainfer-kernels/tools/flashinfer_gdn/README.md).
 
