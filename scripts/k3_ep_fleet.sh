@@ -49,14 +49,16 @@ hosts() {
 }
 
 ep_size() {
-  local -a fleet=($(hosts))
+  local -a fleet
+  read -r -a fleet <<<"$(hosts)"
   echo "${EP_SIZE:-$(( ${#fleet[@]} * RANKS_PER_HOST ))}"
 }
 
 start() {
   [[ -n ${MODEL_PATH:-} ]] || die "set MODEL_PATH to the K3 checkpoint directory"
   [[ -x $BIN ]] || die "binary $BIN is missing or not executable"
-  local -a fleet=($(hosts))
+  local -a fleet
+  read -r -a fleet <<<"$(hosts)"
   local world; world=$(ep_size)
   (( world == ${#fleet[@]} * RANKS_PER_HOST )) \
     || die "EP_SIZE=$world does not equal hosts(${#fleet[@]}) * RANKS_PER_HOST($RANKS_PER_HOST)"
@@ -91,7 +93,8 @@ start() {
 }
 
 stop() {
-  local -a fleet=($(hosts))
+  local -a fleet
+  read -r -a fleet <<<"$(hosts)"
   local host
   for host in "${fleet[@]}"; do
     local pid_file="$STATE_DIR/$host.pid"
@@ -103,7 +106,8 @@ stop() {
 }
 
 status() {
-  local -a fleet=($(hosts))
+  local -a fleet
+  read -r -a fleet <<<"$(hosts)"
   local host
   for host in "${fleet[@]}"; do
     local pid_file="$STATE_DIR/$host.pid"
@@ -124,7 +128,8 @@ logs() {
 }
 
 smoke() {
-  local -a fleet=($(hosts))
+  local -a fleet
+  read -r -a fleet <<<"$(hosts)"
   local host
   for host in "${fleet[@]}"; do
     echo "== $host =="

@@ -69,6 +69,9 @@ jobs:
       - name: Lint attribution scripts
         run: shellcheck .github/scripts/attribution-notice.sh .github/scripts/attribution-notice-test.sh
 
+      - name: Lint repository shell scripts
+        run: find scripts docker -name '*.sh' | xargs shellcheck -S warning
+
       - name: Run attribution behavior tests
         run: bash .github/scripts/attribution-notice-test.sh
 
