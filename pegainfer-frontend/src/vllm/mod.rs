@@ -352,8 +352,10 @@ where
     // the bridge once the engine resolves and runs it to completion; on engine
     // failure it cancels the server so the error surfaces instead of hanging
     // in the registration wait.
+    let grammar_supported = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let engine_task = tokio::spawn({
         let shutdown = shutdown.clone();
+        let grammar_supported = Arc::clone(&grammar_supported);
         let server_shutdown = server_shutdown.clone();
         let bridge_shutdown = bridge_shutdown.clone();
         let input_address = input_address.clone();
@@ -418,6 +420,13 @@ where
                     drop(handle);
                 }
                 LaunchedEngine::Stepped(engine) => {
+                    grammar_supported.store(
+                        engine
+                            .schedulers
+                            .iter()
+                            .all(|s| s.handle.supports_grammar()),
+                        std::sync::atomic::Ordering::Release,
+                    );
                     let actual_schedulers = engine.schedulers.len();
                     if actual_schedulers != engine_count {
                         server_shutdown.cancel();
@@ -544,9 +553,14 @@ where
         let health_slot = health_slot.clone();
         let metrics_slot = metrics_slot.clone();
         let admission = admission.clone();
+        let grammar_supported = Arc::clone(&grammar_supported);
         move |router: Router| {
             let router = reasoning_effort::normalize_chat_requests(
-                history::mark_history(extend_router(router), boundary, prefill_thinking),
+                // Set the structured-answer mode before measuring the chat prompt.
+                request_contract::structured_output_routes(
+                    history::mark_history(extend_router(router), boundary, prefill_thinking),
+                    grammar_supported,
+                ),
                 effort_aliases,
             );
             http::routes(health_slot.clone(), metrics_slot, admission, router)
@@ -592,7 +606,7 @@ where
         tool_call_parser,
         reasoning_parser: ParserSelection::default(),
         tool_strict_level: None,
-        // No engine compiles grammars. With xgrammar selected, vllm-chat adds
+        // With xgrammar selected, vllm-chat adds
         // its own grammar to tool requests, which the bridge would then refuse;
         // any other backend leaves only the constraints a client asked for.
         structured_outputs_backend: StructuredOutputBackend::Guidance,
@@ -735,3 +749,5 @@ pub fn shutdown_token_from_signals() -> CancellationToken {
     cancel_token_on_signal(&token);
     token
 }
+
+mod structured;

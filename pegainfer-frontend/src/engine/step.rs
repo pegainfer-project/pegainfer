@@ -205,6 +205,9 @@ pub enum RejectReason {
     UnknownLoraAdapter { name: String },
     /// The request asks for a feature this engine does not implement.
     Unsupported { feature: String },
+    /// The structured-output constraint is malformed (bad regex, schema or
+    /// grammar syntax). A property of the request value, not of the engine.
+    InvalidGrammar { message: String },
 }
 
 impl fmt::Display for RejectReason {
@@ -249,6 +252,7 @@ impl fmt::Display for RejectReason {
             Self::Unsupported { feature } => {
                 write!(f, "this engine does not support {feature}")
             }
+            Self::InvalidGrammar { message } => f.write_str(message),
         }
     }
 }

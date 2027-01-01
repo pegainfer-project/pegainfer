@@ -1085,3 +1085,14 @@ unsafe extern "C" {
         stream: CUstream,
     ) -> CUresult;
 }
+
+unsafe extern "C" {
+    pub fn grammar_mask_bf16_cuda(
+        logits: *mut Half,
+        masks: *const u32,
+        rows: i32,
+        stride: i32,
+        vocab: i32,
+        stream: CUstream,
+    ) -> i32;
+}

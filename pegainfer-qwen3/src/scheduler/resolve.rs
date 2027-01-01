@@ -1,6 +1,7 @@
 use pegainfer_frontend::engine::FinishReason;
 use pegainfer_frontend::engine::StopCause;
 use pegainfer_frontend::engine::StopPolicy;
+use pegainfer_sample::grammar::request_failure;
 
 use super::ActiveRequestState;
 use super::PendingRequest;
@@ -73,6 +74,12 @@ pub(crate) fn resolve_speculative_outputs(
                 .iter()
                 .find(|req| req.request_id == result.request_id)
                 .expect("speculative request_id must exist in active set");
+            if let Some(message) = req.grammar.as_ref().and_then(request_failure) {
+                return DecodeEffect::Fail {
+                    request_id: req.request_id,
+                    message,
+                };
+            }
             let mut emitted = Vec::new();
             let mut completion_tokens = req.generated_count;
 
@@ -154,6 +161,14 @@ fn resolve_prefill_outputs(
             continue;
         }
 
+        if let Some(message) = req.grammar.as_ref().and_then(request_failure) {
+            effects.pending.push(PendingEffect::Fail {
+                request_id: req.request_id,
+                message,
+            });
+            continue;
+        }
+
         if let Some(logprobs) = result.prompt_logprobs {
             effects.prompt_echoes.push(PromptEchoEffect {
                 request_id: req.request_id,
@@ -186,6 +201,7 @@ fn resolve_prefill_outputs(
 
         effects.pending.push(PendingEffect::Promote {
             state: ActiveRequestState {
+                grammar: req.grammar,
                 request_id: req.request_id,
                 lora_adapter: req.lora_adapter,
                 last_token: result.first_token,
@@ -215,6 +231,12 @@ fn resolve_decode_outputs(
                 .iter()
                 .find(|req| req.request_id == result.request_id)
                 .expect("decode request_id must exist in active set");
+            if let Some(message) = req.grammar.as_ref().and_then(request_failure) {
+                return DecodeEffect::Fail {
+                    request_id: req.request_id,
+                    message,
+                };
+            }
             let completion_tokens = req.generated_count + 1;
             let stop_cause = classify_stop(executor, &req.stop_policy, result.token);
             let at_limit = completion_tokens >= req.max_tokens;

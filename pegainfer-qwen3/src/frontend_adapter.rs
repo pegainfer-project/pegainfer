@@ -21,6 +21,7 @@
 //! them as [`RequestLedger::defer_finish_with_cause`] tokens and delivers each request's
 //! final record once its KV saves are peer-visible.
 
+mod grammar;
 #[cfg(test)]
 mod tests;
 
@@ -52,6 +53,9 @@ use pegainfer_kernels::ops::numeric_policy;
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 
+use self::grammar::Compilation;
+use self::grammar::CompileStatus;
+use self::grammar::GrammarWorker;
 use crate::Qwen3LoraOptions;
 use crate::Qwen3OffloadOptions;
 use crate::executor::ModelExecutor;
@@ -138,6 +142,7 @@ pub(crate) fn start_qwen3(
         seed,
         max_prefill_tokens,
         false,
+        Some(Path::new(model_path).join("tokenizer.json")),
     ))
 }
 
@@ -168,6 +173,7 @@ pub(crate) fn start_qwen3_with_lora_control(
         seed,
         max_prefill_tokens,
         true,
+        Some(Path::new(model_path).join("tokenizer.json")),
     ))
 }
 
@@ -178,6 +184,7 @@ pub(crate) fn start_with_executor<E>(
     seed: u64,
     max_prefill_tokens: usize,
     lora_control: bool,
+    grammar_tokenizer: Option<std::path::PathBuf>,
 ) -> Engine
 where
     E: ModelExecutor + 'static,
@@ -207,7 +214,21 @@ where
     } else {
         (None, None)
     };
-    let scheduler = Qwen3Scheduler::new(executor, seed, max_prefill_tokens, kv_total, lora_rx);
+    // Import the trie before starting the scheduler. A missing or incompatible
+    // grammar tokenizer must not prevent ordinary token-only serving.
+    let grammar_worker = grammar_tokenizer
+        .filter(|_| executor.supports_grammar())
+        .zip(executor.grammar_tokenizer_info())
+        .and_then(|(path, (vocab, stops))| {
+            let (&eos, secondary) = stops.split_first()?;
+            pegainfer_sample::grammar::GrammarCompiler::new(path, vocab, eos)
+                .map(|compiler| compiler.with_secondary_eos(secondary))
+                .and_then(GrammarWorker::new)
+                .inspect_err(|error| warn!("structured outputs disabled: {error:#}"))
+                .ok()
+        });
+    let mut scheduler = Qwen3Scheduler::new(executor, seed, max_prefill_tokens, kv_total, lora_rx);
+    scheduler.grammar_worker = grammar_worker;
     Engine::new(
         vec![spawn_scheduler("qwen3-scheduler", scheduler)],
         EngineInfo {
@@ -227,6 +248,8 @@ where
 
 pub(crate) struct Qwen3Scheduler<E: ModelExecutor> {
     executor: E,
+    grammar_worker: Option<GrammarWorker>,
+    compiling: Vec<Compilation>,
     rng: StdRng,
     max_prefill_tokens: usize,
     kv_total: u64,
@@ -276,6 +299,8 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
     ) -> Self {
         Self {
             executor,
+            grammar_worker: None,
+            compiling: Vec::new(),
             rng: StdRng::seed_from_u64(seed),
             max_prefill_tokens,
             kv_total,
@@ -290,6 +315,59 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
             post_control_deferred: Vec::new(),
             prefix_cache_queries: 0,
             prefix_cache_hits: 0,
+        }
+    }
+
+    fn enqueue(
+        &mut self,
+        request: QueuedRequest,
+        grammar: Option<pegainfer_frontend::sampler::GrammarConstraint>,
+    ) {
+        // Already-aborted requests ride the normal path: admission re-checks
+        // the abort flag and retires them (`admit_or_retire`).
+        let QueuedRequest { id, request } = request;
+        self.tracker.enter_queue(id, request.trace_parent);
+        let mut pending = PendingRequest::from_request(id, request);
+        pending.grammar_constraint = grammar;
+        if self.pending_control.is_empty() {
+            self.deferred.push(pending);
+        } else {
+            self.post_control_deferred.push(pending);
+        }
+    }
+
+    /// Only compiled requests may prefetch or claim KV. Unconstrained work
+    /// continues even when the CPU worker's queue is full.
+    fn poll_grammars(&mut self, ledger: &mut RequestLedger) {
+        let Some(worker) = &self.grammar_worker else {
+            return;
+        };
+        self.compiling.extend(
+            self.deferred
+                .extract_if(.., |req| req.grammar_constraint.is_some())
+                .map(Compilation::new),
+        );
+        for job in self.compiling.extract_if(.., |job| {
+            let id = job.request.request_id;
+            if ledger.is_aborted(id) {
+                ledger.retire(id);
+            } else {
+                match job.poll(worker) {
+                    CompileStatus::Pending => return false,
+                    CompileStatus::Ready(session) => job.request.grammar = Some(session),
+                    CompileStatus::Invalid(message) => {
+                        ledger.reject(id, RejectReason::InvalidGrammar { message });
+                    }
+                    CompileStatus::WorkerStopped => ledger.fail(id, "grammar worker stopped"),
+                }
+            }
+            true
+        }) {
+            if job.request.grammar.is_some() {
+                self.deferred.push(job.request);
+            } else {
+                release_rejected(&mut self.executor, &mut self.tracker, &job.request);
+            }
         }
     }
 
@@ -360,28 +438,31 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
         }
     }
 
-    /// Fail the batch a step execution error touched, then clear the running
-    /// set — the same requests the plan was about to advance.
+    /// A standalone prefill can fail while unrelated decodes are active.
     fn fail_touched_requests(
         &mut self,
         targets: Vec<RequestId>,
         message: &str,
         ledger: &mut RequestLedger,
     ) {
+        self.active.retain(|req| !targets.contains(&req.request_id));
         for request_id in targets {
-            if ledger.is_active(request_id) {
+            self.fail_request(request_id, message, ledger);
+        }
+    }
+
+    fn fail_request(&mut self, request_id: RequestId, message: &str, ledger: &mut RequestLedger) {
+        if ledger.is_active(request_id) {
+            if ledger.is_aborted(request_id) {
+                ledger.retire(request_id);
+            } else {
                 ledger.fail(request_id, message);
             }
-            // Close the request's open phase span; an execution error is a
-            // termination path like any other finish.
-            self.tracker.finish(request_id);
-            if let Err(error) = self.executor.drop_request(request_id) {
-                warn!(
-                    "failed to drop request state after execution error for {request_id:?}: {error}"
-                );
-            }
         }
-        self.active.clear();
+        self.tracker.finish(request_id);
+        if let Err(error) = self.executor.drop_request(request_id) {
+            warn!("failed to drop request state after execution error for {request_id:?}: {error}");
+        }
     }
 
     /// Absorb a step execution error by failing the batch it touched. A lost
@@ -442,6 +523,19 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
         let mut to_retire = Vec::new();
         for effect in effects.decode {
             match effect {
+                DecodeEffect::Fail {
+                    request_id,
+                    message,
+                } => {
+                    if let Some(index) = self
+                        .active
+                        .iter()
+                        .position(|req| req.request_id == request_id)
+                    {
+                        self.fail_request(request_id, &message, ledger);
+                        to_retire.push(index);
+                    }
+                }
                 DecodeEffect::Finish {
                     request_id,
                     token,
@@ -555,6 +649,12 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
         let mut continued: Vec<PendingRequest> = Vec::new();
         for effect in effects.pending {
             match effect {
+                PendingEffect::Fail {
+                    request_id,
+                    message,
+                } => {
+                    self.fail_request(request_id, &message, ledger);
+                }
                 PendingEffect::ContinuePrefill { req } => {
                     if ledger.is_aborted(req.request_id) {
                         let request_id = req.request_id;
@@ -624,17 +724,34 @@ impl<E: ModelExecutor> Qwen3Scheduler<E> {
 }
 
 impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
+    fn supports_grammar(&self) -> bool {
+        self.grammar_worker.is_some()
+    }
+
+    fn submit_with_grammar(
+        &mut self,
+        queued: QueuedRequest,
+        grammar: pegainfer_frontend::sampler::GrammarConstraint,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.supports_grammar(),
+            "structured outputs require single-GPU Qwen3 without decode overlap"
+        );
+        let eos = self
+            .grammar_worker
+            .as_ref()
+            .expect("checked grammar support")
+            .eos;
+        queued
+            .request
+            .stop_policy
+            .validate_grammar_eos(eos, |id| self.executor.is_stop_token(id))?;
+        self.enqueue(queued, Some(grammar));
+        Ok(())
+    }
+
     fn submit(&mut self, request: QueuedRequest) {
-        // Already-aborted requests ride the normal path: admission re-checks
-        // the abort flag and retires them (`admit_or_retire`).
-        let QueuedRequest { id, request } = request;
-        self.tracker.enter_queue(id, request.trace_parent);
-        let pending = PendingRequest::from_request(id, request);
-        if self.pending_control.is_empty() {
-            self.deferred.push(pending);
-        } else {
-            self.post_control_deferred.push(pending);
-        }
+        self.enqueue(request, None);
     }
 
     fn step(&mut self, ledger: &mut RequestLedger) -> Result<()> {
@@ -666,6 +783,7 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
             self.apply_effects(effects, ledger);
         }
         self.retire_aborted_waiting(ledger);
+        self.poll_grammars(ledger);
 
         // 2. Reclaim settled prefetches, then offer fresh requests to
         // prefetch. Control commands gate generation, so only offer once no
@@ -678,10 +796,11 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
 
         // 3. Once idle, apply pending control commands before admitting newer
         // generation requests that arrived behind them.
-        if self.idle() {
+        if self.idle() && self.compiling.is_empty() {
             self.drain_idle_control();
             if self.pending_control.is_empty() && !self.post_control_deferred.is_empty() {
                 self.deferred.append(&mut self.post_control_deferred);
+                self.poll_grammars(ledger);
             }
         }
 
@@ -802,7 +921,7 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
 
     /// Live KV occupancy between steps — the steady-state load a router
     /// wants, not a transient in-step peak. `num_waiting_reqs` folds every
-    /// not-yet-running queue (KV-deferred, prefetch-loading, post-control)
+    /// not-yet-running queue (grammar compilation, KV, prefetch, control)
     /// into one number.
     fn metrics(&self) -> SchedulerMetrics {
         // The external family lives on the executor: a connector lookup is
@@ -818,6 +937,7 @@ impl<E: ModelExecutor> Scheduler for Qwen3Scheduler<E> {
                 + self.inflight_prefill_pending.as_ref().map_or(0, Vec::len))
                 as u64,
             num_waiting_reqs: (self.deferred.len()
+                + self.compiling.len()
                 + self.loading.len()
                 + self.post_control_deferred.len()) as u64,
             spec_decode: self.executor.spec_decode_counters(),

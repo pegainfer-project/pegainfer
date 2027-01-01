@@ -22,7 +22,7 @@ pegainfer-frontend = { workspace = true }
 pegainfer-kernels = { workspace = true }
 pegainfer-kv-offload = { workspace = true }
 pegainfer-kv-store = { workspace = true }
-pegainfer-sample = { workspace = true }
+pegainfer-sample = { workspace = true, features = ["grammar"] }
 rand = { workspace = true }
 safetensors = { workspace = true }
 serde = { workspace = true }

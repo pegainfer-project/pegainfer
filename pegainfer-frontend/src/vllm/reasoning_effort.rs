@@ -229,7 +229,7 @@ async fn normalize_request(
 /// 413 belongs to the length-limit rejection alone; any other read failure
 /// keeps the 400 this route reported before the layer existed.
 pub(super) fn body_read_error(error: AxumError) -> Response {
-    let message = format!("failed to read the chat request body: {error}");
+    let message = format!("failed to read the request body: {error}");
     let status = if error.into_inner().is::<LengthLimitError>() {
         StatusCode::PAYLOAD_TOO_LARGE
     } else {

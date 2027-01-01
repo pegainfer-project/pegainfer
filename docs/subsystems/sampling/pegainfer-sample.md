@@ -1,8 +1,8 @@
 # pegainfer-sample — the shared sampling layer
 
-**TL;DR:** `pegainfer-sample` is the crate qwen3, qwen35 and Gemma 4 route through to turn a logits arena into next-token ids (`select_batch`) and into logprobs (`token_logprob_from_row`, or the batched `token_logprobs_batch`). It replaces `pegainfer-core::ops::select_batch_tokens_into` (deleted) and the three copies of `compute_logprobs_from_cpu`/`host_token_logprob`. Kimi keeps its sharded-vocab greedy argmax (a DP concern the crate can't express) but routes non-greedy sampling and logprobs through here. GLM5.2 keeps its own greedy path too, takes only the re-exported `gpu_sample_batch_into` for non-greedy rows, and refuses logprob requests. DeepSeek-V2-Lite does **not** route through: it is greedy-only and picks with a bare GPU argmax via `core::ops::argmax`, so it needs no batched sampling policy.
+**TL;DR:** `pegainfer-sample` is the crate qwen3, qwen35 and Gemma 4 route through to turn a logits arena into next-token ids (`select_batch`) and into logprobs (`token_logprob_from_row`, or the batched `token_logprobs_batch`). Its optional `grammar` module also owns llguidance compilation, cached templates, request sessions and batched grammar masking. It replaces `pegainfer-core::ops::select_batch_tokens_into` (deleted) and the three copies of `compute_logprobs_from_cpu`/`host_token_logprob`. Kimi keeps its sharded-vocab greedy argmax (a DP concern the crate can't express) but routes non-greedy sampling and logprobs through here. GLM5.2 keeps its own greedy path too, takes only the re-exported `gpu_sample_batch_into` for non-greedy rows, and refuses logprob requests. DeepSeek-V2-Lite does **not** route through: it is greedy-only and picks with a bare GPU argmax via `core::ops::argmax`, so it needs no batched sampling policy.
 
-Last touched: 2026-11
+Last touched: 2026-12
 
 ## Why a crate
 
@@ -20,6 +20,10 @@ It deliberately does **not** depend on `pegainfer-core` (which would be a cycle 
 - **`select_batch(ctx, logits, params: &[&SamplingParams], seed, &mut SampleScratch) -> Vec<u32>`** — one next-token id per arena row. Greedy rows (and effectively-greedy ones, see below) resolve together through a batched indexed argmax; the remaining rows compact into one FlashInfer temperature/top-k/top-p pass. There is no per-row escape hatch, so a caller cannot regress to `for i { sample(i) }`. This is the #284 batched-selection logic (see `subsystems/scheduler/qwen-batched-sampling.md`) lifted verbatim into the crate.
 - **`SampleScratch`** — the allocate-once device buffers for `select_batch`, sized `max_rows × vocab`. Consolidates the six loose scratch buffers callers used to thread by hand (row indices, argmax partials ×2, top-1 values, argmax out, the FlashInfer sampling scratch) into one struct. Decode needs pointer-stable buffers, so it is reused across steps, never reallocated per step. `max_rows()` lets a caller grow it when a batch exceeds the bucket it was sized for. The vocab width is baked into every buffer, so `select_batch` rejects a logits arena of a different width — a mismatch would otherwise be a silent kernel OOB rather than a clean error.
 - **`token_logprob_from_row<T: Copy + Into<f32>>(row, picked, top_k) -> Option<TokenLogprob>`** — host log-softmax of the picked token plus the top-k. Generic over the row element so qwen feeds `f32` (already host-side) and Kimi feeds `bf16` straight from the device arena, with **no widening copy**. The crate also re-exports `gpu_sample_batch_into` / `BatchSamplingRow` / `BatchSamplingScratch` for the one caller (Kimi) that drives its own greedy pass.
+
+## Guided decoding ownership
+
+The frontend carries a `GrammarConstraint` descriptor. Enabling the sampler’s `grammar` feature adds llguidance and serde_json for compilation and request-local parsing. The sampler packs masks in logits row order, and `pegainfer-kernels` owns the device buffers and CUDA kernel. See [grammar masking](../scheduler/grammar-masking.md) for the scheduler lifecycle and speculative verify rules.
 
 ## Two decisions worth keeping
 
@@ -39,6 +43,7 @@ One engine seed at startup (`StdRng::seed_from_u64`), advanced to a fresh `u64` 
 
 - `pegainfer-sample` lib tests (CPU, no GPU): `token_logprob_from_row` over bf16 + f32 inputs, exact log-softmax, tie order, k>vocab, empty/out-of-range guards.
 - `pegainfer-sample/tests/select_batch.rs` (GPU, model-free): greedy/sampling/mixed routing, per-row placement, scratch reuse, the tiny-top_p-under-bf16-ties regression, and the capacity-rejection invariant.
+- Grammar component tests: parser and cache isolation, batch compaction, structural tags, speculative rollback and GPU sampling order. Qwen3’s real `guided_decoding` gate submits pure descriptors and covers malformed compilation recovery.
 - Model gates downstream: qwen3 `sampling_behavior` + `hf_golden_gate`, qwen35 `sampling_behavior` + `e2e_scheduler`.
 
 ## Next step

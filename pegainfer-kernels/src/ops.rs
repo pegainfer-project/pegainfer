@@ -397,3 +397,6 @@ pub fn ffi_status_detail(status: i32) -> String {
         format!("cuda_status={status}")
     }
 }
+
+mod grammar;
+pub use grammar::GrammarMaskScratch;

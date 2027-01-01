@@ -25,6 +25,20 @@ const IDLE_PARK_TIMEOUT: Duration = Duration::from_millis(50);
 /// One scheduler's runtime behavior. Runs on a dedicated OS thread spawned
 /// by [`spawn_scheduler`]; `Send` suffices.
 pub trait Scheduler: Send {
+    /// Whether the currently configured execution path enforces grammars.
+    fn supports_grammar(&self) -> bool {
+        false
+    }
+
+    /// A scheduler must explicitly accept constrained submissions.
+    fn submit_with_grammar(
+        &mut self,
+        _request: QueuedRequest,
+        _grammar: crate::sampler::GrammarConstraint,
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("structured outputs in this execution configuration")
+    }
+
     /// Take ownership of one submitted request. Ownership transfer only —
     /// every verdict (admit/reject/retire) is written to the ledger from
     /// [`Self::step`], the single emission site. Nothing is lost by
@@ -64,9 +78,10 @@ pub trait Scheduler: Send {
 /// Spawn one scheduler: mint the wiring, start the driver thread, return the
 /// frontend end. `name` names the OS thread (shows in `top`/gdb).
 pub fn spawn_scheduler<S: Scheduler + 'static>(name: &str, scheduler: S) -> LiveScheduler {
-    let (handle, backend) = scheduler_pair();
+    let (mut handle, backend) = scheduler_pair();
     let health = super::health::EngineHealth::new();
     let drive_health = health.clone();
+    handle.grammar_supported = scheduler.supports_grammar();
     let join = std::thread::Builder::new()
         .name(name.to_string())
         .spawn(move || drive_with_health(scheduler, backend, &drive_health))
@@ -75,6 +90,29 @@ pub fn spawn_scheduler<S: Scheduler + 'static>(name: &str, scheduler: S) -> Live
         handle,
         join,
         health,
+    }
+}
+
+// Both a busy driver and one waking from an idle park must enforce constraints.
+fn dispatch(
+    scheduler: &mut impl Scheduler,
+    ledger: &mut RequestLedger,
+    mut envelope: super::request_lifecycle::RequestEnvelope,
+) {
+    let grammar = envelope.grammar.take();
+    let queued = ledger.register(envelope);
+    if let Some(grammar) = grammar {
+        let id = queued.id;
+        if let Err(error) = scheduler.submit_with_grammar(queued, grammar) {
+            ledger.reject(
+                id,
+                super::RejectReason::Unsupported {
+                    feature: error.to_string(),
+                },
+            );
+        }
+    } else {
+        scheduler.submit(queued);
     }
 }
 
@@ -108,10 +146,7 @@ pub fn drive_with_health<S: Scheduler>(
         health.beat();
         loop {
             match submissions.try_recv() {
-                Ok(envelope) => {
-                    let queued = ledger.register(envelope);
-                    scheduler.submit(queued);
-                }
+                Ok(envelope) => dispatch(&mut scheduler, &mut ledger, envelope),
                 Err(crossbeam_channel::TryRecvError::Empty) => break,
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     submissions_open = false;
@@ -140,10 +175,7 @@ pub fn drive_with_health<S: Scheduler>(
             }
             if scheduler.may_park_when_idle() {
                 match submissions.recv_timeout(IDLE_PARK_TIMEOUT) {
-                    Ok(envelope) => {
-                        let queued = ledger.register(envelope);
-                        scheduler.submit(queued);
-                    }
+                    Ok(envelope) => dispatch(&mut scheduler, &mut ledger, envelope),
                     Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                     Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                         submissions_open = false;
@@ -565,6 +597,21 @@ mod tests {
             "parked driver waited for timeout instead of waking immediately: {:?}",
             submit_started.elapsed()
         );
+
+        // The idle wake-up path must reject a constraint on an ordinary scheduler.
+        let guided = handle.submit_with_grammar(
+            request(1),
+            crate::sampler::GrammarConstraint::Choice(vec!["yes".into()]),
+        );
+        loop {
+            let step = steps
+                .blocking_recv()
+                .expect("guided request must terminate");
+            if let Some(update) = step.updates.iter().find(|u| u.id == guided.id()) {
+                assert!(matches!(update.terminal, Some(Terminal::Rejected { .. })));
+                break;
+            }
+        }
 
         // Dropping the handle disconnects the channel and wakes immediately.
         let close_started = Instant::now();

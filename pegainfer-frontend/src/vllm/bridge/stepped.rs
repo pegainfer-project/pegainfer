@@ -391,6 +391,22 @@ impl SteppedEngineBridge {
             );
         }
 
+        let grammar = match crate::vllm::structured::constraint(
+            &sampling_params,
+            self.scheduler.supports_grammar(),
+        ) {
+            Ok(grammar) => grammar,
+            Err(error) => {
+                let message = format!("{error:#}");
+                warn!("request {request_id} rejected: {message}");
+                return send_refusal(
+                    self.engine_index,
+                    output_tx,
+                    request_id,
+                    Some(rejection(message)),
+                );
+            }
+        };
         let lora_adapter = match lora_adapter_from_sampling_params(&sampling_params) {
             Ok(adapter) => adapter,
             Err(error) => {
@@ -470,7 +486,7 @@ impl SteppedEngineBridge {
             }
         };
 
-        let control = self.scheduler.submit_with_retire_guard(
+        let control = self.scheduler.submit_inner(
             Request {
                 prompt_tokens,
                 // Keep the legacy SamplingParams lowering unchanged for stepped
@@ -488,6 +504,7 @@ impl SteppedEngineBridge {
                 trace_parent,
                 client_label: Some(Arc::from(request_id.as_str())),
             },
+            grammar,
             Some(RetireGuard::new(permit)),
         );
 

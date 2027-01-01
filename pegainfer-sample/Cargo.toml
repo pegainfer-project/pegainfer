@@ -6,6 +6,8 @@ name = "pegainfer-sample"
 version = "0.1.0"
 
 [dependencies]
+llguidance = { version = "=1.9.1", default-features = false, features = ["lark", "referencing", "ahash"], optional = true }
+serde_json = { workspace = true, optional = true }
 anyhow = { workspace = true }
 cudarc = { workspace = true }
 half = { workspace = true }
@@ -21,3 +23,18 @@ workspace = true
 [[bench]]
 harness = false
 name = "select_batch"
+
+[features]
+grammar = ["dep:llguidance", "dep:serde_json"]
+
+[[test]]
+name = "guided_sampling"
+required-features = ["grammar"]
+
+[[test]]
+name = "grammar"
+required-features = ["grammar"]
+
+[[test]]
+name = "speculation"
+required-features = ["grammar"]

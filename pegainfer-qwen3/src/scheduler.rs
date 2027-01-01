@@ -39,6 +39,7 @@ pub(crate) struct ActiveRequestState {
     pub(crate) stop_policy: StopPolicy,
     /// Completion top-k count; None disables scoring, Some(0) scores only the chosen token.
     pub(crate) logprobs: Option<usize>,
+    pub(crate) grammar: Option<pegainfer_sample::grammar::GrammarState>,
 }
 
 /// A request between submission and promotion, `Clone` because the decode-overlap
@@ -65,6 +66,8 @@ pub(crate) struct PendingRequest {
     /// Prompt tokens to forward in the upcoming step. Set by
     /// `take_prefill_chunks` when the request is packed into a step.
     pub(crate) step_chunk: usize,
+    pub(crate) grammar_constraint: Option<pegainfer_frontend::sampler::GrammarConstraint>,
+    pub(crate) grammar: Option<pegainfer_sample::grammar::GrammarState>,
 }
 
 impl PendingRequest {
@@ -74,6 +77,8 @@ impl PendingRequest {
             lora_adapter: req.lora_adapter,
             prompt_tokens: req.prompt_tokens,
             params: req.params,
+            grammar_constraint: None,
+            grammar: None,
             stop_policy: req.stop_policy,
             max_tokens: req.max_tokens,
             logprobs: req.logprobs,

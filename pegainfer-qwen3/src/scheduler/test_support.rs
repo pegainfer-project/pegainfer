@@ -41,6 +41,8 @@ pub(crate) struct AsyncPrefillGate {
     /// When non-zero, `hold_prefill` holds only the synchronous prefill with
     /// this 1-based call number.
     pub(crate) hold_call: AtomicUsize,
+    /// Fail this synchronous prefill (1-based), if nonzero.
+    pub(crate) fail_call: AtomicUsize,
     /// Synchronous prefills entered so far.
     pub(crate) prefill_calls: AtomicUsize,
     pub(crate) open: AtomicBool,
@@ -372,6 +374,10 @@ impl ModelExecutor for FakeExecutor {
     fn execute_prefill(&mut self, plan: PrefillPlan<'_>) -> Result<PrefillResult> {
         if let Some(gate) = &self.async_prefill {
             let call = gate.prefill_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            anyhow::ensure!(
+                gate.fail_call.load(Ordering::SeqCst) != call,
+                "fake prefill failure"
+            );
             let held = || {
                 let only = gate.hold_call.load(Ordering::SeqCst);
                 gate.hold_prefill.load(Ordering::SeqCst) && (only == 0 || only == call)

@@ -20,6 +20,7 @@ use crate::speculative::VerifyRequestResult;
 
 fn active_state(request_id: u64, generated_count: usize, max_tokens: usize) -> ActiveRequestState {
     ActiveRequestState {
+        grammar: None,
         request_id: RequestId::new(request_id),
         lora_adapter: None,
         last_token: 1,
@@ -396,6 +397,7 @@ fn spec_active(
     ignore_eos: bool,
 ) -> ActiveRequestState {
     ActiveRequestState {
+        grammar: None,
         params: SamplingParams {
             ignore_eos,
             ..SamplingParams::default()

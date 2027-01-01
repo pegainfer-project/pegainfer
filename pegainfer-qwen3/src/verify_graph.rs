@@ -240,6 +240,12 @@ impl VerifyGraphBuffers {
         &self.all_logits
     }
 
+    /// Mutable view for in-place logits edits (grammar masking) after the
+    /// forward and before selection. Same buffer, so graph pointers hold.
+    pub(crate) fn all_logits_mut(&mut self) -> &mut HiddenStates {
+        &mut self.all_logits
+    }
+
     /// Mutable view, for truncating `seq_len` back to the unexpanded row count
     /// after the hedge's winner rows have been compacted onto chain A's
     /// offsets.

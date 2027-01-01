@@ -183,10 +183,6 @@ pub(crate) fn unsupported_request_params(params: &EngineCoreSamplingParams) -> O
     }
     let unserved = [
         (
-            "structured output (response_format, structured_outputs)",
-            params.structured_outputs.is_some(),
-        ),
-        (
             "logit_bias",
             params
                 .logit_bias
