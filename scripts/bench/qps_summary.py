@@ -4,19 +4,21 @@
 import json
 import re
 import sys
+from pathlib import Path
 
-for path in sorted(
-    sys.argv[1:],
-    key=lambda p: (
-        p.split("/")[-1].split("-")[0],
-        float(re.search(r"(?:qps|c)([0-9.]+)", p).group(1)),
-    ),
-):
-    d = json.load(open(path))
-    m = re.search(r"(?:qps|c)([0-9.]+)", path)
-    name = path.split("/")[-1].split("-")[0]
-    label = "qps" if "qps" in path else "c"
-    val = m.group(1)
+results = []
+for path in map(Path, sys.argv[1:]):
+    # The sweep appends the load point after the engine and model labels.
+    points = re.findall(r"(?:^|[-_])(qps|c)((?:[0-9]*\.)?[0-9]+)(?=[-_]|$)", path.stem)
+    if not points:
+        sys.exit(f"{path}: expected qps<rate> or c<concurrency> in the filename")
+    label, val = points[-1]
+    name = path.name.split("-", 1)[0]
+    results.append((name, label, val, path))
+
+for name, label, val, path in sorted(results, key=lambda row: (row[0], float(row[2]))):
+    with path.open() as f:
+        d = json.load(f)
     print(
         f"{name:>12} {label}={val:>4} dur={d['duration']:6.1f}s "
         f"completed={d['completed']} req/s={d['request_throughput']:.2f} "
