@@ -150,6 +150,8 @@ def sg_extract_labels(text, letters='ABCDEFGHIJ'):
 def sg_extract_content(text, options_content):
     if not isinstance(text, str) or not isinstance(options_content, list):
         return None
+    if not options_content:
+        return None
     esc_map = {re.escape(o): o for o in options_content}
     # Longest-first: when one option is a prefix of another ('New York' vs
     # 'New York City'), dataset order + the trailing-terminator class would
