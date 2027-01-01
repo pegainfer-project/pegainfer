@@ -74,12 +74,23 @@ struct Inner {
     /// Descriptors for ops submitted asynchronously and not synchronized
     /// yet. They stay alive until the forward boundary flushes them.
     deferred: Mutex<Vec<OwnedTensor>>,
+    /// `Descs` bundles (e.g. per-prefill-chunk attention descriptors) that must
+    /// outlive the stream but are not worth caching; freed at the same forward
+    /// boundary as `deferred`.
+    deferred_descs: Mutex<Vec<Arc<Descs>>>,
+    /// One-shot `aclIntArray` handles (per-run attention sequence lengths) handed
+    /// to the device on an error path; freed after the next successful stream
+    /// synchronisation (`flush_deferred`) or on drop, never leaked.
+    deferred_int_arrays: Mutex<Vec<usize>>,
     /// Attention descriptors. Destroying them between IFA calls aborts on
     /// CANN 9.2.1, so they are cached and reused by address. Freed in `Drop`.
     descs: Mutex<HashMap<u64, Arc<Descs>>>,
     /// IFA takes a host `aclIntArray`; one is cached per sequence length and
     /// freed in `Drop`.
     int_arrays: Mutex<HashMap<i64, usize>>,
+    /// Multi-value `aclIntArray`s cached by their full contents (constant
+    /// attributes like headNums and per-row-count shapes). Freed in `Drop`.
+    int_arrays_vec: Mutex<HashMap<Vec<i64>, usize>>,
 }
 // All access is serialized by `lock`; the raw handles are only touched under it.
 unsafe impl Send for Inner {}
@@ -123,6 +134,12 @@ impl Drop for Inner {
             }
             arrays.clear();
         }
+        if let Ok(arrays) = self.int_arrays_vec.get_mut() {
+            for &array in arrays.values() {
+                let _ = sys::aclDestroyIntArray(array as *const sys::aclIntArray);
+            }
+            arrays.clear();
+        }
         if let Ok(scratch) = self.scratch.get_mut() {
             for &ptr in scratch.values() {
                 let _ = sys::aclrtFree(ptr as *mut c_void);
@@ -139,6 +156,14 @@ impl Drop for Inner {
             // Dropping each `OwnedTensor` destroys the descriptor and frees
             // the shape/stride arrays it owns.
             deferred.clear();
+        }
+        if let Ok(arrays) = self.deferred_int_arrays.get_mut() {
+            // Owned int arrays are safe to destroy now: the stream was
+            // synchronised at the top of this `Drop`.
+            for &ptr in arrays.iter() {
+                let _ = sys::aclDestroyIntArray(ptr as *const sys::aclIntArray);
+            }
+            arrays.clear();
         }
 
         let _ = sys::aclrtDestroyStream(self.stream);
@@ -403,8 +428,11 @@ impl Device {
                 scratch: Mutex::new(HashMap::new()),
                 workspaces: Mutex::new(HashMap::new()),
                 deferred: Mutex::new(Vec::new()),
+                deferred_descs: Mutex::new(Vec::new()),
+                deferred_int_arrays: Mutex::new(Vec::new()),
                 descs: Mutex::new(HashMap::new()),
                 int_arrays: Mutex::new(HashMap::new()),
+                int_arrays_vec: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -581,20 +609,81 @@ impl Device {
         deferred.extend(tensors);
     }
 
-    /// Synchronize the stream, then release descriptors deferred since the
-    /// last call. Called at every `Buffer::read` boundary (and hence once per
-    /// `Model::forward`), so a caller that reads after a deferring op — not only
-    /// `Model::forward` — cannot accumulate descriptors indefinitely.
-    pub(crate) fn flush_deferred(&self) -> Result<()> {
-        self.synchronize()?;
-        let mut deferred = self
+    /// Register `descs` and launch `call` under a single device-lock hold, so a
+    /// concurrent [`Self::flush_deferred`] cannot release the bundle between its
+    /// registration and the launch whose completion that sync must observe. A
+    /// plain `defer_descs` + `run` pair leaves that gap: another thread's read
+    /// could clear the bundle after registration but before `run` submits, and
+    /// the last `Arc` would then drop while the task is still in flight.
+    pub(crate) fn run_deferring_descs(
+        &self,
+        descs: Arc<Descs>,
+        call: impl FnOnce(*mut c_void) -> Result<()>,
+    ) -> Result<()> {
+        let _guard = self
             .inner
+            .lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Ascend device lock poisoned"))?;
+        self.inner
+            .deferred_descs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(descs);
+        check(sys::aclrtSetCurrentContext(self.inner.context))?;
+        call(self.inner.stream)
+    }
+
+    /// Hand one-shot `aclIntArray` handles to the device: they are destroyed
+    /// after the next successful stream synchronisation (`flush_deferred`) or on
+    /// drop. An error path that cannot prove the stream drained hands them here
+    /// instead of leaking them with `mem::forget`.
+    pub(crate) fn defer_int_arrays(&self, arrays: Vec<usize>) {
+        if arrays.is_empty() {
+            return;
+        }
+        self.inner
+            .deferred_int_arrays
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(arrays);
+    }
+
+    /// Synchronize the stream, then release everything deferred since the last
+    /// call. Called at every `Buffer::read` boundary (and hence once per
+    /// `Model::forward`). The synchronisation and the release are held under one
+    /// device-lock hold so nothing can be registered-and-launched in between (see
+    /// [`Self::run_deferring_descs`]) and then freed before its task completes.
+    pub(crate) fn flush_deferred(&self) -> Result<()> {
+        let _guard = self
+            .inner
+            .lock
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Ascend device lock poisoned"))?;
+        check(sys::aclrtSetCurrentContext(self.inner.context))?;
+        check(sys::aclrtSynchronizeStream(self.inner.stream))?;
+        // The stream is drained; dropping the tensors/bundles (which run during
+        // `clear`) and destroying the int arrays here is safe.
+        self.inner
             .deferred
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Dropping the `OwnedTensor`s destroys the descriptors only after the
-        // stream has synchronized.
-        deferred.clear();
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        self.inner
+            .deferred_descs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+        let arrays: Vec<usize> = self
+            .inner
+            .deferred_int_arrays
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .drain(..)
+            .collect();
+        for ptr in arrays {
+            destroy_int_array(ptr);
+        }
         Ok(())
     }
 
@@ -633,11 +722,41 @@ impl Device {
         Ok(ptr)
     }
 
+    /// Cache a multi-value `aclIntArray` keyed by its full contents (bounded
+    /// by the distinct value vectors: constant attributes and per-row-count
+    /// shapes).
+    pub(crate) fn int_array_values(&self, values: &[i64]) -> Result<usize> {
+        let mut cache = self
+            .inner
+            .int_arrays_vec
+            .lock()
+            .map_err(|_| anyhow::anyhow!("Ascend int-array cache poisoned"))?;
+        if let Some(&ptr) = cache.get(values) {
+            return Ok(ptr);
+        }
+        let ptr = { sys::aclCreateIntArray(values.as_ptr(), values.len()) } as usize;
+        ensure!(ptr != 0, "aclCreateIntArray returned null");
+        cache.insert(values.to_vec(), ptr);
+        Ok(ptr)
+    }
+
     pub(crate) fn keep_tensors(&self, tensors: Vec<OwnedTensor>) {
         if let Ok(mut keep) = self.inner.keepalive.lock() {
             keep.extend(tensors);
         }
     }
+}
+
+/// Allocate a one-shot `aclIntArray`; the caller destroys it once the stream
+/// has synchronized (the values are baked into the launched task).
+pub(crate) fn int_array_temp(values: &[i64]) -> Result<usize> {
+    let ptr = { sys::aclCreateIntArray(values.as_ptr(), values.len()) } as usize;
+    ensure!(ptr != 0, "aclCreateIntArray returned null");
+    Ok(ptr)
+}
+
+pub(crate) fn destroy_int_array(ptr: usize) {
+    let _ = sys::aclDestroyIntArray(ptr as *const sys::aclIntArray);
 }
 
 /// Plain numeric types for which every bit pattern is valid and zero is valid.
@@ -646,6 +765,7 @@ impl Device {
 pub unsafe trait DeviceRepr: Copy + Default + Send + Sync + 'static {}
 unsafe impl DeviceRepr for u32 {}
 unsafe impl DeviceRepr for i32 {}
+unsafe impl DeviceRepr for i64 {}
 unsafe impl DeviceRepr for f32 {}
 unsafe impl DeviceRepr for i8 {}
 unsafe impl DeviceRepr for half::bf16 {}

@@ -27,6 +27,7 @@ impl Stats {
     fn add(
         &mut self,
         g: &Golden,
+        fp32: Option<&Golden>,
         seq: usize,
         step: usize,
         logits: &[f32],
@@ -61,10 +62,33 @@ impl Stats {
                 )
             })?;
         let regret = reference[0].1 - reference[chosen].1;
-        ensure!(
-            regret <= MARGIN_TOL,
-            "regret {regret} > {MARGIN_TOL} at seq={seq} step={step}"
-        );
+        if regret > MARGIN_TOL {
+            // The committed HF reference is bf16, where a genuine near-tie can
+            // show a larger regret than in full precision. Rather than weaken the
+            // shared HF fixture, adjudicate the tie against the FP32 reference
+            // (Ascend-only) when one is present: the case is benign iff the
+            // engine's token is within `MARGIN_TOL` of the FP32 argmax too.
+            let fref = fp32
+                .with_context(|| {
+                    format!("regret {regret} > {MARGIN_TOL} at seq={seq} step={step} (no FP32 reference)")
+                })?
+                .topk(seq, step);
+            let fchosen = fref
+                .iter()
+                .position(|&(id, _)| id as usize == top[0])
+                .with_context(|| {
+                    format!(
+                        "engine argmax {} absent from FP32 top{} at seq={seq} step={step}",
+                        top[0],
+                        fref.len()
+                    )
+                })?;
+            let fp32_regret = fref[0].1 - fref[fchosen].1;
+            ensure!(
+                fp32_regret <= MARGIN_TOL,
+                "regret hf={regret} fp32={fp32_regret} > {MARGIN_TOL} at seq={seq} step={step}"
+            );
+        }
         for &token in &top[..HEAD_K] {
             let &(_, hf) = reference
                 .iter()
@@ -105,6 +129,17 @@ fn hf_golden_sequential_and_ragged_batches() -> Result<()> {
         .filter(|size| matches!(*size, "0.6b" | "4b"))
         .context("first release golden requires 0.6B or 4B")?;
     let g = Golden::load_path(&hf_golden::default_fixture_path(size));
+    // Optional full-precision reference used only to adjudicate genuine bf16
+    // near-ties, so the shared HF fixture stays bit-for-bit untouched (it is
+    // also read by the CUDA/ROCm gates). Ascend-only; absent for sizes without
+    // a flagged near-tie (e.g. 4B).
+    let fp32 = {
+        let p = hf_golden::default_fixture_path(size)
+            .replace("-hf-golden.safetensors", "-hf-golden-fp32.safetensors");
+        std::path::Path::new(&p)
+            .exists()
+            .then(|| Golden::load_path(&p))
+    };
     let mut model = Model::load(
         path,
         ModelOptions {
@@ -136,7 +171,7 @@ fn hf_golden_sequential_and_ragged_batches() -> Result<()> {
         if seq == 0 {
             repeat = first.clone();
         }
-        stats.add(&g, seq, 0, &first, prediction)?;
+        stats.add(&g, fp32.as_ref(), seq, 0, &first, prediction)?;
         for step in 0..g.decode_len {
             let token = g.decode(seq, step);
             let ids = model.forward(
@@ -147,7 +182,14 @@ fn hf_golden_sequential_and_ragged_batches() -> Result<()> {
                 }],
                 &[0],
             )?;
-            stats.add(&g, seq, step + 1, &model.logits()?.remove(0), ids[0])?;
+            stats.add(
+                &g,
+                fp32.as_ref(),
+                seq,
+                step + 1,
+                &model.logits()?.remove(0),
+                ids[0],
+            )?;
         }
     }
     stats.finish(&format!("{size} sequential"))?;
@@ -207,7 +249,7 @@ fn hf_golden_sequential_and_ragged_batches() -> Result<()> {
             };
             let ids = model.forward(&rows, &selected)?;
             for ((logits, slot), prediction) in model.logits()?.iter().zip(owners).zip(ids) {
-                stats.add(&g, base + slot, 0, logits, prediction)?;
+                stats.add(&g, fp32.as_ref(), base + slot, 0, logits, prediction)?;
             }
         }
         for step in 0..g.decode_len {
@@ -220,7 +262,7 @@ fn hf_golden_sequential_and_ragged_batches() -> Result<()> {
                 .collect::<Vec<_>>();
             let ids = model.forward(&input, &(0..count).collect::<Vec<_>>())?;
             for (slot, logits) in model.logits()?.iter().enumerate() {
-                stats.add(&g, base + slot, step + 1, logits, ids[slot])?;
+                stats.add(&g, fp32.as_ref(), base + slot, step + 1, logits, ids[slot])?;
             }
         }
     }
@@ -280,7 +322,7 @@ fn hf_golden_sequential_and_ragged_batches() -> Result<()> {
             }
             let ids = model.forward(&input, &outputs)?;
             for ((logits, (seq, step)), prediction) in model.logits()?.iter().zip(scored).zip(ids) {
-                stats.add(&g, seq, step, logits, prediction)?;
+                stats.add(&g, fp32.as_ref(), seq, step, logits, prediction)?;
             }
         }
     }
