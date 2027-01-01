@@ -72,6 +72,20 @@ jobs:
       - name: Run attribution behavior tests
         run: bash .github/scripts/attribution-notice-test.sh
 
+  bench-script-tests:
+    name: Benchmark script tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Run benchmark script tests
+        working-directory: scripts/bench
+        run: python3 -m unittest discover -s tests
+
   rust-format:
     name: Rust formatting
     runs-on: ubuntu-latest
