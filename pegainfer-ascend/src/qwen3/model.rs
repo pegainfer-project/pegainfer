@@ -937,36 +937,16 @@ impl Model {
             &host_positions,
             &mut temps,
         );
-        if let Err(err) = result {
-            // A failed step may still have attention tasks queued that read the
-            // per-run length arrays asynchronously (the aclIntArray handles are
-            // not guaranteed to be value-copied into the executor). Only release
-            // them once the stream is known drained; if the drain fails we cannot
-            // rule out an in-flight read, so leak the arrays (the model is
-            // poisoned and will be reloaded) rather than risk a use-after-free.
-            if self.device.synchronize().is_ok() {
-                for t in temps {
-                    crate::device::destroy_int_array(t);
-                }
-            } else {
-                std::mem::forget(temps);
-            }
-            return Err(err);
-        }
+        // Hand the one-shot per-run length arrays to the device: they are freed
+        // at the next successful stream synchronisation (the `read` below) or on
+        // drop. On a failed step an attention op may still read them, so letting
+        // the device own them past a confirmed sync avoids both a use-after-free
+        // and the permanent leak a `mem::forget` would cause.
+        self.device.defer_int_arrays(temps);
+        result?;
         // `prediction.read` synchronizes the stream and drains the descriptors
-        // that the non-syncing ops deferred — one sync per forward.
-        let ids = self.scratch.predictions.read(outputs.len());
-        // Free the length arrays only if the read (and its implicit sync)
-        // succeeded; otherwise leak them so no queued attention read can touch
-        // freed handles.
-        if ids.is_ok() {
-            for t in temps {
-                crate::device::destroy_int_array(t);
-            }
-        } else {
-            std::mem::forget(temps);
-        }
-        let ids = ids?;
+        // and length arrays deferred since the last boundary — one sync/forward.
+        let ids = self.scratch.predictions.read(outputs.len())?;
         self.lengths = next;
         self.last_output_rows = outputs.len();
         self.poisoned = false;

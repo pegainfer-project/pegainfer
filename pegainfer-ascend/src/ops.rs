@@ -1603,7 +1603,6 @@ pub fn attention_fia_prefill(
             tensors: vec![tq, to, tbt, tm],
         }
     });
-    d.defer_descs(std::sync::Arc::clone(&descs));
     let tq = descs.tensors[0].as_ptr();
     let to = descs.tensors[1].as_ptr();
     let tbt = descs.tensors[2].as_ptr();
@@ -1611,7 +1610,11 @@ pub fn attention_fia_prefill(
     let klist = descs.lists[0].as_ptr();
     let vlist = descs.lists[1].as_ptr();
     let scale = 1.0 / (dim as f64).sqrt();
-    d.run(|stream| {
+    // Register the per-chunk descriptors and launch the attention op under one
+    // device-lock hold: a concurrent `Buffer::read` (which flushes deferred
+    // descriptors) must not release this bundle between the push and the launch,
+    // or the last `Arc` could drop while the task is still queued.
+    d.run_deferring_descs(std::sync::Arc::clone(&descs), |stream| {
         let layout = c"BSND";
         run_oneshot(
             d,
