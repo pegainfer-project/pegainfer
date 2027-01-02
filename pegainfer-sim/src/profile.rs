@@ -1134,6 +1134,49 @@ mod tests {
     }
 
     #[test]
+    fn bracket_rejects_values_below_the_axis() {
+        assert!(bracket(&[10_u64, 20], 9).is_none());
+    }
+
+    #[test]
+    fn bracket_rejects_values_above_the_axis() {
+        assert!(bracket(&[10_u64, 20], 21).is_none());
+    }
+
+    #[test]
+    fn bracket_selects_only_the_exact_match() {
+        let point = bracket(&[10_u64, 20, 30], 20).unwrap();
+        assert_eq!((point.lower, point.upper), (1, 1));
+        assert_eq!(interpolate_bracket(42, 42, point).unwrap(), 42);
+    }
+
+    #[test]
+    fn halfway_interpolation_rounds_the_adjustment_up_in_both_directions() {
+        let mid = bracket(&[10_u32, 20, 30], 25).unwrap();
+        assert_eq!((mid.lower, mid.upper), (1, 2));
+        assert_eq!(interpolate_bracket(10, 15, mid).unwrap(), 13);
+        assert_eq!(interpolate_bracket(15, 10, mid).unwrap(), 12);
+    }
+
+    #[test]
+    fn single_point_axis_accepts_only_its_point() {
+        let axis = [10_u64];
+        assert!(bracket(&axis, 9).is_none());
+        let point = bracket(&axis, 10).unwrap();
+        assert_eq!((point.lower, point.upper), (0, 0));
+        assert!(bracket(&axis, 11).is_none());
+    }
+
+    #[test]
+    fn interpolation_handles_a_product_larger_than_u64() {
+        let span = bracket(&[0_u64, 3], 2).unwrap();
+        assert_eq!(
+            interpolate_bracket(0, u64::MAX, span).unwrap(),
+            u64::MAX / 3 * 2
+        );
+    }
+
+    #[test]
     fn profile_rejects_invalid_scheduler_and_grid_payload() {
         let mut bad_chunk = profile_json();
         bad_chunk["scheduler"]["prefill"]["max_chunk_tokens"] = json!(17);
