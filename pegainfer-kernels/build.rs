@@ -528,8 +528,8 @@ fn detect_sm_targets() -> Vec<String> {
             if let Some(sm) = parse_sm_token(token) {
                 sms.push(sm);
             } else {
-                print!(
-                    "cargo:warning=Invalid SM token '{}' in CUDA_SM environment variable, skipping.",
+                println!(
+                    "cargo:warning=Invalid SM token '{}' in PEGAINFER_CUDA_SM/CUDA_SM environment variable, skipping.",
                     token
                 );
             }
@@ -537,8 +537,8 @@ fn detect_sm_targets() -> Vec<String> {
         if !sms.is_empty() {
             return sms;
         }
-        print!(
-            "cargo:warning=No valid SM tokens found in CUDA_SM environment variable '{}', falling back to auto-detection.",
+        println!(
+            "cargo:warning=No valid SM tokens found in PEGAINFER_CUDA_SM/CUDA_SM environment variable '{}', falling back to auto-detection.",
             env
         );
     }
@@ -547,10 +547,12 @@ fn detect_sm_targets() -> Vec<String> {
         return sms;
     }
 
-    print!(
+    println!(
         "cargo:warning=Failed to detect GPU SMs via nvidia-smi. Set PEGAINFER_CUDA_SM/CUDA_SM environment variable to override."
     );
-    panic!("GPU detection failed");
+    panic!(
+        "GPU detection failed. To compile without a GPU, set PEGAINFER_CUDA_SM to a target architecture, e.g. PEGAINFER_CUDA_SM=80"
+    );
 }
 
 fn nvcc_arch_args(normalized_sms: &[String]) -> Vec<String> {
