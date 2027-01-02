@@ -11,7 +11,7 @@ only does once stalls exceed ~1% of decode gaps, a fraction that grows with both
 
 ## Motivation
 
-- [Issue #244](https://github.com/xiaguan/openinfer/issues/244). Qwen3-4B's
+- [Issue #244](https://github.com/pegainfer-project/pegainfer/issues/244). Qwen3-4B's
 scheduler admits a pending prefill into a **unified step** when decodes are active, thus the long prefill and all active decode rows run in one forward pass, so that step's wall-time balloons to ~the prefill time and every decoding request stalls for that one inter-token gap.
 - Current test in [scheduler.md](../subsystems/scheduler/scheduler.md) is a single QPS=2 random-length run; the maintainer stance is **chunked prefill is not automatically the fix — measure first**. This characterises the tail across the QPS × prompt-length × prefix-reuse space.
 

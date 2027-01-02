@@ -77,7 +77,7 @@ Unsupported combinations fail before model loading:
   now the first field, so it drains before `ScheduledChunk` returns KV pages or
   releases recurrent/convolution buffers.
 - Oracle review found that in-flight decode ticks were missing from
-  `OPENINFER_ITL_DEBUG`, while the launch tick was mislabeled as a serial
+  `PEGAINFER_ITL_DEBUG`, while the launch tick was mislabeled as a serial
   Unified stall. Mode-aware plan kinds now retain every overlap tick without
   classifying it as a freeze.
 - Completion sampling and state promotion initially ran before the timed step.
